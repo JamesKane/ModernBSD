@@ -137,3 +137,23 @@ target_compile_options(test_models PRIVATE
   -Wthread-safety -Wthread-safety-negative -Wnullability-completeness
 )
 add_test(NAME kernel_concurrency_models COMMAND test_models)
+
+add_executable(test_lib
+  test_lib.c
+  "${PROJECT_SOURCE_DIR}/lib/src/maps.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/archive.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/elf.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/signals.c"
+)
+target_include_directories(test_lib PRIVATE
+  "${PROJECT_SOURCE_DIR}/foundation/include"
+  "${PROJECT_SOURCE_DIR}/foundation/generated"
+  "${PROJECT_SOURCE_DIR}/lib/include"
+)
+target_compile_options(test_lib PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes
+  -Wnullability-completeness -fsanitize=address,undefined
+)
+target_link_options(test_lib PRIVATE -fsanitize=address,undefined)
+add_test(NAME lib_core_unit COMMAND test_lib)

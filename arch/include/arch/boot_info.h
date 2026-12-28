@@ -38,6 +38,9 @@ typedef struct {
     uint64_t fw_handle;
     bool has_boot_hartid;
     uint64_t boot_hartid;
+    bool has_mfs_root;
+    mb_kvaddr_t mfs_root_addr;
+    uint64_t mfs_root_size;
     uint32_t module_count;
     uint32_t record_count;
 } mb_boot_info_t;
@@ -47,5 +50,7 @@ typedef struct {
                                               mb_boot_info_t *MB_NONNULL out);
 
 void arch_print_boot_info(const mb_boot_info_t *MB_NONNULL info);
+const char *MB_NULLABLE arch_boot_kenv_find(const mb_boot_info_t *MB_NONNULL info,
+                                            const char *MB_NONNULL key);
 
 #endif /* MB_ARCH_BOOT_INFO_H */

@@ -81,7 +81,8 @@ static void print_help(void) {
            "  ./mb build [isa...]              Check sources and build kernel (amd64, arm64, riscv64)\n"
            "  ./mb boot [isa...]               Build and boot ModernBSD in QEMU via stock loader.efi\n"
            "  ./mb oracle [script] [isa...]    Run script on stock FreeBSD GENERIC oracle in QEMU\n"
-           "  ./mb compare [script] [isa]      Compare script output against stock FreeBSD oracle\n"
+           "  ./mb compare [script] [isa...]   Compare script output against stock FreeBSD oracle\n"
+           "  ./mb interactive [isa...]        Run interactive typed session over QEMU serial\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
            "  ./mb abi [--check]               Import verbatim FreeBSD ABI headers & generate C23 files\n"
            "  ./mb dump <file>                 Decode a ModernBSD structured crash dump (charter D8)\n"
@@ -113,6 +114,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "compare") == 0) {
         return cmd_compare(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "interactive") == 0) {
+        return cmd_interactive(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "measure") == 0) {
         return cmd_measure(argc - 2, argv + 2);

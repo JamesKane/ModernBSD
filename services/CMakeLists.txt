@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+mb_c_module(services
+  LAYER 5
+  PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  SOURCES
+    vfs/vnode.c
+    vfs/fdtable.c
+    vfs/tmpfs.c
+    vfs/devfs.c
+    vfs/pipe.c
+    tty/tty.c
+    proc/cred.c
+    proc/proc.c
+    proc/exec.c
+    proc/signal.c
+  DEPS foundation arch lib_core machine core
+)

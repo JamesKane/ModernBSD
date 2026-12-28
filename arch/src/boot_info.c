@@ -53,6 +53,9 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
     constexpr size_t k_max_bytes = 16U * 1024U * 1024U;
     constexpr uint32_t k_max_records = 4096U;
     bool in_kernel = false;
+    bool in_mfs = false;
+    uint64_t cur_mod_addr = 0ULL;
+    uint64_t cur_mod_size = 0ULL;
 
     for (uint32_t rec = 0; rec < k_max_records; rec++) {
         if (consumed + 8U > k_max_bytes) {
@@ -73,18 +76,46 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
 
         if (type == MODINFO_NAME) {
             out->module_count++;
+            in_mfs = false;
+            cur_mod_addr = 0ULL;
+            cur_mod_size = 0ULL;
             if (out->module_count == 1U && len > 0U && payload[len - 1U] == '\0') {
                 out->kernel_name = (const char *)payload;
                 in_kernel = true;
             } else {
                 in_kernel = false;
             }
-        } else if (type == MODINFO_TYPE && in_kernel && len > 0U && payload[len - 1U] == '\0') {
-            out->kernel_type = (const char *)payload;
-        } else if (type == MODINFO_ADDR && in_kernel && len == 8U) {
-            out->kernel_addr.raw = normalize_loader_va(read_u64_unaligned(payload));
-        } else if (type == MODINFO_SIZE && in_kernel && len == 8U) {
-            out->kernel_size = read_u64_unaligned(payload);
+        } else if (type == MODINFO_TYPE && len > 0U && payload[len - 1U] == '\0') {
+            const char *mtype = (const char *)payload;
+            if (in_kernel) {
+                out->kernel_type = mtype;
+            } else if (__builtin_strcmp(mtype, "mfs_root") == 0 ||
+                       __builtin_strcmp(mtype, "md_image") == 0) {
+                in_mfs = true;
+                out->has_mfs_root = true;
+                if (cur_mod_addr != 0ULL) {
+                    out->mfs_root_addr.raw = cur_mod_addr;
+                }
+                if (cur_mod_size != 0ULL) {
+                    out->mfs_root_size = cur_mod_size;
+                }
+            }
+        } else if (type == MODINFO_ADDR && len == 8U) {
+            uint64_t a = normalize_loader_va(read_u64_unaligned(payload));
+            cur_mod_addr = a;
+            if (in_kernel) {
+                out->kernel_addr.raw = a;
+            } else if (in_mfs) {
+                out->mfs_root_addr.raw = a;
+            }
+        } else if (type == MODINFO_SIZE && len == 8U) {
+            uint64_t sz = read_u64_unaligned(payload);
+            cur_mod_size = sz;
+            if (in_kernel) {
+                out->kernel_size = sz;
+            } else if (in_mfs) {
+                out->mfs_root_size = sz;
+            }
         } else if ((type & MODINFO_METADATA) != 0U) {
             uint32_t md = type & ~(uint32_t)MODINFO_METADATA;
             if (md == MODINFOMD_ENVP && len == 8U) {
@@ -200,4 +231,29 @@ void arch_print_boot_info(const mb_boot_info_t *MB_NONNULL info) {
         arch_early_put_dec(info->boot_hartid);
         arch_early_puts("\n");
     }
+    if (info->has_mfs_root) {
+        arch_early_puts("  mfs_root: addr=");
+        arch_early_put_hex(info->mfs_root_addr.raw);
+        arch_early_puts(" size=");
+        arch_early_put_hex(info->mfs_root_size);
+        arch_early_puts("\n");
+    }
+}
+
+const char *MB_NULLABLE arch_boot_kenv_find(const mb_boot_info_t *MB_NONNULL info,
+                                            const char *MB_NONNULL key) {
+    if (info->envp.raw == 0ULL) {
+        return nullptr;
+    }
+    size_t klen = __builtin_strlen(key);
+    /* Sound: info->envp is the mapped NUL-terminated loader.efi environment block. */
+    const char *p = MB_RAW_PTR_FROM_ADDR(const char *, info->envp.raw);
+    for (size_t guard = 0U; guard < 1024U && *p != '\0'; guard++) {
+        size_t slen = __builtin_strlen(p);
+        if (slen > klen && __builtin_memcmp(p, key, klen) == 0 && p[klen] == '=') {
+            return p + klen + 1U;
+        }
+        p += slen + 1U;
+    }
+    return nullptr;
 }

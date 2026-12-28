@@ -9,6 +9,7 @@
 #ifndef MB_CORE_EXEC_H
 #define MB_CORE_EXEC_H
 
+#include <arch/trap.h>
 #include <machine/graph.h>
 #include <mb/list.h>
 #include <mb/sync.h>
@@ -48,6 +49,7 @@ enum mb_sched_reason : uint8_t {
 typedef void (*mb_thread_fn_t)(void *MB_NULLABLE arg);
 
 typedef struct mb_sleeplock mb_sleeplock_t;
+typedef struct mb_vmspace mb_vmspace_t;
 
 typedef struct mb_thread {
     mb_refcount_t refs;
@@ -87,6 +89,11 @@ typedef struct mb_thread {
 
     /* Joiners waiting for this thread to exit. */
     mb_list_t join_waiters;
+
+    /* User-mode execution state (managed by L5 services/proc). */
+    mb_vmspace_t *MB_NULLABLE vmspace;
+    void *MB_NULLABLE proc;
+    uint64_t user_tls;
 } mb_thread_t;
 
 /* ---------------- Wait Lists ---------------- */
@@ -161,6 +168,17 @@ void mb_thread_set_priority(mb_thread_t *MB_NONNULL t, uint8_t new_prio);
 
 /* Random-preemption stress mode (M1 exit criterion). */
 void mb_sched_set_random_preempt(bool enabled, uint64_t seed);
+
+/* User-mode hooks registered by L5/L6 (proc/tty/syscall) into L3 platform. */
+typedef struct {
+    void (*MB_NULLABLE on_syscall)(mb_trapframe_t *MB_NONNULL tf);
+    void (*MB_NULLABLE on_user_exception)(const mb_trap_info_t *MB_NONNULL info,
+                                          mb_trapframe_t *MB_NONNULL tf);
+    void (*MB_NULLABLE before_user_return)(mb_trapframe_t *MB_NONNULL tf);
+    void (*MB_NULLABLE on_timer_tick)(void);
+} mb_user_hooks_t;
+
+void mb_exec_set_user_hooks(const mb_user_hooks_t *MB_NONNULL hooks);
 
 /* Wait lists & sleep timers. */
 void mb_wait_sleep(mb_spinlock_t *MB_NONNULL lock, mb_wait_list_t *MB_NONNULL wl,

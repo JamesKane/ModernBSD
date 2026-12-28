@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Why assembly: x86-64 IDT vector stubs, common trapframe save/restore, and
- * GDT/CS/TSS/IDT reload must execute exact privileged instructions without
- * compiler prologue interference.
+ * Why assembly: x86-64 IDT vector stubs, SYSCALL/LSTAR entry, SWAPGS ring-3
+ * discipline, common trapframe save/restore, user-mode entry, and GDT/TSS/IDT
+ * reload must execute exact privileged instructions without compiler prologues.
  */
+
+#include <arch/percpu.h>
 
 .section .text.trap, "ax", @progbits
 
@@ -62,6 +64,11 @@ GEN_IRQ_STUB %irq_n
 
 .balign 16
 amd64_trap_common:
+    /* Stack layout at entry: 0=trapno, 8=err, 16=rip, 24=cs */
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -80,6 +87,7 @@ amd64_trap_common:
     cld
     movq %rsp, %rdi
     call arch_trap_enter
+amd64_trap_return:
     popq %r15
     popq %r14
     popq %r13
@@ -96,7 +104,68 @@ amd64_trap_common:
     popq %rcx
     popq %rax
     addq $16, %rsp
+    /* Stack layout now: 0=rip, 8=cs, 16=rflags, 24=rsp, 32=ss */
+    testb $3, 8(%rsp)
+    jz 2f
+    swapgs
+2:
     iretq
+
+/* Fast ring-3 SYSCALL entry (MSR_LSTAR): builds exact 176-byte mb_trapframe_t. */
+.balign 16
+.globl amd64_syscall_entry
+.type amd64_syscall_entry, @function
+amd64_syscall_entry:
+    swapgs
+    movq %rsp, %gs:MB_PERCPU_SCRATCH0
+    movq %gs:MB_PERCPU_KSTACK_TOP, %rsp
+    pushq $0x1b                      /* ss (user data | 3) */
+    pushq %gs:MB_PERCPU_SCRATCH0     /* rsp (user rsp) */
+    pushq %r11                       /* rflags */
+    pushq $0x23                      /* cs (user code | 3) */
+    pushq %rcx                       /* rip (user return pc) */
+    pushq $0                         /* err */
+    pushq $0x80                      /* trapno */
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rbx
+    pushq %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    cld
+    movq %rsp, %rdi
+    call arch_syscall_enter
+    cli
+    jmp amd64_trap_return
+.size amd64_syscall_entry, . - amd64_syscall_entry
+
+/* [[noreturn]] void arch_user_enter(const mb_trapframe_t *tf [%rdi]); */
+.balign 16
+.globl arch_user_enter
+.type arch_user_enter, @function
+arch_user_enter:
+    cli
+    movq %gs:MB_PERCPU_KSTACK_TOP, %rsp
+    subq $176, %rsp
+    /* Copy backwards (memmove-safe when tf lives on this thread's kernel stack <= %rsp). */
+    movl $22, %ecx
+1:
+    decl %ecx
+    movq (%rdi, %rcx, 8), %rax
+    movq %rax, (%rsp, %rcx, 8)
+    testl %ecx, %ecx
+    jnz 1b
+    jmp amd64_trap_return
+.size arch_user_enter, . - arch_user_enter
 
 .section .rodata.trap_stubs, "a", @progbits
 .balign 8
@@ -138,6 +207,34 @@ amd64_load_cpu_tables:
     wrmsr
     movl $0xc0000102, %ecx
     xorl %eax, %eax
+    xorl %edx, %edx
+    wrmsr
+
+    /* Enable SSE/FPU for ring-3 userland (CR0.EM=0, CR0.TS=0, CR0.MP=1; CR4.OSFXSR|OSXMMEXCPT). */
+    movq %cr0, %rax
+    andq $~((1 << 2) | (1 << 3)), %rax
+    orq $(1 << 1), %rax
+    movq %rax, %cr0
+    movq %cr4, %rax
+    orq $((1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
+
+    /* Enable SYSCALL/SYSRET: EFER.SCE (bit 0), STAR, LSTAR, SFMASK. */
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $1, %eax
+    wrmsr
+    movl $0xc0000081, %ecx
+    xorl %eax, %eax
+    movl $0x00100008, %edx           /* kernel CS=0x08, user base=0x10 (SS=0x1b, CS=0x23) */
+    wrmsr
+    leaq amd64_syscall_entry(%rip), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $0xc0000082, %ecx
+    wrmsr
+    movl $0xc0000084, %ecx
+    movl $0x700, %eax                /* mask IF | DF | TF on syscall entry */
     xorl %edx, %edx
     wrmsr
     ret

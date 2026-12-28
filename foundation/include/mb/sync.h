@@ -26,6 +26,12 @@ void mb_platform_post_irq_enable(void);
 enum mb_lock_rank : uint8_t {
     MB_RANK_NONE = 0,
     MB_RANK_KSPACE = 10,
+    MB_RANK_PROCTREE = 11,
+    MB_RANK_VFS = 14,
+    MB_RANK_FD = 15,
+    MB_RANK_PIPE = 16,
+    MB_RANK_TTY = 18,
+    MB_RANK_PROC = 19,
     MB_RANK_KPT = 20,
     MB_RANK_OBJECT = 30,
     MB_RANK_ZONE = 40,

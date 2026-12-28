@@ -20,3 +20,7 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M1 | [`kernel-memory`](kernel-memory.md) | Accepted & implemented (2026-12-27) |
 | M1 | [`threads`](threads.md) | Accepted & implemented (2026-12-27) |
 | M1 | [`machine-graph`](machine-graph.md) | Accepted & implemented (2026-12-27) |
+| M2 | [`syscall-path`](syscall-path.md) | Accepted & implemented (2026-12-27) |
+| M2 | [`address-spaces`](address-spaces.md) | Accepted & implemented (2026-12-27) |
+| M2 | [`process-lifecycle`](process-lifecycle.md) | Accepted & implemented (2026-12-27) |
+| M2 | [`vnode-layer`](vnode-layer.md) | Accepted & implemented (2026-12-27) |

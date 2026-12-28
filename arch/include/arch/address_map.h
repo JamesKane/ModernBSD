@@ -15,6 +15,10 @@ constexpr uint64_t MB_STACK_SLOT_SIZE = 32768ULL;
 constexpr uint64_t MB_STACK_SIZE = 16384ULL;
 
 #if defined(__x86_64__)
+constexpr uint64_t MB_USER_MIN_VA = 0x0000000000010000ULL;
+constexpr uint64_t MB_USER_MAX_VA = 0x00007fffffffe000ULL;
+constexpr uint64_t MB_SHARED_PAGE_VA = 0x00007fffffffd000ULL;
+constexpr uint64_t MB_USER_STACK_TOP = 0x00007fffffff0000ULL;
 constexpr uint64_t MB_DIRECT_MAP_BASE = 0xffff800000000000ULL;
 constexpr uint64_t MB_DIRECT_MAP_SIZE = 64ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t MB_FRAME_RECORDS_BASE = 0xffffe00000000000ULL;
@@ -24,6 +28,10 @@ constexpr uint64_t MB_DYNAMIC_SIZE = 1ULL * 1024ULL * 1024ULL * 1024ULL * 1024UL
 constexpr uint64_t MB_IMAGE_BASE = 0xffffffff80200000ULL;
 constexpr uint64_t MB_IMAGE_SIZE = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 #elif defined(__aarch64__)
+constexpr uint64_t MB_USER_MIN_VA = 0x0000000000010000ULL;
+constexpr uint64_t MB_USER_MAX_VA = 0x0000ffffffffe000ULL;
+constexpr uint64_t MB_SHARED_PAGE_VA = 0x0000ffffffffd000ULL;
+constexpr uint64_t MB_USER_STACK_TOP = 0x0000ffffffff0000ULL;
 constexpr uint64_t MB_DIRECT_MAP_BASE = 0xffff800000000000ULL;
 constexpr uint64_t MB_DIRECT_MAP_SIZE = 64ULL * 1024ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t MB_FRAME_RECORDS_BASE = 0xffffe00000000000ULL;
@@ -33,6 +41,10 @@ constexpr uint64_t MB_DYNAMIC_SIZE = 1ULL * 1024ULL * 1024ULL * 1024ULL * 1024UL
 constexpr uint64_t MB_IMAGE_BASE = 0xffff000000000000ULL;
 constexpr uint64_t MB_IMAGE_SIZE = 1ULL * 1024ULL * 1024ULL * 1024ULL;
 #elif defined(__riscv)
+constexpr uint64_t MB_USER_MIN_VA = 0x0000000000010000ULL;
+constexpr uint64_t MB_USER_MAX_VA = 0x0000003ffffff000ULL;
+constexpr uint64_t MB_SHARED_PAGE_VA = 0x0000003fffffe000ULL;
+constexpr uint64_t MB_USER_STACK_TOP = 0x0000003fffff0000ULL;
 constexpr uint64_t MB_DIRECT_MAP_BASE = 0xffffffd000000000ULL;
 constexpr uint64_t MB_DIRECT_MAP_SIZE = 128ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t MB_FRAME_RECORDS_BASE = 0xffffffc800000000ULL;
@@ -41,6 +53,11 @@ constexpr uint64_t MB_DYNAMIC_BASE = 0xffffffc100000000ULL;
 constexpr uint64_t MB_DYNAMIC_SIZE = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t MB_IMAGE_BASE = 0xffffffc000000000ULL;
 constexpr uint64_t MB_IMAGE_SIZE = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+#else
+constexpr uint64_t MB_USER_MIN_VA = 0x0000000000010000ULL;
+constexpr uint64_t MB_USER_MAX_VA = 0x00007fffffffe000ULL;
+constexpr uint64_t MB_SHARED_PAGE_VA = 0x00007fffffffd000ULL;
+constexpr uint64_t MB_USER_STACK_TOP = 0x00007fffffff0000ULL;
 #endif
 
 /* Physical address mapped at MB_DIRECT_MAP_BASE (lowest RAM rounded down to 1 GiB). */

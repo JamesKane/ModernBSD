@@ -1,0 +1,327 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * Layer 5 Virtual Filesystem, Capability-Checked File Descriptors, tmpfs,
+ * devfs, and Pipes (docs/lld/vnode-layer.md). Zero raw-boundary lines.
+ */
+
+#ifndef MB_SERVICES_VFS_H
+#define MB_SERVICES_VFS_H
+
+#include <core/exec.h>
+#include <core/vm.h>
+#include <mb/list.h>
+#include <mb/sync.h>
+#include <mb/types.h>
+#include <stdatomic.h>
+
+/* ---------------- Vnode Types & Attributes ---------------- */
+
+enum mb_vtype : uint8_t {
+    MB_VNON = 0,
+    MB_VREG = 1,
+    MB_VDIR = 2,
+    MB_VCHR = 3,
+    MB_VLNK = 4,
+    MB_VFIFO = 5,
+};
+
+enum mb_vstate : uint8_t {
+    MB_VSTATE_MAKING = 0,
+    MB_VSTATE_ACTIVE = 1,
+    MB_VSTATE_CACHED = 2,
+    MB_VSTATE_RECLAIMING = 3,
+    MB_VSTATE_DEAD = 4,
+};
+
+typedef struct {
+    enum mb_vtype vtype;
+    uint32_t mode; /* permission bits 07777 */
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t ino;
+    uint64_t nlink;
+    uint64_t size;
+    uint64_t dev;
+    uint64_t rdev;
+    uint64_t atime_ns;
+    uint64_t mtime_ns;
+    uint64_t ctime_ns;
+} mb_vattr_t;
+
+typedef struct {
+    uint64_t ino;
+    enum mb_vtype vtype;
+    char name[256];
+} mb_dirent_info_t;
+
+/* Native open/lookup flags (translated from FreeBSD O_* in Layer 6). */
+constexpr uint32_t MB_O_RDONLY = 0x0000U;
+constexpr uint32_t MB_O_WRONLY = 0x0001U;
+constexpr uint32_t MB_O_RDWR = 0x0002U;
+constexpr uint32_t MB_O_ACCMODE = 0x0003U;
+constexpr uint32_t MB_O_NONBLOCK = 0x0004U;
+constexpr uint32_t MB_O_APPEND = 0x0008U;
+constexpr uint32_t MB_O_CREAT = 0x0200U;
+constexpr uint32_t MB_O_TRUNC = 0x0400U;
+constexpr uint32_t MB_O_EXCL = 0x0800U;
+constexpr uint32_t MB_O_NOFOLLOW = 0x0100U;
+constexpr uint32_t MB_O_DIRECTORY = 0x20000U;
+constexpr uint32_t MB_O_CLOEXEC = 0x100000U;
+constexpr uint32_t MB_O_EXEC = 0x40000U;
+
+constexpr uint32_t MB_FD_CLOEXEC = 1U;
+
+/* Poll readiness bitmask (native). */
+constexpr uint16_t MB_POLLIN = 0x0001U;
+constexpr uint16_t MB_POLLOUT = 0x0004U;
+constexpr uint16_t MB_POLLERR = 0x0008U;
+constexpr uint16_t MB_POLLHUP = 0x0010U;
+constexpr uint16_t MB_POLLNVAL = 0x0020U;
+
+/* Seek whence (native). */
+enum mb_seek_whence : uint8_t {
+    MB_SEEK_SET = 0,
+    MB_SEEK_CUR = 1,
+    MB_SEEK_END = 2,
+};
+
+/* ---------------- Capsicum Capability Rights ---------------- */
+
+typedef uint64_t mb_cap_rights_t;
+
+constexpr mb_cap_rights_t MB_CAP_READ = 1ULL << 0;
+constexpr mb_cap_rights_t MB_CAP_WRITE = 1ULL << 1;
+constexpr mb_cap_rights_t MB_CAP_SEEK = 1ULL << 2;
+constexpr mb_cap_rights_t MB_CAP_FSTAT = 1ULL << 3;
+constexpr mb_cap_rights_t MB_CAP_IOCTL = 1ULL << 4;
+constexpr mb_cap_rights_t MB_CAP_FCNTL = 1ULL << 5;
+constexpr mb_cap_rights_t MB_CAP_MMAP_R = 1ULL << 6;
+constexpr mb_cap_rights_t MB_CAP_MMAP_W = 1ULL << 7;
+constexpr mb_cap_rights_t MB_CAP_MMAP_X = 1ULL << 8;
+constexpr mb_cap_rights_t MB_CAP_LOOKUP = 1ULL << 9;
+constexpr mb_cap_rights_t MB_CAP_CREATE = 1ULL << 10;
+constexpr mb_cap_rights_t MB_CAP_UNLINKAT = 1ULL << 11;
+constexpr mb_cap_rights_t MB_CAP_MKDIRAT = 1ULL << 12;
+constexpr mb_cap_rights_t MB_CAP_RENAMEAT = 1ULL << 13;
+constexpr mb_cap_rights_t MB_CAP_SYMLINKAT = 1ULL << 14;
+constexpr mb_cap_rights_t MB_CAP_FCHDIR = 1ULL << 15;
+constexpr mb_cap_rights_t MB_CAP_FCHMOD = 1ULL << 16;
+constexpr mb_cap_rights_t MB_CAP_FTRUNCATE = 1ULL << 17;
+constexpr mb_cap_rights_t MB_CAP_EVENT = 1ULL << 18;
+constexpr mb_cap_rights_t MB_CAP_FSYNC = 1ULL << 19;
+constexpr mb_cap_rights_t MB_CAP_FSTATFS = 1ULL << 20;
+constexpr mb_cap_rights_t MB_CAP_ALL = 0x001fffffULL;
+
+/* ---------------- Vnode & Mount Structures ---------------- */
+
+typedef struct mb_vnode mb_vnode_t;
+typedef struct mb_mount mb_mount_t;
+typedef struct mb_pipe mb_pipe_t;
+typedef struct mb_tty mb_tty_t;
+
+typedef struct mb_vops {
+    mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
+                                     mb_vnode_t *MB_NULLABLE *MB_NONNULL out);
+    mb_errno_t (*MB_NULLABLE create)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
+                                     uint32_t mode, uint32_t uid, uint32_t gid,
+                                     mb_vnode_t *MB_NULLABLE *MB_NONNULL out);
+    mb_errno_t (*MB_NULLABLE mkdir)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
+                                    uint32_t mode, uint32_t uid, uint32_t gid,
+                                    mb_vnode_t *MB_NULLABLE *MB_NONNULL out);
+    mb_errno_t (*MB_NULLABLE symlink)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
+                                      const char *MB_NONNULL target, uint32_t uid, uint32_t gid,
+                                      mb_vnode_t *MB_NULLABLE *MB_NONNULL out);
+    mb_errno_t (*MB_NULLABLE link)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
+                                   mb_vnode_t *MB_NONNULL target);
+    mb_errno_t (*MB_NULLABLE unlink)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name);
+    mb_errno_t (*MB_NULLABLE rmdir)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name);
+    mb_errno_t (*MB_NULLABLE rename)(mb_vnode_t *MB_NONNULL old_dir,
+                                     const char *MB_NONNULL old_name,
+                                     mb_vnode_t *MB_NONNULL new_dir,
+                                     const char *MB_NONNULL new_name);
+    mb_errno_t (*MB_NULLABLE readlink)(mb_vnode_t *MB_NONNULL vp, char *MB_NONNULL buf, size_t cap,
+                                       size_t *MB_NONNULL out_len);
+    mb_errno_t (*MB_NULLABLE read)(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *MB_NONNULL buf,
+                                   size_t len, size_t *MB_NONNULL out_read,
+                                   mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE write)(mb_vnode_t *MB_NONNULL vp, uint64_t offset,
+                                    const void *MB_NONNULL buf, size_t len,
+                                    size_t *MB_NONNULL out_written,
+                                    mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE truncate)(mb_vnode_t *MB_NONNULL vp, uint64_t new_size);
+    mb_errno_t (*MB_NULLABLE getattr)(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNULL out);
+    mb_errno_t (*MB_NULLABLE setattr)(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode);
+    mb_errno_t (*MB_NULLABLE readdir)(mb_vnode_t *MB_NONNULL dir, uint64_t index,
+                                      mb_dirent_info_t *MB_NONNULL out, bool *MB_NONNULL out_eof);
+    mb_vm_object_t *MB_NULLABLE (*MB_NULLABLE get_vmobj)(mb_vnode_t *MB_NONNULL vp);
+    mb_tty_t *MB_NULLABLE (*MB_NULLABLE get_tty)(mb_vnode_t *MB_NONNULL vp);
+    uint16_t (*MB_NULLABLE poll)(mb_vnode_t *MB_NONNULL vp, uint16_t events);
+    void (*MB_NULLABLE reclaim)(mb_vnode_t *MB_NONNULL vp);
+} mb_vops_t;
+
+struct mb_vnode {
+    mb_refcount_t refs;
+    atomic_uint_least8_t state;
+    enum mb_vtype vtype;
+    uint64_t ino;
+    mb_mount_t *MB_NONNULL mount;
+    mb_mount_t *MB_NULLABLE mounted_here;
+    mb_vnode_t *MB_NULLABLE parent; /* directory parent for '..' and realpath */
+    char name[64];                  /* hint component name for realpath */
+    const mb_vops_t *MB_NONNULL ops;
+    void *MB_NULLABLE priv;
+    mb_spinlock_t lock;
+};
+
+struct mb_mount {
+    char fstype[16];
+    char mountpoint[128];
+    uint64_t fsid;
+    mb_vnode_t *MB_NULLABLE root;
+    mb_vnode_t *MB_NULLABLE covered;
+    void *MB_NULLABLE priv;
+};
+
+/* ---------------- Open File Descriptions & FD Table ---------------- */
+
+enum mb_file_kind : uint8_t {
+    MB_FILE_VNODE = 0,
+    MB_FILE_PIPE = 1,
+    MB_FILE_TTY = 2,
+};
+
+typedef struct mb_file {
+    mb_refcount_t refs;
+    enum mb_file_kind kind;
+    uint32_t open_flags;
+    mb_spinlock_t lock;
+    uint64_t offset MB_GUARDED_BY(lock);
+    mb_vnode_t *MB_NULLABLE vnode;
+    mb_pipe_t *MB_NULLABLE pipe;
+    bool pipe_is_writer;
+    mb_tty_t *MB_NULLABLE tty;
+} mb_file_t;
+
+constexpr size_t MB_MAX_FDS = 256U;
+
+typedef struct {
+    mb_file_t *MB_NULLABLE file;
+    uint32_t fd_flags;
+    mb_cap_rights_t rights;
+} mb_fd_entry_t;
+
+typedef struct mb_fdtable {
+    mb_refcount_t refs;
+    mb_spinlock_t lock;
+    mb_fd_entry_t entries[MB_MAX_FDS] MB_GUARDED_BY(lock);
+} mb_fdtable_t;
+
+/* ---------------- VFS Core API ---------------- */
+
+void mb_vfs_init(void);
+mb_vnode_t *MB_NULLABLE mb_vfs_root(void);
+void mb_vfs_set_root(mb_mount_t *MB_NONNULL mnt);
+void mb_vfs_register_mount(mb_vnode_t *MB_NONNULL covered, mb_mount_t *MB_NONNULL mnt);
+
+mb_vnode_t *MB_NULLABLE mb_vnode_alloc(mb_mount_t *MB_NONNULL mnt, enum mb_vtype vtype,
+                                       uint64_t ino, const mb_vops_t *MB_NONNULL ops,
+                                       void *MB_NULLABLE priv);
+void mb_vnode_retain(mb_vnode_t *MB_NONNULL vp);
+void mb_vnode_release(mb_vnode_t *MB_NONNULL vp);
+
+/* Path lookup: follows mount points and up to 8 symlinks. */
+[[nodiscard]] mb_errno_t mb_vfs_lookup_at(mb_vnode_t *MB_NULLABLE start_dir,
+                                          const char *MB_NONNULL path, bool follow_last,
+                                          mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp);
+
+[[nodiscard]] mb_errno_t mb_vfs_lookup_parent_at(mb_vnode_t *MB_NULLABLE start_dir,
+                                                 const char *MB_NONNULL path,
+                                                 mb_vnode_t *MB_NULLABLE *MB_NONNULL out_dir,
+                                                 char *MB_NONNULL out_leaf, size_t leaf_cap);
+
+[[nodiscard]] mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir,
+                                        const char *MB_NONNULL path, uint32_t flags, uint32_t mode,
+                                        uint32_t uid, uint32_t gid,
+                                        mb_file_t *MB_NULLABLE *MB_NONNULL out_file);
+
+[[nodiscard]] mb_errno_t mb_vfs_realpath(mb_vnode_t *MB_NONNULL vp, char *MB_NONNULL buf,
+                                         size_t cap);
+
+/* ---------------- Open File & FD Table API ---------------- */
+
+mb_file_t *MB_NULLABLE mb_file_alloc_vnode(mb_vnode_t *MB_NONNULL vp, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_tty(mb_tty_t *MB_NONNULL tty, mb_vnode_t *MB_NULLABLE vp,
+                                         uint32_t open_flags);
+void mb_file_retain(mb_file_t *MB_NONNULL f);
+void mb_file_release(mb_file_t *MB_NONNULL f);
+
+[[nodiscard]] mb_errno_t mb_file_read(mb_file_t *MB_NONNULL f, void *MB_NONNULL buf, size_t len,
+                                      size_t *MB_NONNULL out_read, bool use_offset, uint64_t offset,
+                                      mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf,
+                                       size_t len, size_t *MB_NONNULL out_written, bool use_offset,
+                                       uint64_t offset, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset,
+                                       enum mb_seek_whence whence, uint64_t *MB_NONNULL out_pos);
+[[nodiscard]] mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out);
+uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events);
+
+mb_fdtable_t *MB_NULLABLE mb_fdtable_create(void);
+mb_fdtable_t *MB_NULLABLE mb_fdtable_clone(mb_fdtable_t *MB_NONNULL src);
+void mb_fdtable_release(mb_fdtable_t *MB_NONNULL fdt);
+void mb_fdtable_close_cloexec(mb_fdtable_t *MB_NONNULL fdt);
+
+[[nodiscard]] mb_errno_t mb_fd_install(mb_fdtable_t *MB_NONNULL fdt, mb_file_t *MB_NONNULL f,
+                                       uint32_t fd_flags, mb_cap_rights_t rights, int min_fd,
+                                       int *MB_NONNULL out_fd);
+[[nodiscard]] mb_errno_t mb_fd_install_at(mb_fdtable_t *MB_NONNULL fdt, int target_fd,
+                                          mb_file_t *MB_NONNULL f, uint32_t fd_flags,
+                                          mb_cap_rights_t rights);
+[[nodiscard]] mb_errno_t mb_fd_lookup(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                      mb_cap_rights_t required,
+                                      mb_file_t *MB_NULLABLE *MB_NONNULL out_file);
+[[nodiscard]] mb_errno_t mb_fd_close(mb_fdtable_t *MB_NONNULL fdt, int fd);
+[[nodiscard]] mb_errno_t mb_fd_close_range(mb_fdtable_t *MB_NONNULL fdt, uint32_t low,
+                                           uint32_t high, bool cloexec_only);
+[[nodiscard]] mb_errno_t mb_fd_dup(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int min_fd,
+                                   bool cloexec, int *MB_NONNULL out_fd);
+[[nodiscard]] mb_errno_t mb_fd_dup2(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int newfd,
+                                    bool cloexec);
+[[nodiscard]] mb_errno_t mb_fd_get_flags(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                         uint32_t *MB_NONNULL out_flags);
+[[nodiscard]] mb_errno_t mb_fd_set_flags(mb_fdtable_t *MB_NONNULL fdt, int fd, uint32_t fd_flags);
+[[nodiscard]] mb_errno_t mb_fd_limit_rights(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                            mb_cap_rights_t new_rights);
+
+/* ---------------- Filesystems & Pipes ---------------- */
+
+[[nodiscard]] mb_errno_t mb_tmpfs_mount(mb_vnode_t *MB_NULLABLE covered,
+                                        const char *MB_NONNULL mountpoint,
+                                        mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt);
+[[nodiscard]] mb_errno_t mb_tmpfs_unpack_tar(mb_mount_t *MB_NONNULL mnt, mb_span_t tar,
+                                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+
+[[nodiscard]] mb_errno_t mb_devfs_mount(mb_vnode_t *MB_NONNULL covered,
+                                        const char *MB_NONNULL mountpoint,
+                                        mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt);
+
+[[nodiscard]] mb_errno_t mb_pipe_create(mb_file_t *MB_NULLABLE *MB_NONNULL out_r,
+                                        mb_file_t *MB_NULLABLE *MB_NONNULL out_w,
+                                        uint32_t flags);
+void mb_pipe_close_end(mb_pipe_t *MB_NONNULL p, bool is_writer);
+[[nodiscard]] mb_errno_t mb_pipe_read(mb_pipe_t *MB_NONNULL p, void *MB_NONNULL buf, size_t len,
+                                      bool nonblock, size_t *MB_NONNULL out_read,
+                                      mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_pipe_write(mb_pipe_t *MB_NONNULL p, const void *MB_NONNULL buf,
+                                       size_t len, bool nonblock, size_t *MB_NONNULL out_written,
+                                       mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+uint16_t mb_pipe_poll(mb_pipe_t *MB_NONNULL p, bool is_writer, uint16_t events);
+
+/* Callback set by services/proc so EPIPE can post SIGPIPE to current process. */
+void mb_vfs_set_sigpipe_cb(void (*MB_NULLABLE cb)(void));
+void mb_vfs_set_pending_sig_cb(bool (*MB_NULLABLE cb)(void));
+bool mb_vfs_has_pending_signal(void);
+
+#endif /* MB_SERVICES_VFS_H */

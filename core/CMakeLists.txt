@@ -17,5 +17,7 @@ mb_c_module(core
     mem/shootdown.c
     mem/zone.c
     mem/kspace.c
-  DEPS foundation arch machine
+    mem/vm_object.c
+    mem/vmspace.c
+  DEPS foundation arch lib_core machine
 )

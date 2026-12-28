@@ -68,14 +68,17 @@ typedef struct {
     void (*MB_NONNULL on_irq)(uint32_t vector, mb_trapframe_t *MB_NONNULL tf);
     enum mb_trap_disp (*MB_NONNULL on_trap)(const mb_trap_info_t *MB_NONNULL info,
                                             mb_trapframe_t *MB_NONNULL tf);
+    void (*MB_NULLABLE on_syscall)(mb_trapframe_t *MB_NONNULL tf);
     void (*MB_NULLABLE on_nmi)(mb_trapframe_t *MB_NONNULL tf);
     void (*MB_NULLABLE before_return)(mb_trapframe_t *MB_NONNULL tf);
+    void (*MB_NULLABLE before_user_return)(mb_trapframe_t *MB_NONNULL tf);
 } mb_trap_handlers_t;
 
 void arch_set_trap_handlers(const mb_trap_handlers_t *MB_NONNULL handlers);
 
 /* Called from arch/<isa>/trap.S with interrupts masked. */
 void arch_trap_enter(mb_trapframe_t *MB_NONNULL tf);
+void arch_syscall_enter(mb_trapframe_t *MB_NONNULL tf);
 
 /* Safe fault-recovering 64-bit read backed by linker section .fixups. */
 [[nodiscard]] bool arch_probe_read64(uint64_t addr, uint64_t *MB_NONNULL out);

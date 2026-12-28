@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-27.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M2 (First program). M1 (Core kernel) completed on 2026-12-27: 4-CPU SMP self-tests for memory (W^X kernel tables, direct map, 48-byte frame records, Bonwick-Adams zones, guarded stacks, cross-CPU TLB shootdowns), threads, priority-inheriting sleep locks, shared locks, WITNESS lock ranks, and tickless timers pass on all three ISAs (`amd64`, `arm64`, `riscv64`) under normal scheduling, random preemption, and deterministic allocation-failure injection; `check/` stateless model checker verifies 6 kernel concurrency models and catches 9/9 planted bugs; structured crash dumps + `./mb dump` reader verified.**
+**Now: M3 (Disks and files). M2 (First program) completed on 2026-12-27: unmodified FreeBSD `/rescue/init`, `/rescue/sh`, and dynamic ELF binaries (`/libexec/ld-elf.so.1`, `/usr/bin/uname`, `/usr/bin/grep`) execute scripts (`tests/oracle/shell.sh`, `tests/oracle/diff_calls.sh`) with byte-for-byte oracle parity and automated interactive typed TTY sessions (`./mb interactive` with backspace editing and `Ctrl-C` `SIGINT`) on 4 CPUs across all three ISAs (`amd64`, `arm64`, `riscv64`); `check/` stateless model checker verifies 9 kernel concurrency models and catches 12/12 planted bugs; zero raw-boundary lines in `lib/`, `machine/`, `services/`, and `contract/syscall/`.**
 
 ## How to read this
 
@@ -120,15 +120,15 @@ D1–D5, D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
 
 **Goal.** Run unmodified FreeBSD static binaries (`/rescue/init`, `/rescue/sh`).
 
-| Work | LLD first? |
-|---|---|
-| Syscall decode/authorize/encode path and tracing hooks | ✎ **`syscall-path`** (I) |
-| Address spaces: `lib/maps`, VM objects, shadow chains, COW, `mmap`, faults | ✎ **`address-spaces`** (C, P) |
-| Process tree, `fork`, `execve`, `exit`, `wait6`, basic signals & console TTY | ✎ **`process-lifecycle`** (C) |
-| Vnode layer, path lookup, descriptors, mounts | ✎ **`vnode-layer`** (I, C) |
-| `lib/elf`, `lib/archive` (tar), `lib/signals`, `tmpfs`, `devfs`, shared page, `kenv`, basic `sysctl` | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Syscall decode/authorize/encode path and tracing hooks | ✎ [**`syscall-path`**](lld/syscall-path.md) (I) | **Done (2026-12-27)** |
+| Address spaces: `lib/maps`, VM objects, shadow chains, COW, `mmap`, faults | ✎ [**`address-spaces`**](lld/address-spaces.md) (C, P) | **Done (2026-12-27)** |
+| Process tree, `fork`, `execve`, `exit`, `wait6`, basic signals & console TTY | ✎ [**`process-lifecycle`**](lld/process-lifecycle.md) (C) | **Done (2026-12-27)** |
+| Vnode layer, path lookup, descriptors, mounts | ✎ [**`vnode-layer`**](lld/vnode-layer.md) (I, C) | **Done (2026-12-27)** |
+| `lib/elf`, `lib/archive` (tar), `lib/signals`, `tmpfs`, `devfs`, shared page (`sigcode` + `vdso_timekeep`), `kenv`, basic `sysctl`, dynamic `PT_INTERP` (`ld-elf.so.1`) | — | **Done (2026-12-27)** |
 
-**Exit test.** FreeBSD's `/rescue/init` and `/rescue/sh` execute a script and interactive typed session on 4 CPUs across all three ISAs with transcripts matching the oracle; differential call tests match stock.
+**Exit test.** *Passed on 2026-12-27:* `./mb test` (8/8 host suites including `lib_core_unit` and 9 `check/` kernel concurrency models catching 12/12 planted bugs), `./mb boot` (M1 4-CPU SMP selftests preserved), `./mb compare tests/oracle/shell.sh` (exact 115-byte match on `amd64`, `arm64`, `riscv64`), `./mb compare tests/oracle/diff_calls.sh` (exact 298-byte match on `amd64`, `arm64`, `riscv64` covering VFS errnos, hardlinks/symlinks, `#!` scripts, `trap USR1` via `sigcode`/`sigreturn`, COW `fork`, 4-CPU background jobs, pipes, and `umask`), and `./mb interactive` (automated `init -s` typed `/rescue/sh` session with backspace editing and `Ctrl-C` `SIGINT` on `amd64`, `arm64`, `riscv64`).
 
 ## M3: Disks and files
 

@@ -132,12 +132,34 @@ mb_span_t mb_mem_dtb_span(const mb_boot_info_t *MB_NONNULL info) {
     return (mb_span_t){ .ptr = dtb, .len = dtb_sz };
 }
 
+mb_span_t mb_mem_mfs_root_span(const mb_boot_info_t *MB_NONNULL info) {
+    if (!info->has_mfs_root || info->mfs_root_addr.raw == 0ULL || info->mfs_root_size == 0ULL) {
+        return (mb_span_t){ .ptr = nullptr, .len = 0U };
+    }
+    return (mb_span_t){
+        .ptr = (const uint8_t *)kv_to_ptr(info->mfs_root_addr),
+        .len = (size_t)info->mfs_root_size,
+    };
+}
+
 const mb_boot_mem_t *MB_NONNULL mb_mem_boot_info(void) {
     return &g_boot_mem;
 }
 
 mb_paddr_t mb_mem_kernel_root(void) {
     return g_kernel_root_pa;
+}
+
+const mb_mmu_layout_t *MB_NONNULL mb_mem_layout(void) {
+    return &g_layout;
+}
+
+const mb_pt_ops_t *MB_NONNULL mb_mem_pt_ops(void) {
+    return &g_pt_ops;
+}
+
+void *MB_NONNULL mb_mem_phys_to_va(mb_paddr_t pa) {
+    return kv_to_ptr(arch_phys_to_direct(pa));
 }
 
 static uint64_t align_up_4k(uint64_t v) {
@@ -160,8 +182,15 @@ mb_errno_t mb_mem_init(const mb_boot_info_t *MB_NONNULL info) MB_REQUIRES(!&g_ks
         return err;
     }
 
-    /* Subtract kernel image + loader metadata + DTB range from usable RAM. */
-    uint64_t kern_span = align_up_4k(info->kernend.raw - g_image_va_base);
+    /* Subtract kernel image + loader metadata + DTB + mfs_root range from usable RAM. */
+    uint64_t end_va_init = align_up_4k(info->kernend.raw);
+    if (info->has_mfs_root && info->mfs_root_addr.raw != 0ULL && info->mfs_root_size > 0ULL) {
+        uint64_t mfs_end = align_up_4k(info->mfs_root_addr.raw + info->mfs_root_size);
+        if (mfs_end > end_va_init) {
+            end_va_init = mfs_end;
+        }
+    }
+    uint64_t kern_span = end_va_init - g_image_va_base;
     mb_boot_mem_subtract_usable(&g_boot_mem, g_image_pa_base, kern_span);
 
     /* Keep 0..1 MiB reserved on amd64 for AP real-mode SIPI trampoline & legacy BIOS data. */
@@ -200,11 +229,11 @@ mb_errno_t mb_mem_init(const mb_boot_info_t *MB_NONNULL info) MB_REQUIRES(!&g_ks
     }
     memset(boot_table_va(nullptr, g_kernel_root_pa), 0, 4096U);
 
-    /* 1. Map kernel image with strict W^X permissions. */
+    /* 1. Map kernel image + metadata + mfs_root with strict W^X permissions. */
     uint64_t ro_start = g_image_va_base;
     uint64_t text_start = (uint64_t)(uintptr_t)mb_kernel_text_start;
     uint64_t data_start = (uint64_t)(uintptr_t)mb_kernel_data_start;
-    uint64_t end_va = align_up_4k(info->kernend.raw);
+    uint64_t end_va = end_va_init;
     if (end_va < (uint64_t)(uintptr_t)mb_kernel_image_end) {
         end_va = align_up_4k((uint64_t)(uintptr_t)mb_kernel_image_end);
     }
@@ -261,6 +290,27 @@ mb_errno_t mb_mem_init(const mb_boot_info_t *MB_NONNULL info) MB_REQUIRES(!&g_ks
             return err;
         }
     }
+
+    /*
+     * 4b. Pre-populate the top-level root entry for MB_DYNAMIC_BASE on shared-root
+     * ISAs (amd64 & riscv64) so every future user vmspace shares all dynamic kmaps
+     * and kernel stacks allocated after boot.
+     */
+#if !defined(__aarch64__)
+    {
+        uint64_t *root_tbl = boot_table_va(nullptr, g_kernel_root_pa);
+        uint32_t dyn_idx =
+            (uint32_t)((MB_DYNAMIC_BASE >> (12U + 9U * (uint32_t)g_layout.top_level)) & 0x1ffULL);
+        if (root_tbl[dyn_idx] == 0ULL) {
+            mb_paddr_t sub_pa = {};
+            if (!boot_alloc_table(nullptr, &sub_pa)) {
+                return MB_ENOMEM;
+            }
+            memset(boot_table_va(nullptr, sub_pa), 0, 4096U);
+            root_tbl[dyn_idx] = g_layout.make_table(sub_pa);
+        }
+    }
+#endif
 
     /* 5. Switch to the final W^X kernel page tables! */
     arch_table_switch(g_kernel_root_pa.raw);

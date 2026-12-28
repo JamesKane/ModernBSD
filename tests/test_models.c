@@ -702,6 +702,408 @@ static bool run_slock_handoff_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 7: M2 vm_object page slot state machine (EMPTY -> CLAIMED -> RESIDENT)
+ * ========================================================================= */
+
+static bool g_m7_bug = false;
+
+enum : uint64_t {
+    M7_EMPTY = 0ULL,
+    M7_CLAIMED = 1ULL,
+    M7_RESIDENT = 2ULL,
+};
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_state;
+    uint32_t w_frame;
+    uint32_t w_frame_ready;
+    uint32_t w_alloc_count;
+    uint32_t w_saw_uninit;
+    uint32_t w_completed;
+} m7_vmobj_t;
+
+static void m7_init(chk_engine_t *eng, void *raw) {
+    m7_vmobj_t *c = (m7_vmobj_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_state = chk_word_alloc(eng, M7_EMPTY);
+    c->w_frame = chk_word_alloc(eng, 0ULL);
+    c->w_frame_ready = chk_word_alloc(eng, 0ULL);
+    c->w_alloc_count = chk_word_alloc(eng, 0ULL);
+    c->w_saw_uninit = chk_word_alloc(eng, 0ULL);
+    c->w_completed = chk_word_alloc(eng, 0ULL);
+}
+
+static void m7_lock(chk_engine_t *eng, m7_vmobj_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+
+static void m7_unlock(chk_engine_t *eng, m7_vmobj_t *c) {
+    chk_word_store(eng, c->w_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m7_fault_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    m7_vmobj_t *c = (m7_vmobj_t *)raw;
+    for (;;) {
+        m7_lock(eng, c);
+        uint64_t st = chk_word_load(eng, c->w_state, CHK_MO_ACQUIRE);
+        if (st == M7_RESIDENT) {
+            if (chk_word_load(eng, c->w_frame_ready, CHK_MO_ACQUIRE) == 0ULL) {
+                chk_word_store(eng, c->w_saw_uninit, 1ULL, CHK_MO_SEQ_CST);
+            }
+            m7_unlock(eng, c);
+            (void)chk_word_fetch_add(eng, c->w_completed, 1ULL, CHK_MO_ACQ_REL);
+            return;
+        }
+        if (st == M7_CLAIMED) {
+            m7_unlock(eng, c);
+            if (chk_word_peek(eng, c->w_state) == M7_CLAIMED) {
+                chk_block(eng);
+            }
+            continue;
+        }
+        /* st == M7_EMPTY */
+        if (!g_m7_bug) {
+            /* CLEAN: claim slot under lock before dropping lock to alloc/zero frame. */
+            chk_word_store(eng, c->w_state, M7_CLAIMED, CHK_MO_RELEASE);
+        }
+        m7_unlock(eng, c);
+
+        /* Allocate and zero physical frame outside the object lock. */
+        (void)chk_word_fetch_add(eng, c->w_alloc_count, 1ULL, CHK_MO_ACQ_REL);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_frame_ready, 1ULL, CHK_MO_RELEASE);
+
+        m7_lock(eng, c);
+        chk_word_store(eng, c->w_frame, (uint64_t)aid + 1ULL, CHK_MO_RELEASE);
+        chk_word_store(eng, c->w_state, M7_RESIDENT, CHK_MO_RELEASE);
+        m7_unlock(eng, c);
+        chk_unblock_all(eng);
+        (void)chk_word_fetch_add(eng, c->w_completed, 1ULL, CHK_MO_ACQ_REL);
+        return;
+    }
+}
+
+static void m7_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m7_vmobj_t *c = (m7_vmobj_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_alloc_count) <= 1ULL,
+               "vm_object allocated duplicate frames for one page slot");
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_saw_uninit) == 0ULL,
+               "vm_object exposed uninitialized frame");
+    if (at_end) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_state) == M7_RESIDENT,
+                   "vm_object slot not resident at end");
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_completed) == 2ULL,
+                   "vm_object fault actor did not complete");
+    }
+}
+
+static bool run_vmobj_slot_model(bool bug) {
+    g_m7_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "fault-cpu0", .fn = m7_fault_actor, .cpu = 0U, .is_irq = false },
+        { .name = "fault-cpu1", .fn = m7_fault_actor, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "vmobj-slot-claim",
+        .state_size = sizeof(m7_vmobj_t),
+        .init_fn = m7_init,
+        .invariant_fn = m7_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 60U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "vmobj failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Model 8: M2 vnode lifecycle (ACTIVE <-> CACHED <-> RECLAIMING -> DEAD)
+ * ========================================================================= */
+
+static bool g_m8_bug = false;
+
+enum : uint64_t {
+    M8_ACTIVE = 0ULL,
+    M8_CACHED = 1ULL,
+    M8_RECLAIMING = 2ULL,
+    M8_DEAD = 3ULL,
+};
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_state;
+    uint32_t w_refs;
+    uint32_t w_handed_dead;
+    uint32_t w_reclaimed_active;
+} m8_vnode_t;
+
+static void m8_init(chk_engine_t *eng, void *raw) {
+    m8_vnode_t *c = (m8_vnode_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_state = chk_word_alloc(eng, M8_CACHED);
+    c->w_refs = chk_word_alloc(eng, 0ULL);
+    c->w_handed_dead = chk_word_alloc(eng, 0ULL);
+    c->w_reclaimed_active = chk_word_alloc(eng, 0ULL);
+}
+
+static void m8_lock(chk_engine_t *eng, m8_vnode_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+
+static void m8_unlock(chk_engine_t *eng, m8_vnode_t *c) {
+    chk_word_store(eng, c->w_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m8_lookup(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m8_vnode_t *c = (m8_vnode_t *)raw;
+    m8_lock(eng, c);
+    uint64_t st = chk_word_load(eng, c->w_state, CHK_MO_ACQUIRE);
+    bool got_ref = false;
+    if (g_m8_bug) {
+        /* BUG: retain cached vnode without rejecting RECLAIMING/DEAD state. */
+        (void)chk_word_fetch_add(eng, c->w_refs, 1ULL, CHK_MO_ACQ_REL);
+        if (st == M8_RECLAIMING || st == M8_DEAD) {
+            chk_word_store(eng, c->w_handed_dead, 1ULL, CHK_MO_SEQ_CST);
+        } else {
+            chk_word_store(eng, c->w_state, M8_ACTIVE, CHK_MO_RELEASE);
+        }
+        got_ref = true;
+    } else {
+        if (st == M8_ACTIVE || st == M8_CACHED) {
+            (void)chk_word_fetch_add(eng, c->w_refs, 1ULL, CHK_MO_ACQ_REL);
+            chk_word_store(eng, c->w_state, M8_ACTIVE, CHK_MO_RELEASE);
+            got_ref = true;
+        }
+    }
+    m8_unlock(eng, c);
+
+    if (got_ref) {
+        chk_yield(eng);
+        uint64_t cur = chk_word_load(eng, c->w_state, CHK_MO_ACQUIRE);
+        if (cur == M8_RECLAIMING || cur == M8_DEAD) {
+            chk_word_store(eng, c->w_handed_dead, 1ULL, CHK_MO_SEQ_CST);
+        }
+        m8_lock(eng, c);
+        uint64_t prev = chk_word_fetch_add(eng, c->w_refs, (uint64_t)-1LL, CHK_MO_ACQ_REL);
+        if (prev == 1ULL && chk_word_load(eng, c->w_state, CHK_MO_ACQUIRE) == M8_ACTIVE) {
+            chk_word_store(eng, c->w_state, M8_CACHED, CHK_MO_RELEASE);
+        }
+        m8_unlock(eng, c);
+    }
+}
+
+static void m8_reclaim(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m8_vnode_t *c = (m8_vnode_t *)raw;
+    m8_lock(eng, c);
+    if (chk_word_load(eng, c->w_state, CHK_MO_ACQUIRE) != M8_CACHED ||
+        chk_word_load(eng, c->w_refs, CHK_MO_ACQUIRE) != 0ULL) {
+        m8_unlock(eng, c);
+        return;
+    }
+    chk_word_store(eng, c->w_state, M8_RECLAIMING, CHK_MO_RELEASE);
+    m8_unlock(eng, c);
+
+    /* Simulate backing object teardown outside vnode lock. */
+    chk_yield(eng);
+
+    m8_lock(eng, c);
+    if (chk_word_load(eng, c->w_refs, CHK_MO_ACQUIRE) != 0ULL) {
+        chk_word_store(eng, c->w_reclaimed_active, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, c->w_state, M8_DEAD, CHK_MO_RELEASE);
+    m8_unlock(eng, c);
+}
+
+static void m8_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m8_vnode_t *c = (m8_vnode_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_handed_dead) == 0ULL,
+               "vnode lookup returned RECLAIMING or DEAD vnode");
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_reclaimed_active) == 0ULL,
+               "vnode reclaimed while live reference was held");
+}
+
+static bool run_vnode_lifecycle_model(bool bug) {
+    g_m8_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "lookup", .fn = m8_lookup, .cpu = 0U, .is_irq = false },
+        { .name = "reclaim", .fn = m8_reclaim, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "vnode-lifecycle",
+        .state_size = sizeof(m8_vnode_t),
+        .init_fn = m8_init,
+        .invariant_fn = m8_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 60U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "vnode failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Model 9: M2 proc exit / wait4 lost-wakeup race
+ * ========================================================================= */
+
+static bool g_m9_bug = false;
+
+enum : uint64_t {
+    M9_ALIVE = 0ULL,
+    M9_ZOMBIE = 1ULL,
+    M9_REAPED = 2ULL,
+};
+
+typedef struct {
+    uint32_t w_pt_lock;
+    uint32_t w_child_state;
+    uint32_t w_parent_sleeping;
+    uint32_t w_reaped;
+} m9_proc_wait_t;
+
+static void m9_init(chk_engine_t *eng, void *raw) {
+    m9_proc_wait_t *c = (m9_proc_wait_t *)raw;
+    c->w_pt_lock = chk_word_alloc(eng, 0ULL);
+    c->w_child_state = chk_word_alloc(eng, M9_ALIVE);
+    c->w_parent_sleeping = chk_word_alloc(eng, 0ULL);
+    c->w_reaped = chk_word_alloc(eng, 0ULL);
+}
+
+static void m9_lock(chk_engine_t *eng, m9_proc_wait_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_pt_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_pt_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+
+static void m9_unlock(chk_engine_t *eng, m9_proc_wait_t *c) {
+    chk_word_store(eng, c->w_pt_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m9_child_exit(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m9_proc_wait_t *c = (m9_proc_wait_t *)raw;
+    if (g_m9_bug) {
+        /* BUG: wake wait_children BEFORE transitioning state to ZOMBIE. */
+        if (chk_word_load(eng, c->w_parent_sleeping, CHK_MO_ACQUIRE) != 0ULL) {
+            chk_word_store(eng, c->w_parent_sleeping, 0ULL, CHK_MO_SEQ_CST);
+            chk_unblock(eng, 1U);
+        }
+        chk_yield(eng);
+        m9_lock(eng, c);
+        chk_word_store(eng, c->w_child_state, M9_ZOMBIE, CHK_MO_RELEASE);
+        m9_unlock(eng, c);
+    } else {
+        /* CLEAN: transition to ZOMBIE and wake parent under proctree_lock. */
+        m9_lock(eng, c);
+        chk_word_store(eng, c->w_child_state, M9_ZOMBIE, CHK_MO_RELEASE);
+        if (chk_word_load(eng, c->w_parent_sleeping, CHK_MO_ACQUIRE) != 0ULL) {
+            chk_word_store(eng, c->w_parent_sleeping, 0ULL, CHK_MO_SEQ_CST);
+            chk_unblock(eng, 1U);
+        }
+        m9_unlock(eng, c);
+    }
+}
+
+static void m9_parent_wait(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m9_proc_wait_t *c = (m9_proc_wait_t *)raw;
+    for (;;) {
+        m9_lock(eng, c);
+        if (chk_word_load(eng, c->w_child_state, CHK_MO_ACQUIRE) == M9_ZOMBIE) {
+            chk_word_store(eng, c->w_child_state, M9_REAPED, CHK_MO_RELEASE);
+            chk_word_store(eng, c->w_reaped, 1ULL, CHK_MO_SEQ_CST);
+            m9_unlock(eng, c);
+            return;
+        }
+        chk_word_store(eng, c->w_parent_sleeping, 1ULL, CHK_MO_RELEASE);
+        m9_unlock(eng, c);
+        while (chk_word_peek(eng, c->w_parent_sleeping) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+
+static void m9_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    if (!at_end) {
+        return;
+    }
+    m9_proc_wait_t *c = (m9_proc_wait_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_reaped) == 1ULL,
+               "parent wait4 missed child exit (lost wakeup)");
+}
+
+static bool run_proc_exit_wait_model(bool bug) {
+    g_m9_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "child-exit", .fn = m9_child_exit, .cpu = 0U, .is_irq = false },
+        { .name = "parent-wait", .fn = m9_parent_wait, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "proc-exit-wait",
+        .state_size = sizeof(m9_proc_wait_t),
+        .init_fn = m9_init,
+        .invariant_fn = m9_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 60U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "proc-exit-wait failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    return ok;
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -730,6 +1132,18 @@ int main(void) {
     must(run_slock_handoff_model(false), "clean slock handoff must pass");
     must(!run_slock_handoff_model(true), "planted bug: unconditional unlock must be caught");
 
-    printf("test_models: 6 kernel models passed, 9/9 planted bugs caught by check/\n");
+    /* 7. M2 vm_object page slot claim state machine */
+    must(run_vmobj_slot_model(false), "clean vm_object slot claim must pass");
+    must(!run_vmobj_slot_model(true), "planted bug: missing CLAIMED state must be caught");
+
+    /* 8. M2 vnode lifecycle lookup vs reclaim */
+    must(run_vnode_lifecycle_model(false), "clean vnode lifecycle must pass");
+    must(!run_vnode_lifecycle_model(true), "planted bug: retaining RECLAIMING vnode must be caught");
+
+    /* 9. M2 proc exit vs wait4 wakeup ordering */
+    must(run_proc_exit_wait_model(false), "clean proc exit/wait must pass");
+    must(!run_proc_exit_wait_model(true), "planted bug: wake before ZOMBIE must be caught");
+
+    printf("test_models: 9 kernel models passed, 12/12 planted bugs caught by check/\n");
     return 0;
 }

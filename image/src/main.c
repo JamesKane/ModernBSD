@@ -14,9 +14,13 @@
 #include <arch/percpu.h>
 #include <arch/platform.h>
 #include <arch/trap.h>
+#include <contract/syscall.h>
 #include <core/debug.h>
 #include <core/exec.h>
 #include <core/mem.h>
+#include <services/proc.h>
+#include <services/tty.h>
+#include <services/vfs.h>
 #include <machine/graph.h>
 #include <mb/list.h>
 #include <mb/log.h>
@@ -559,19 +563,107 @@ static void run_m1_smp_tests(void) {
     mb_sleepable_release(&can_sleep);
 }
 
-[[noreturn]] void kernel_main(uint64_t metadata_va, uint64_t kernend_va, uint64_t phys_base) {
-    mb_boot_info_t info = {};
-    mb_errno_t err = arch_parse_boot_info(metadata_va, kernend_va, phys_base, &info);
+static mb_boot_info_t g_boot_info;
+
+static void boot_userland_from_mfs_root(const mb_boot_info_t *MB_NONNULL info) {
+    mb_tty_init();
+    mb_vfs_init();
+    mb_syscall_init(info);
+
+    mb_mount_t *root_mnt = nullptr;
+    if (mb_is_err(mb_tmpfs_mount(nullptr, "/", &root_mnt)) || root_mnt == nullptr) {
+        mb_platform_panic("tmpfs root mount failed");
+    }
+    mb_vfs_set_root(root_mnt);
+
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+
+    mb_span_t tar = mb_mem_mfs_root_span(info);
+    mb_logf("  rootfs: unpacking mfs_root (%zu bytes) into tmpfs...\n", tar.len);
+    mb_errno_t err = mb_tmpfs_unpack_tar(root_mnt, tar, &can_sleep);
     if (mb_is_err(err)) {
-        mb_logf("ModernBSD M1: FAILED to parse loader.efi metadata (%s)\nMB_BOOT_FAIL\n",
+        mb_logf("  rootfs: unpack failed (%s)\n", mb_errno_name(err));
+        mb_platform_panic("mfs_root tar unpack failed");
+    }
+
+    /* Ensure /dev exists and mount devfs there. */
+    mb_vnode_t *dev_vp = nullptr;
+    if (mb_is_err(mb_vfs_lookup_at(root_mnt->root, "dev", true, &dev_vp)) || dev_vp == nullptr) {
+        if (root_mnt->root != nullptr && root_mnt->root->ops->mkdir != nullptr) {
+            (void)root_mnt->root->ops->mkdir(root_mnt->root, "dev", 0755U, 0U, 0U, &dev_vp);
+        }
+    }
+    if (dev_vp != nullptr) {
+        mb_mount_t *dev_mnt = nullptr;
+        if (mb_is_err(mb_devfs_mount(dev_vp, "/dev", &dev_mnt))) {
+            mb_platform_panic("devfs mount failed");
+        }
+        mb_vnode_release(dev_vp);
+    }
+
+    /* Ensure /tmp exists with 01777 for shell pipelines/heredocs/subshells. */
+    mb_vnode_t *tmp_vp = nullptr;
+    if (mb_is_err(mb_vfs_lookup_at(root_mnt->root, "tmp", true, &tmp_vp)) || tmp_vp == nullptr) {
+        if (root_mnt->root != nullptr && root_mnt->root->ops->mkdir != nullptr) {
+            (void)root_mnt->root->ops->mkdir(root_mnt->root, "tmp", 01777U, 0U, 0U, &tmp_vp);
+        }
+    }
+    if (tmp_vp != nullptr) {
+        mb_vnode_release(tmp_vp);
+    }
+
+    const char *init_path = "/rescue/init";
+    const char *interactive_env = arch_boot_kenv_find(info, "modernbsd.interactive");
+    bool single_user = (interactive_env != nullptr && interactive_env[0] == '1');
+
+    const char *argv_multi[] = { "/rescue/init", nullptr };
+    const char *argv_single[] = { "/rescue/init", "-s", nullptr };
+    const char *envp[] = {
+        "PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin",
+        "HOME=/",
+        "TERM=vt100",
+        nullptr,
+    };
+
+    mb_logf("  userland: launching PID 1 (%s%s)\n", init_path, single_user ? " -s" : "");
+    err = mb_proc_spawn_init(init_path, single_user ? argv_single : argv_multi, envp, nullptr);
+    mb_sleepable_release(&can_sleep);
+    if (mb_is_err(err)) {
+        mb_logf("  userland: spawn_init failed (%s)\n", mb_errno_name(err));
+        mb_platform_panic("mb_proc_spawn_init failed");
+    }
+
+    /* Boot thread retires into scheduler idle/sleep loop while PID 1 runs on all 4 CPUs. */
+    mb_sleepable_acquire(&can_sleep);
+    for (;;) {
+        mb_sleep_ms(1000ULL, &can_sleep);
+    }
+}
+
+[[noreturn]] void kernel_main(uint64_t metadata_va, uint64_t kernend_va, uint64_t phys_base) {
+    mb_errno_t err = arch_parse_boot_info(metadata_va, kernend_va, phys_base, &g_boot_info);
+    if (mb_is_err(err)) {
+        mb_logf("ModernBSD: FAILED to parse loader.efi metadata (%s)\nMB_BOOT_FAIL\n",
                 mb_errno_name(err));
         arch_halt_forever();
     }
 
-    arch_print_boot_info(&info);
+    arch_print_boot_info(&g_boot_info);
     run_m0_self_tests();
     run_arch_core_self_tests();
-    run_memory_and_machine_tests(&info);
+    run_memory_and_machine_tests(&g_boot_info);
+
+    if (g_boot_info.has_mfs_root) {
+        if (mb_is_err(mb_exec_init(&g_machine_graph))) {
+            mb_platform_panic("mb_exec_init failed");
+        }
+        if (mb_is_err(mb_smp_start_all(&g_machine_graph))) {
+            mb_platform_panic("mb_smp_start_all failed");
+        }
+        boot_userland_from_mfs_root(&g_boot_info);
+    }
+
     run_m1_smp_tests();
     mb_logf("MB_FOUNDATION_OK\nMB_M1_OK\nMB_BOOT_OK\n");
     mb_stop_other_cpus();

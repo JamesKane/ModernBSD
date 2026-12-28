@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+mb_c_module(lib_core
+  LAYER 2
+  PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  SOURCES
+    src/maps.c
+    src/archive.c
+    src/elf.c
+    src/signals.c
+  DEPS foundation
+)

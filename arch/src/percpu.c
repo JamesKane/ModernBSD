@@ -126,8 +126,8 @@ void *MB_NULLABLE arch_current_thread(void) {
     /* Sound: single atomic load from %gs:8 (current thread pointer). */
     __asm__("movq %%gs:8, %0" : "=r"(t));
 #elif defined(__aarch64__)
-    /* Sound: SP_EL0 caches current thread pointer in kernel mode (1 instruction). */
-    __asm__("mrs %0, sp_el0" : "=r"(t));
+    /* Sound: load current thread pointer from [TPIDR_EL1, #8] (SP_EL0 belongs to EL0 userland). */
+    __asm__("mrs %0, tpidr_el1; ldr %0, [%0, #8]" : "=r"(t));
 #elif defined(__riscv)
     /* Sound: single load from 8(tp) (current thread pointer). */
     __asm__("ld %0, 8(tp)" : "=r"(t));
@@ -143,9 +143,6 @@ void arch_set_current_thread(void *MB_NULLABLE thread, uint64_t stack_top) {
     if (pc->port != nullptr) {
         ((struct amd64_tss *)pc->port)->rsp0 = stack_top;
     }
-#elif defined(__aarch64__)
-    /* Sound: keep SP_EL0 synchronized with percpu->thread. */
-    __asm__ volatile("msr sp_el0, %0" : : "r"(thread) : "memory");
 #endif
 }
 

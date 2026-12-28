@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Why assembly: RISC-V S-mode trap entry vector, bit-14 kernel stack overflow
- * check, trapframe save/restore preserving current hart's tp across migration.
+ * Why assembly: RISC-V S-mode trap entry vector with U-mode sscratch/tp/sp
+ * swapping, bit-14 kernel stack overflow check, trapframe save/restore, and
+ * user-mode entry via sret.
  */
 
 #include <arch/percpu.h>
@@ -12,7 +13,14 @@
 .globl riscv_trap_vector
 .type riscv_trap_vector, @function
 riscv_trap_vector:
-    /* Save t0 into per-CPU scratch to test bit 14 of (sp - 288). */
+    /* Swap tp with sscratch:
+     *   From S-mode: sscratch == 0 -> tp becomes 0, swap back.
+     *   From U-mode: sscratch == mb_percpu_t* -> tp becomes percpu, sscratch holds user tp! */
+    csrrw tp, sscratch, tp
+    bnez tp, .Lfrom_user
+
+    /* Came from S-mode: restore kernel tp and keep sscratch == 0. */
+    csrrw tp, sscratch, tp
     sd t0, MB_PERCPU_SCRATCH0(tp)
     addi t0, sp, -288
     srli t0, t0, 14
@@ -28,17 +36,33 @@ riscv_trap_vector:
     addi sp, sp, -288
     ld t0, MB_PERCPU_SCRATCH1(tp)
     sd t0, 8(sp)
-    j 2f
+    j .Lsave_common_kern
 1:
     addi sp, sp, -288
     addi t0, sp, 288
     sd t0, 8(sp)
-2:
-    sd ra, 0(sp)
-    sd gp, 16(sp)
+.Lsave_common_kern:
     sd tp, 24(sp)
     ld t0, MB_PERCPU_SCRATCH0(tp)
     sd t0, 32(sp)
+    j .Lsave_rest
+
+.Lfrom_user:
+    /* tp = mb_percpu_t*, sscratch = user tp, sp = user sp. */
+    sd sp, MB_PERCPU_SCRATCH0(tp)
+    sd t0, MB_PERCPU_SCRATCH1(tp)
+    ld sp, MB_PERCPU_KSTACK_TOP(tp)
+    addi sp, sp, -288
+    ld t0, MB_PERCPU_SCRATCH0(tp)
+    sd t0, 8(sp)                     /* save user sp */
+    csrrw t0, sscratch, zero         /* read user tp and reset sscratch = 0 for S-mode */
+    sd t0, 24(sp)                    /* save user tp */
+    ld t0, MB_PERCPU_SCRATCH1(tp)
+    sd t0, 32(sp)                    /* save user t0 */
+
+.Lsave_rest:
+    sd ra, 0(sp)
+    sd gp, 16(sp)
     sd t1, 40(sp)
     sd t2, 48(sp)
     sd t3, 56(sp)
@@ -76,16 +100,15 @@ riscv_trap_vector:
 
     mv a0, sp
     call arch_trap_enter
+    csrci sstatus, 2
 
+riscv_trap_return:
     ld t0, 248(sp)
     ld t1, 256(sp)
     csrw sepc, t0
     csrw sstatus, t1
     ld ra, 0(sp)
     ld gp, 16(sp)
-    /* Do NOT restore tp on return to kernel: thread may have migrated to another hart. */
-    ld t0, 32(sp)
-    ld t1, 40(sp)
     ld t2, 48(sp)
     ld t3, 56(sp)
     ld t4, 64(sp)
@@ -111,10 +134,49 @@ riscv_trap_vector:
     ld a5, 224(sp)
     ld a6, 232(sp)
     ld a7, 240(sp)
+
+    /* Check SSTATUS.SPP (bit 8): 0 => returning to U-mode, 1 => returning to S-mode. */
+    andi t0, t1, 256
+    bnez t0, .Lret_kern
+
+    /* Returning to U-mode: park current hart's percpu in sscratch, restore user tp & sp! */
+    csrw sscratch, tp
+    ld tp, 24(sp)
+    ld t0, 32(sp)
+    ld t1, 40(sp)
+    ld sp, 8(sp)
+    sret
+
+.Lret_kern:
+    /* Returning to S-mode: keep current hart's tp (thread may have migrated). */
+    ld t0, 32(sp)
+    ld t1, 40(sp)
     addi sp, sp, 288
     sret
+
 99:
     csrci sstatus, 2
     wfi
     j 99b
 .size riscv_trap_vector, . - riscv_trap_vector
+
+/* [[noreturn]] void arch_user_enter(const mb_trapframe_t *tf [a0]); */
+.globl arch_user_enter
+.type arch_user_enter, @function
+arch_user_enter:
+    csrci sstatus, 2
+    ld sp, MB_PERCPU_KSTACK_TOP(tp)
+    addi sp, sp, -288
+    /* Copy backwards (memmove-safe when tf lives on this thread's kernel stack <= sp). */
+    addi a0, a0, 288
+    addi t0, sp, 288
+    li t1, 36                        /* 36 * 8 = 288 bytes */
+1:
+    addi a0, a0, -8
+    addi t0, t0, -8
+    ld t2, 0(a0)
+    sd t2, 0(t0)
+    addi t1, t1, -1
+    bnez t1, 1b
+    j riscv_trap_return
+.size arch_user_enter, . - arch_user_enter

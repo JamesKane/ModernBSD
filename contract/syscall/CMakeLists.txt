@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+mb_c_module(syscall_contract
+  LAYER 6
+  PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  SOURCES
+    src/dispatch.c
+    src/sys_mem.c
+    src/sys_proc.c
+    src/sys_vfs.c
+    src/sys_sysctl.c
+  DEPS foundation arch lib_core core services abi_freebsd
+)

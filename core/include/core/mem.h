@@ -117,6 +117,7 @@ enum mb_frame_use : uint8_t {
     MB_USE_STACK = 3,
     MB_USE_SLAB = 4,
     MB_USE_DUMP = 5,
+    MB_USE_USER = 6,
 };
 
 typedef struct {
@@ -265,8 +266,12 @@ void mb_kfree(void *MB_NULLABLE ptr, size_t size, size_t align);
 [[nodiscard]] mb_errno_t mb_mem_init(const mb_boot_info_t *MB_NONNULL info);
 const mb_boot_mem_t *MB_NONNULL mb_mem_boot_info(void);
 mb_paddr_t mb_mem_kernel_root(void);
+const mb_mmu_layout_t *MB_NONNULL mb_mem_layout(void);
+const mb_pt_ops_t *MB_NONNULL mb_mem_pt_ops(void);
+void *MB_NONNULL mb_mem_phys_to_va(mb_paddr_t pa);
 mb_fw_reader_t mb_mem_fw_reader(void);
 mb_span_t mb_mem_dtb_span(const mb_boot_info_t *MB_NONNULL info);
+mb_span_t mb_mem_mfs_root_span(const mb_boot_info_t *MB_NONNULL info);
 
 [[nodiscard]] mb_errno_t mb_kmap_memory(size_t pages, enum mb_prot prot,
                                         mb_kvaddr_t *MB_NONNULL out_va);

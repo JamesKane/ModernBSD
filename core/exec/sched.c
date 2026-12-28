@@ -9,9 +9,11 @@
 #include <arch/context.h>
 #include <arch/percpu.h>
 #include <arch/platform.h>
+#include <arch/user.h>
 #include <core/debug.h>
 #include <core/exec.h>
 #include <core/mem.h>
+#include <core/vm.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 
@@ -377,6 +379,15 @@ void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lo
 
     next->state = MB_TH_RUNNING;
     atomic_store_explicit(&next->on_cpu, cid, memory_order_release);
+    if (cur->vmspace != nullptr) {
+        cur->user_tls = arch_user_get_tls();
+    }
+    if (next->vmspace != cur->vmspace) {
+        mb_vmspace_activate(next->vmspace);
+    }
+    if (next->vmspace != nullptr) {
+        arch_user_set_tls(next->user_tls);
+    }
     arch_set_current_thread(next, next->stack_top);
 
     mb_thread_t *left = (mb_thread_t *)arch_context_switch(&cur->saved_sp, next->saved_sp, cur);

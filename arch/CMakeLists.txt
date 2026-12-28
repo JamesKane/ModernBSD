@@ -9,6 +9,7 @@ mb_c_module(arch
     src/percpu.c
     src/platform_hw.c
     src/trap.c
+    src/user.c
   PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
   DEPS foundation abi_loader
 )

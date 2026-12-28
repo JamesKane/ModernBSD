@@ -3,7 +3,7 @@
 mb_c_module(kernel_image
   LAYER 7
   SOURCES src/main.c
-  DEPS foundation arch machine core abi_freebsd abi_netlink
+  DEPS foundation arch machine core services syscall_contract abi_freebsd abi_netlink
 )
 
 # FreeBSD's loader.efi requires a non-empty PT_DYNAMIC segment; lld emits one for
@@ -26,7 +26,7 @@ target_include_directories(kernel PRIVATE
   "${PROJECT_SOURCE_DIR}/foundation/include"
   "${PROJECT_SOURCE_DIR}/foundation/generated"
 )
-target_link_libraries(kernel PRIVATE kernel_image core machine arch abi_loader abi_freebsd abi_netlink foundation --as-needed "${_empty_so}")
+target_link_libraries(kernel PRIVATE kernel_image syscall_contract services core machine lib_core arch abi_loader abi_freebsd abi_netlink foundation --as-needed "${_empty_so}")
 
 set(_ld_script "${CMAKE_CURRENT_SOURCE_DIR}/kernel.ld")
 set(_extra_ld_flags)

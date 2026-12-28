@@ -4,8 +4,10 @@
  * ISA-neutral trap dispatch, .fixups fault recovery, and trapframe accessors.
  */
 
+#include <arch/address_map.h>
 #include <arch/boot.h>
 #include <arch/percpu.h>
+#include <arch/platform.h>
 #include <arch/trap.h>
 #include <mb/log.h>
 #include <mb/sync.h>
@@ -167,6 +169,17 @@ static mb_trap_info_t decode_trap(const mb_trapframe_t *MB_NONNULL tf) {
     return info;
 }
 
+void arch_syscall_enter(mb_trapframe_t *MB_NONNULL tf) {
+    arch_irq_enable();
+    if (g_handlers_ready && g_handlers.on_syscall != nullptr) {
+        g_handlers.on_syscall(tf);
+    }
+    if (g_handlers_ready && g_handlers.before_user_return != nullptr) {
+        g_handlers.before_user_return(tf);
+    }
+    arch_irq_disable();
+}
+
 void arch_trap_enter(mb_trapframe_t *MB_NONNULL tf) {
     mb_trap_info_t info = decode_trap(tf);
 
@@ -184,14 +197,32 @@ void arch_trap_enter(mb_trapframe_t *MB_NONNULL tf) {
                 arch_percpu()->on_emergency_stack == 0ULL) {
                 g_handlers.before_return(tf);
             }
+            if (info.from_user && g_handlers.before_user_return != nullptr) {
+                arch_irq_enable();
+                g_handlers.before_user_return(tf);
+                arch_irq_disable();
+            }
         }
         return;
     }
 
-    /* Check .fixups table for safe fault-recovering kernel probes / user copies. */
+    if (info.kind == MB_TRAP_SYSCALL && info.from_user) {
+#if defined(__riscv)
+        tf->sepc += 4ULL; /* RISC-V sepc points at ecall; advance past 4-byte instruction. */
+#endif
+        arch_syscall_enter(tf);
+        return;
+    }
+
+    /* Kernel page fault at a .fixups PC:
+     * If faulting on a user address, try demand-paging/COW via on_trap first! */
     if (info.kind == MB_TRAP_PAGE_FAULT && !info.from_user) {
         uint64_t resume = lookup_fixup(info.pc);
         if (resume != 0ULL) {
+            if (info.fault_addr < MB_USER_MAX_VA && g_handlers_ready &&
+                g_handlers.on_trap(&info, tf) == MB_TRAP_HANDLED) {
+                return;
+            }
             set_tf_pc(tf, resume);
             return;
         }
@@ -201,6 +232,11 @@ void arch_trap_enter(mb_trapframe_t *MB_NONNULL tf) {
         if (g_handlers.before_return != nullptr && arch_tf_irq_was_enabled(tf) &&
             arch_percpu()->on_emergency_stack == 0ULL) {
             g_handlers.before_return(tf);
+        }
+        if (info.from_user && g_handlers.before_user_return != nullptr) {
+            arch_irq_enable();
+            g_handlers.before_user_return(tf);
+            arch_irq_disable();
         }
         return;
     }

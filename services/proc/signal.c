@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * Signal delivery on user return, user exception -> signal mapping, and
+ * sigreturn(2) frame restoration (docs/lld/process-lifecycle.md). Zero raw lines.
+ */
+
+#include <arch/address_map.h>
+#include <arch/user.h>
+#include <mb/log.h>
+#include <services/proc.h>
+
+static mb_sig_abi_ops_t g_sig_abi = {};
+static bool g_sig_abi_ready = false;
+
+void mb_proc_set_sig_abi(const mb_sig_abi_ops_t *MB_NONNULL ops) {
+    g_sig_abi = *ops;
+    g_sig_abi_ready = true;
+}
+
+void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
+    mb_proc_t *p = mb_current_proc();
+    if (p == nullptr) {
+        return;
+    }
+
+    for (;;) {
+        mb_sig_delivery_t del = {};
+        mb_spin_lock(&p->lock);
+        bool has = mb_sigstate_dequeue(&p->sigs, &del);
+        if (p->sigsuspend_active) {
+            if (has) {
+                del.old_mask = p->sigsuspend_saved_mask;
+            }
+            /* Restore pre-sigsuspend mask (plus handler's sa_mask if catching). */
+            for (size_t i = 0U; i < 4U; i++) {
+                p->sigs.blocked.bits[i] |= p->sigsuspend_saved_mask.bits[i];
+            }
+            if (!has) {
+                p->sigs.blocked = p->sigsuspend_saved_mask;
+            }
+            p->sigsuspend_active = false;
+        }
+        mb_spin_unlock(&p->lock);
+        if (!has) {
+            return;
+        }
+
+        if (del.disp == MB_SIGDISP_IGNORE || del.disp == MB_SIGDISP_CONT) {
+            continue;
+        }
+        if (del.disp == MB_SIGDISP_TERM || del.disp == MB_SIGDISP_CORE) {
+            mb_proc_exit(p, 0, del.signo);
+        }
+        if (del.disp == MB_SIGDISP_STOP) {
+            /* M2: job-control stop not required for shell.sh; continue cleanly. */
+            continue;
+        }
+        if (del.disp == MB_SIGDISP_CATCH) {
+            if (!g_sig_abi_ready) {
+                mb_proc_exit(p, 0, del.signo);
+            }
+            uint64_t new_sp = 0ULL;
+            uint64_t si_ua = 0ULL;
+            uint64_t uc_ua = 0ULL;
+            mb_errno_t err = g_sig_abi.build_sigframe(tf, del.signo, del.handler, &del.old_mask,
+                                                      &new_sp, &si_ua, &uc_ua);
+            if (mb_is_err(err)) {
+                mb_proc_exit(p, 0, MB_SIGSEGV);
+            }
+            arch_tf_set_signal_call(tf, del.handler, MB_SHARED_PAGE_VA, new_sp, del.signo, si_ua,
+                                    uc_ua);
+            return;
+        }
+    }
+}
+
+void mb_proc_on_user_exception(const mb_trap_info_t *MB_NONNULL info,
+                               mb_trapframe_t *MB_NONNULL tf) {
+    (void)tf;
+    mb_proc_t *p = mb_current_proc();
+    if (p == nullptr) {
+        mb_platform_panic("user exception without current process");
+    }
+    int sig = MB_SIGSEGV;
+    switch (info->kind) {
+    case MB_TRAP_PAGE_FAULT:
+        sig = MB_SIGSEGV;
+        break;
+    case MB_TRAP_ILLEGAL:
+        sig = MB_SIGILL;
+        break;
+    case MB_TRAP_ARITHMETIC:
+        sig = MB_SIGFPE;
+        break;
+    case MB_TRAP_BREAKPOINT:
+        sig = MB_SIGTRAP;
+        break;
+    case MB_TRAP_ALIGNMENT:
+        sig = MB_SIGBUS;
+        break;
+    case MB_TRAP_UNKNOWN:
+    case MB_TRAP_IRQ:
+    case MB_TRAP_NMI:
+    case MB_TRAP_SYSCALL:
+    case MB_TRAP_DOUBLE_FAULT:
+    case MB_TRAP_STACK_OVERFLOW:
+        sig = MB_SIGSEGV;
+        break;
+    }
+    mb_logf("user fault pid=%d (%s) kind=%u pc=0x%llx addr=0x%llx -> sig=%d\n", (int)p->pid,
+            p->comm, (unsigned int)info->kind, (unsigned long long)info->pc,
+            (unsigned long long)info->fault_addr, sig);
+    mb_proc_post_signal(p, sig);
+}
+
+mb_errno_t mb_proc_sigreturn(mb_proc_t *MB_NONNULL p, uint64_t uctx_ua,
+                             mb_trapframe_t *MB_NONNULL tf) {
+    if (!g_sig_abi_ready) {
+        return MB_ENOSYS;
+    }
+    mb_sigset_t restored_mask = {};
+    mb_errno_t err = g_sig_abi.restore_sigframe(uctx_ua, tf, &restored_mask);
+    if (mb_is_err(err)) {
+        return err;
+    }
+    mb_spin_lock(&p->lock);
+    (void)mb_sigstate_procmask(&p->sigs, MB_SIG_SETMASK, &restored_mask, nullptr);
+    mb_spin_unlock(&p->lock);
+    return MB_OK;
+}

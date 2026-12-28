@@ -2,7 +2,7 @@
 
 A FreeBSD-compatible kernel in standard modern C23, BSD-2-Clause, for 64-bit UEFI machines. FreeBSD's userland gets what a stock FreeBSD kernel gives it. The inside is redesigned around KaneBSD's architecture: explicit state types, compiler-enforced locking and execution contexts, power-gated hardware access, unified device lifetimes, and first-class heterogeneous compute — written cleanly in ISO C23 without experimental language runtimes.
 
-**Status: M1 (Core kernel) complete (2026-12-27).** Across `amd64`, `arm64`, and `riscv64` in QEMU, FreeBSD's unmodified `loader.efi` boots ModernBSD onto final W^X kernel page tables, direct-mapped RAM, 48-byte frame records, Bonwick-Adams slab zones, Layer 2 ACPI/FDT machine graphs, and 4/4 online CPUs passing SMP self-tests for memory, threads, priority-inheriting sleep locks, shared locks, WITNESS lock ranks, timers, and cross-CPU TLB shootdowns under both random preemption and deterministic allocation-failure injection. The C23 stateless model checker (`check/`) verifies 6 kernel concurrency models and catches 9/9 planted bugs, and structured crash dumps decode via `./mb dump`. Next is **M2 (First program)**.
+**Status: M2 (First program) complete (2026-12-27).** Across `amd64`, `arm64`, and `riscv64` in QEMU on 4 CPUs, FreeBSD's unmodified `loader.efi` boots ModernBSD with an `mfs_root` POSIX ustar rootfs unpacked into `tmpfs` and launches unmodified FreeBSD `/rescue/init`, `/rescue/sh`, and dynamic ELF binaries (`/libexec/ld-elf.so.1`, `/usr/bin/uname`, `/usr/bin/grep`). Both `tests/oracle/shell.sh` and `tests/oracle/diff_calls.sh` match the stock FreeBSD 16.0-CURRENT oracle byte-for-byte via `./mb compare`, and `./mb interactive` verifies live typed `/rescue/sh` sessions (line discipline, backspace editing, and `Ctrl-C` `SIGINT` delivery through the per-ISA shared-page `sigcode` trampoline and `SYS_sigreturn`) on all three ISAs. The C23 stateless model checker (`check/`) verifies 9 kernel concurrency models and catches 12/12 planted bugs, while `lib/`, `machine/`, `services/`, and `contract/syscall/` contain zero raw-boundary lines. Next is **M3 (Disks and files)**.
 
 ## Read in this order
 
@@ -41,6 +41,8 @@ Requires Clang 23 (`clang`, `ld.lld`, `llvm-ar`, `llvm-ranlib`, `llvm-nm`), CMak
 ./mb build [isa...]               # build the kernel for amd64, arm64, riscv64
 ./mb boot [isa...]                # build and boot ModernBSD in QEMU via stock loader.efi
 ./mb oracle [script] [isa...]     # run script on stock FreeBSD GENERIC oracle in QEMU
+./mb compare [script] [isa...]    # run script on ModernBSD vs stock FreeBSD oracle and diff transcripts
+./mb interactive [isa...]         # run automated interactive typed /rescue/sh TTY session on ModernBSD
 ./mb measure [--local] [isa...]   # trace stock FreeBSD contract with DTrace in QEMU
 ./mb test                         # run checks, abi --check, probes, host ASan/UBSan & negative checks
 ./mb help                         # list all commands

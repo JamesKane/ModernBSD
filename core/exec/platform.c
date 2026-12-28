@@ -6,6 +6,7 @@
  * IPIs, and brings up all secondary CPUs (docs/lld/machine-graph.md & threads.md).
  */
 
+#include <arch/address_map.h>
 #include <arch/boot.h>
 #include <arch/context.h>
 #include <arch/percpu.h>
@@ -14,6 +15,7 @@
 #include <core/debug.h>
 #include <core/exec.h>
 #include <core/mem.h>
+#include <core/vm.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 
@@ -30,6 +32,11 @@ static uint64_t g_ap_estacks[MB_MAX_CPUS];
 static atomic_uint_least32_t g_cpu_online[MB_MAX_CPUS];
 static atomic_uint_least32_t g_online_count = 1U;
 static uint8_t g_peer_model = 0U;
+static mb_user_hooks_t g_user_hooks = {};
+
+void mb_exec_set_user_hooks(const mb_user_hooks_t *MB_NONNULL hooks) {
+    g_user_hooks = *hooks;
+}
 
 uint32_t mb_online_cpu_count(void) {
     return atomic_load_explicit(&g_online_count, memory_order_acquire);
@@ -70,6 +77,9 @@ static void handle_irq(uint32_t vector, mb_trapframe_t *MB_NONNULL tf) {
     if (tok == MB_IRQ_TIMER) {
         arch_intc_eoi(tok);
         mb_timers_irq();
+        if (g_user_hooks.on_timer_tick != nullptr) {
+            g_user_hooks.on_timer_tick();
+        }
         return;
     }
     if (tok == MB_IRQ_IPI_STOP) {
@@ -100,11 +110,40 @@ static void handle_irq(uint32_t vector, mb_trapframe_t *MB_NONNULL tf) {
 
 static enum mb_trap_disp handle_trap(const mb_trap_info_t *MB_NONNULL info,
                                      mb_trapframe_t *MB_NONNULL tf) {
-    if (info->kind == MB_TRAP_BREAKPOINT) {
+    if (info->kind == MB_TRAP_BREAKPOINT && !info->from_user) {
         mb_debugger_enter("breakpoint", tf);
         return MB_TRAP_HANDLED;
     }
+
     mb_thread_t *ct = (mb_thread_t *)arch_current_thread();
+
+    /* Demand paging & COW fault resolution for user virtual addresses. */
+    if (info->kind == MB_TRAP_PAGE_FAULT && info->fault_addr < MB_USER_MAX_VA && ct != nullptr &&
+        ct->vmspace != nullptr && mb_rank_depth() == 0U) {
+        arch_irq_enable();
+        mb_sleepable_t can_sleep = {};
+        mb_sleepable_acquire(&can_sleep);
+        mb_errno_t ferr =
+            mb_vmspace_fault(ct->vmspace, info->fault_addr, info->is_write, info->is_exec,
+                             &can_sleep);
+        mb_sleepable_release(&can_sleep);
+        arch_irq_disable();
+        if (!mb_is_err(ferr)) {
+            return MB_TRAP_HANDLED;
+        }
+        if (!info->from_user) {
+            /* Let .fixups handle bad user address in copyin/copyout -> EFAULT. */
+            return MB_TRAP_UNHANDLED;
+        }
+    }
+
+    if (info->from_user && g_user_hooks.on_user_exception != nullptr) {
+        arch_irq_enable();
+        g_user_hooks.on_user_exception(info, tf);
+        arch_irq_disable();
+        return MB_TRAP_HANDLED;
+    }
+
     mb_logf("FATAL TRAP kind=%u cpu=%u cause=0x%llx pc=0x%llx addr=0x%llx sp=0x%llx th=%s(%u) "
             "stop=0x%llx\n",
             (unsigned int)info->kind, (unsigned int)arch_cpu_id(),
@@ -115,6 +154,18 @@ static enum mb_trap_disp handle_trap(const mb_trap_info_t *MB_NONNULL info,
     mb_backtrace_print(arch_tf_fp(tf), arch_tf_pc(tf));
     (void)mb_crash_dump_write("fatal kernel trap", tf);
     return MB_TRAP_UNHANDLED;
+}
+
+static void handle_syscall(mb_trapframe_t *MB_NONNULL tf) {
+    if (g_user_hooks.on_syscall != nullptr) {
+        g_user_hooks.on_syscall(tf);
+    }
+}
+
+static void handle_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
+    if (g_user_hooks.before_user_return != nullptr) {
+        g_user_hooks.before_user_return(tf);
+    }
 }
 
 static void handle_before_return(mb_trapframe_t *MB_NONNULL tf) {
@@ -301,9 +352,12 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
         .on_irq = handle_irq,
         .on_trap = handle_trap,
         .on_nmi = nullptr,
+        .on_syscall = handle_syscall,
         .before_return = handle_before_return,
+        .before_user_return = handle_before_user_return,
     };
     arch_set_trap_handlers(&th);
+    mb_vm_init();
 
     arch_intc_init_bsp(&icfg);
     arch_timer_init_bsp(&tcfg);

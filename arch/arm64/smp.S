@@ -8,7 +8,7 @@
 
 #define SCTLR_OFF_EL1  0x30d00800
 #define SCTLR_OFF_EL2  0x30c50830
-#define SCTLR_ON       0x3455d99d
+#define SCTLR_ON       0x34d5d99d
 #define HCR_VHE        ((1 << 40) | (1 << 41) | (1 << 34) | (1 << 31) | (1 << 27))
 #define MAIR_VALUE     ((0xffUL << 0) | (0x00UL << 8) | (0x44UL << 16))
 #define TCR_VALUE      (16 | (1 << 8) | (1 << 10) | (3 << 12) | (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30))
@@ -46,12 +46,15 @@ arm64_ap_entry:
     msr hcr_el2, x2
     isb
     msr cptr_el2, xzr
-    msr cnthctl_el2, xzr
+    mov x2, #0xc03
+    msr cnthctl_el2, x2
     msr cntvoff_el2, xzr
     msr hstr_el2, xzr
     msr vttbr_el2, xzr
 2:
-    msr cpacr_el1, xzr
+    mov x2, #(3 << 20)
+    msr cpacr_el1, x2
+    .inst 0xd500409f                  /* msr pan, #0 (allow EL1 copyin/copyout to EL0 pages) */
     isb
 
     ldr x1, [x19, #0]     /* boot_ttbr0_pa */
