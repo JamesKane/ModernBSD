@@ -57,9 +57,8 @@ typedef struct {
     vnet_used_t used;
 } vnet_vq_mem_t;
 
-struct mb_nic_dev {
-    char name[16];
-    uint8_t mac[6];
+typedef struct {
+    mb_nic_dev_t nic;
     mb_pci_dev_t pci;
     mb_lease_t *MB_NONNULL lease;
     mb_memview_t view;
@@ -98,11 +97,11 @@ struct mb_nic_dev {
     mb_nic_rx_cb_t MB_NULLABLE rx_cb MB_GUARDED_BY(cb_lock);
     mb_nic_detach_cb_t MB_NULLABLE detach_cb MB_GUARDED_BY(cb_lock);
     void *MB_NULLABLE cb_ctx MB_GUARDED_BY(cb_lock);
-};
+} virtio_net_t;
 
-static mb_nic_dev_t *MB_NULLABLE g_primary_nic = nullptr;
+static uint32_t g_vnet_unit = 0U;
 
-static void vnet_notify_queue(mb_nic_dev_t *MB_NONNULL v, uint16_t qidx, uint16_t q_notify_off) {
+static void vnet_notify_queue(virtio_net_t *MB_NONNULL v, uint16_t qidx, uint16_t q_notify_off) {
     uint32_t off = (uint32_t)q_notify_off * v->notify_off_mult;
     mb_live_regs_acquire(&v->notify_cfg);
     mb_reg_write16(&v->notify_cfg, ((mb_reg_wo16_t){ .offset = off }), qidx);
@@ -113,7 +112,7 @@ static void vnet_stop(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_state,
                       enum mb_end_cause cause) {
     (void)lease;
     (void)cause;
-    mb_nic_dev_t *v = (mb_nic_dev_t *)drv_state;
+    virtio_net_t *v = (virtio_net_t *)drv_state;
     if (v != nullptr) {
         mb_live_regs_acquire(&v->common_cfg);
         mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 0U);
@@ -124,10 +123,12 @@ static void vnet_stop(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_state,
 static void vnet_fail(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_state, mb_errno_t err) {
     (void)lease;
     (void)err;
-    mb_nic_dev_t *v = (mb_nic_dev_t *)drv_state;
+    virtio_net_t *v = (virtio_net_t *)drv_state;
     if (v == nullptr) {
         return;
     }
+    mb_nic_unregister(&v->nic);
+
     mb_spin_lock(&v->tx_lock);
     v->tx_stopped = true;
     mb_spin_unlock(&v->tx_lock);
@@ -153,12 +154,10 @@ static void vnet_fail(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_state,
 }
 
 static void vnet_destroy(void *MB_NULLABLE drv_state) {
-    mb_nic_dev_t *v = (mb_nic_dev_t *)drv_state;
+    virtio_net_t *v = (virtio_net_t *)drv_state;
     if (v != nullptr) {
-        if (g_primary_nic == v) {
-            g_primary_nic = nullptr;
-        }
-        mb_kfree(v, sizeof(mb_nic_dev_t), alignof(mb_nic_dev_t));
+        mb_nic_unregister(&v->nic);
+        mb_kfree(v, sizeof(virtio_net_t), alignof(virtio_net_t));
     }
 }
 
@@ -170,7 +169,7 @@ static const mb_lease_ops_t g_vnet_lease_ops = {
 };
 
 static bool vnet_irq_handler(void *MB_NULLABLE ctx) {
-    mb_nic_dev_t *v = (mb_nic_dev_t *)ctx;
+    virtio_net_t *v = (virtio_net_t *)ctx;
     if (v == nullptr) {
         return false;
     }
@@ -189,7 +188,7 @@ static bool vnet_irq_handler(void *MB_NULLABLE ctx) {
     return true;
 }
 
-static void vnet_post_rx_slot_locked(mb_nic_dev_t *MB_NONNULL v, uint16_t slot)
+static void vnet_post_rx_slot_locked(virtio_net_t *MB_NONNULL v, uint16_t slot)
     MB_REQUIRES(v->rx_lock) {
     vnet_vq_mem_t *vq = (vnet_vq_mem_t *)v->rx_vq_dma.cpu_va;
     if (vq == nullptr) {
@@ -208,7 +207,7 @@ static void vnet_post_rx_slot_locked(mb_nic_dev_t *MB_NONNULL v, uint16_t slot)
 }
 
 static void vnet_rx_worker(void *MB_NULLABLE arg) {
-    mb_nic_dev_t *v = (mb_nic_dev_t *)arg;
+    virtio_net_t *v = (virtio_net_t *)arg;
     if (v == nullptr) {
         return;
     }
@@ -318,7 +317,7 @@ static bool find_vnet_cap(const mb_pci_dev_t *MB_NONNULL d, uint8_t cfg_type, ui
     return false;
 }
 
-static mb_errno_t setup_vq(mb_nic_dev_t *MB_NONNULL v, uint16_t qidx, mb_dma_map_t *MB_NONNULL dma,
+static mb_errno_t setup_vq(virtio_net_t *MB_NONNULL v, uint16_t qidx, mb_dma_map_t *MB_NONNULL dma,
                            uint16_t *MB_NONNULL out_qsz, uint16_t *MB_NONNULL out_notify_off) {
     mb_errno_t err = mb_dma_alloc_coherent(v->lease, &v->view, 4096U, dma);
     if (mb_is_err(err)) {
@@ -358,10 +357,113 @@ static mb_errno_t setup_vq(mb_nic_dev_t *MB_NONNULL v, uint16_t qidx, mb_dma_map
     return MB_OK;
 }
 
-mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d) {
-    if (g_primary_nic != nullptr) {
-        return MB_OK;
+static bool vnet_link_up(const mb_nic_dev_t *MB_NONNULL nic) {
+    const virtio_net_t *v = (const virtio_net_t *)nic->priv;
+    if (v == nullptr) {
+        return false;
     }
+    if (!v->has_status) {
+        return true;
+    }
+    mb_live_regs_acquire(&v->dev_cfg);
+    uint16_t st = mb_reg_read16(&v->dev_cfg, ((mb_reg_ro16_t){ .offset = 6U }));
+    mb_live_regs_release(&v->dev_cfg);
+    return (st & 1U) != 0U;
+}
+
+static void vnet_set_callbacks(mb_nic_dev_t *MB_NONNULL nic, mb_nic_rx_cb_t MB_NULLABLE rx_cb,
+                               mb_nic_detach_cb_t MB_NULLABLE detach_cb, void *MB_NULLABLE ctx) {
+    virtio_net_t *v = (virtio_net_t *)nic->priv;
+    if (v == nullptr) {
+        return;
+    }
+    mb_spin_lock(&v->cb_lock);
+    v->rx_cb = rx_cb;
+    v->detach_cb = detach_cb;
+    v->cb_ctx = ctx;
+    mb_spin_unlock(&v->cb_lock);
+}
+
+static mb_errno_t vnet_tx_raw(mb_nic_dev_t *MB_NONNULL nic, const uint8_t *MB_NONNULL frame,
+                              size_t len) {
+    virtio_net_t *v = (virtio_net_t *)nic->priv;
+    if (v == nullptr) {
+        return MB_ENXIO;
+    }
+    if (len == 0U || len + VNET_HDR_LEN > VNET_SLOT_BYTES) {
+        return MB_EMSGSIZE;
+    }
+    mb_errno_t err = mb_lease_enter(v->lease);
+    if (mb_is_err(err)) {
+        return err;
+    }
+
+    mb_spin_lock(&v->tx_lock);
+    if (v->tx_stopped) {
+        mb_spin_unlock(&v->tx_lock);
+        mb_lease_leave(v->lease);
+        return MB_ENXIO;
+    }
+    vnet_vq_mem_t *vq = (vnet_vq_mem_t *)v->tx_vq_dma.cpu_va;
+    if (vq == nullptr) {
+        mb_spin_unlock(&v->tx_lock);
+        mb_lease_leave(v->lease);
+        return MB_EIO;
+    }
+
+    uint16_t uidx = atomic_load_explicit(&vq->used.idx, memory_order_acquire);
+    v->tx_last_used = uidx;
+
+    uint16_t inflight = (uint16_t)(v->tx_avail_idx - v->tx_last_used);
+    if (inflight >= v->tx_qsz - 1U) {
+        for (uint32_t spins = 0U; spins < 50000U; spins++) {
+            uidx = atomic_load_explicit(&vq->used.idx, memory_order_acquire);
+            v->tx_last_used = uidx;
+            if ((uint16_t)(v->tx_avail_idx - v->tx_last_used) < v->tx_qsz - 1U) {
+                break;
+            }
+            mb_platform_cpu_relax();
+        }
+        if ((uint16_t)(v->tx_avail_idx - v->tx_last_used) >= v->tx_qsz - 1U) {
+            mb_spin_unlock(&v->tx_lock);
+            mb_lease_leave(v->lease);
+            return MB_ENOBUFS;
+        }
+    }
+
+    uint16_t slot = v->tx_next_slot;
+    v->tx_next_slot = (uint16_t)((v->tx_next_slot + 1U) % v->tx_qsz);
+
+    uint8_t *dst = (uint8_t *)v->tx_bufs_dma.cpu_va + (size_t)slot * VNET_SLOT_BYTES;
+    memset(dst, 0, VNET_HDR_LEN);
+    memcpy(dst + VNET_HDR_LEN, frame, len);
+
+    uint64_t buf_pa = v->tx_bufs_dma.bus_addr.raw + (uint64_t)slot * VNET_SLOT_BYTES;
+    atomic_store_explicit(&vq->desc[slot].addr, buf_pa, memory_order_relaxed);
+    atomic_store_explicit(&vq->desc[slot].len, (uint32_t)(VNET_HDR_LEN + len),
+                          memory_order_relaxed);
+    atomic_store_explicit(&vq->desc[slot].flags, 0U, memory_order_relaxed);
+    atomic_store_explicit(&vq->desc[slot].next, 0U, memory_order_relaxed);
+
+    uint16_t aidx = v->tx_avail_idx++;
+    atomic_store_explicit(&vq->avail.ring[aidx % v->tx_qsz], slot, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_store_explicit(&vq->avail.idx, v->tx_avail_idx, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    vnet_notify_queue(v, 1U, v->tx_notify_off);
+    mb_spin_unlock(&v->tx_lock);
+
+    mb_lease_leave(v->lease);
+    return MB_OK;
+}
+
+static const mb_nic_ops_t g_vnet_nic_ops = {
+    .tx_raw = vnet_tx_raw,
+    .link_up = vnet_link_up,
+    .set_callbacks = vnet_set_callbacks,
+};
+
+mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d) {
     uint8_t cbar = 0U, nbar = 0U, ibar = 0U, dbar = 0U;
     uint32_t coff = 0U, clen = 0U, noff = 0U, nlen = 0U, nmult = 0U;
     uint32_t ioff = 0U, ilen = 0U, doff = 0U, dlen = 0U;
@@ -372,18 +474,26 @@ mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d) {
         return MB_ENOENT;
     }
 
+    uint32_t unit = g_vnet_unit++;
+    char ifname[16];
+    mb_snprintf(ifname, sizeof(ifname), "vtnet%u", (unsigned int)unit);
+
     mb_lease_t *lease = nullptr;
-    mb_errno_t err = mb_lease_create("vtnet0", d->bus_lease, &g_vnet_lease_ops, &lease);
+    mb_errno_t err = mb_lease_create(ifname, d->bus_lease, &g_vnet_lease_ops, &lease);
     if (mb_is_err(err)) {
         return err;
     }
-    mb_nic_dev_t *v = (mb_nic_dev_t *)mb_kmalloc(sizeof(mb_nic_dev_t), alignof(mb_nic_dev_t));
+    virtio_net_t *v = (virtio_net_t *)mb_kmalloc(sizeof(virtio_net_t), alignof(virtio_net_t));
     if (v == nullptr) {
         mb_lease_end(lease, MB_END_FAILED);
         return MB_ENOMEM;
     }
     memset(v, 0, sizeof(*v));
-    memcpy(v->name, "vtnet0", 7U);
+    memcpy(v->nic.name, ifname, sizeof(v->nic.name));
+    mb_snprintf(v->nic.desc, sizeof(v->nic.desc), "VirtIO 1.0 PCI Network Adapter");
+    v->nic.lease = lease;
+    v->nic.ops = &g_vnet_nic_ops;
+    v->nic.priv = v;
     v->pci = *d;
     v->lease = lease;
     v->view = mb_memview_coherent64();
@@ -410,38 +520,40 @@ mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d) {
         return MB_EIO;
     }
 
-    /* Virtio 1.0 reset + feature negotiation (VERSION_1 + MAC + STATUS). */
     mb_live_regs_acquire(&v->common_cfg);
     mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 0U);
-    mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 3U); /* ACK | DRIVER */
+    mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 3U);
 
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x00U }), 0U);
     uint32_t f_lo = mb_reg_read32(&v->common_cfg, ((mb_reg_ro32_t){ .offset = 0x04U }));
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x00U }), 1U);
     uint32_t f_hi = mb_reg_read32(&v->common_cfg, ((mb_reg_ro32_t){ .offset = 0x04U }));
 
-    uint32_t want_lo = f_lo & ((1U << 5) | (1U << 16)); /* MAC | STATUS */
+    uint32_t want_lo = f_lo & ((1U << 5) | (1U << 16));
+    uint32_t want_hi = f_hi & 3U; /* VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM */
     v->has_status = (want_lo & (1U << 16)) != 0U;
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 0U);
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), want_lo);
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 1U);
-    mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), f_hi & 1U);
-    mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 11U); /* FEATURES_OK */
+    mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), want_hi);
+    mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 11U);
     mb_live_regs_release(&v->common_cfg);
+    if ((want_hi & 2U) != 0U) {
+        v->view = mb_memview_for_pci(d->bus, d->dev, d->func);
+    }
 
-    /* Read hardware MAC address from device config BAR. */
     mb_live_regs_acquire(&v->dev_cfg);
     if ((want_lo & (1U << 5)) != 0U) {
         for (size_t i = 0U; i < 6U; i++) {
-            v->mac[i] = mb_reg_read8(&v->dev_cfg, ((mb_reg_ro8_t){ .offset = (uint32_t)i }));
+            v->nic.mac[i] = mb_reg_read8(&v->dev_cfg, ((mb_reg_ro8_t){ .offset = (uint32_t)i }));
         }
     } else {
         uint8_t def[6] = { 0x52U, 0x54U, 0x00U, 0x12U, 0x34U, 0x56U };
-        memcpy(v->mac, def, 6U);
+        memcpy(v->nic.mac, def, 6U);
     }
     mb_live_regs_release(&v->dev_cfg);
 
-    if (mb_is_err(mb_pci_setup_irq(&v->pci, lease, "vtnet0", vnet_irq_handler, v, &v->is_msix)) ||
+    if (mb_is_err(mb_pci_setup_irq(&v->pci, lease, ifname, vnet_irq_handler, v, &v->is_msix)) ||
         mb_is_err(setup_vq(v, 0U, &v->rx_vq_dma, &v->rx_qsz, &v->rx_notify_off)) ||
         mb_is_err(setup_vq(v, 1U, &v->tx_vq_dma, &v->tx_qsz, &v->tx_notify_off)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &v->view, (size_t)VNET_VQ_SIZE * VNET_SLOT_BYTES,
@@ -452,12 +564,10 @@ mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d) {
         return MB_EIO;
     }
 
-    /* Mark device DRIVER_OK. */
     mb_live_regs_acquire(&v->common_cfg);
     mb_reg_write8(&v->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 15U);
     mb_live_regs_release(&v->common_cfg);
 
-    /* Pre-populate all RX ring slots and kick queue 0. */
     mb_spin_lock(&v->rx_lock);
     for (uint16_t s = 0U; s < v->rx_qsz; s++) {
         vnet_post_rx_slot_locked(v, s);
@@ -467,129 +577,14 @@ mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d) {
     vnet_notify_queue(v, 0U, v->rx_notify_off);
 
     mb_lease_mark_live(lease);
-    g_primary_nic = v;
+    mb_nic_register(&v->nic);
 
-    (void)mb_thread_spawn("vtnet0-rx", vnet_rx_worker, v, MB_PRIO_NORMAL, MB_CPU_NONE, nullptr);
+    char tname[20];
+    mb_snprintf(tname, sizeof(tname), "%s-rx", ifname);
+    (void)mb_thread_spawn(tname, vnet_rx_worker, v, MB_PRIO_NORMAL, MB_CPU_NONE, nullptr);
 
-    mb_logf("  virtio-net: vtnet0 mac=%02x:%02x:%02x:%02x:%02x:%02x (%s)\n", v->mac[0], v->mac[1],
-            v->mac[2], v->mac[3], v->mac[4], v->mac[5], v->is_msix ? "MSI-X" : "INTx");
-    return MB_OK;
-}
-
-mb_nic_dev_t *MB_NULLABLE mb_nic_primary(void) {
-    return g_primary_nic;
-}
-
-const char *MB_NONNULL mb_nic_name(const mb_nic_dev_t *MB_NONNULL nic) {
-    return nic->name;
-}
-
-void mb_nic_get_mac(const mb_nic_dev_t *MB_NONNULL nic, uint8_t out_mac[MB_NONNULL static 6]) {
-    memcpy(out_mac, nic->mac, 6U);
-}
-
-bool mb_nic_link_up(const mb_nic_dev_t *MB_NONNULL nic) {
-    if (nic->lease->state != MB_LEASE_LIVE) {
-        return false;
-    }
-    if (!nic->has_status) {
-        return true;
-    }
-    mb_live_regs_acquire(&nic->dev_cfg);
-    uint16_t st = mb_reg_read16(&nic->dev_cfg, ((mb_reg_ro16_t){ .offset = 6U }));
-    mb_live_regs_release(&nic->dev_cfg);
-    return (st & 1U) != 0U;
-}
-
-mb_lease_t *MB_NONNULL mb_nic_lease(mb_nic_dev_t *MB_NONNULL nic) {
-    return nic->lease;
-}
-
-void mb_nic_set_callbacks(mb_nic_dev_t *MB_NONNULL nic, mb_nic_rx_cb_t MB_NULLABLE rx_cb,
-                          mb_nic_detach_cb_t MB_NULLABLE detach_cb, void *MB_NULLABLE ctx) {
-    mb_spin_lock(&nic->cb_lock);
-    nic->rx_cb = rx_cb;
-    nic->detach_cb = detach_cb;
-    nic->cb_ctx = ctx;
-    mb_spin_unlock(&nic->cb_lock);
-}
-
-mb_errno_t mb_nic_tx_raw(mb_nic_dev_t *MB_NONNULL nic, const uint8_t *MB_NONNULL frame,
-                         size_t len) {
-    if (len == 0U || len + VNET_HDR_LEN > VNET_SLOT_BYTES) {
-        return MB_EMSGSIZE;
-    }
-    mb_errno_t err = mb_lease_enter(nic->lease);
-    if (mb_is_err(err)) {
-        return err;
-    }
-
-    mb_spin_lock(&nic->tx_lock);
-    if (nic->tx_stopped) {
-        mb_spin_unlock(&nic->tx_lock);
-        mb_lease_leave(nic->lease);
-        return MB_ENXIO;
-    }
-    vnet_vq_mem_t *vq = (vnet_vq_mem_t *)nic->tx_vq_dma.cpu_va;
-    if (vq == nullptr) {
-        mb_spin_unlock(&nic->tx_lock);
-        mb_lease_leave(nic->lease);
-        return MB_EIO;
-    }
-
-    /* Reclaim any completed TX descriptors. */
-    uint16_t uidx = atomic_load_explicit(&vq->used.idx, memory_order_acquire);
-    nic->tx_last_used = uidx;
-
-    uint16_t inflight = (uint16_t)(nic->tx_avail_idx - nic->tx_last_used);
-    if (inflight >= nic->tx_qsz - 1U) {
-        /* Brief spin-wait for TX ring space (QEMU completes TX nearly instantaneously). */
-        for (uint32_t spins = 0U; spins < 50000U; spins++) {
-            uidx = atomic_load_explicit(&vq->used.idx, memory_order_acquire);
-            nic->tx_last_used = uidx;
-            if ((uint16_t)(nic->tx_avail_idx - nic->tx_last_used) < nic->tx_qsz - 1U) {
-                break;
-            }
-            mb_platform_cpu_relax();
-        }
-        if ((uint16_t)(nic->tx_avail_idx - nic->tx_last_used) >= nic->tx_qsz - 1U) {
-            mb_spin_unlock(&nic->tx_lock);
-            mb_lease_leave(nic->lease);
-            return MB_ENOBUFS;
-        }
-    }
-
-    uint16_t slot = nic->tx_next_slot;
-    nic->tx_next_slot = (uint16_t)((nic->tx_next_slot + 1U) % nic->tx_qsz);
-
-    uint8_t *dst = (uint8_t *)nic->tx_bufs_dma.cpu_va + (size_t)slot * VNET_SLOT_BYTES;
-    memset(dst, 0, VNET_HDR_LEN);
-    memcpy(dst + VNET_HDR_LEN, frame, len);
-
-    uint64_t buf_pa = nic->tx_bufs_dma.bus_addr.raw + (uint64_t)slot * VNET_SLOT_BYTES;
-    atomic_store_explicit(&vq->desc[slot].addr, buf_pa, memory_order_relaxed);
-    atomic_store_explicit(&vq->desc[slot].len, (uint32_t)(VNET_HDR_LEN + len),
-                          memory_order_relaxed);
-    atomic_store_explicit(&vq->desc[slot].flags, 0U, memory_order_relaxed);
-    atomic_store_explicit(&vq->desc[slot].next, 0U, memory_order_relaxed);
-
-    uint16_t aidx = nic->tx_avail_idx++;
-    atomic_store_explicit(&vq->avail.ring[aidx % nic->tx_qsz], slot, memory_order_relaxed);
-    atomic_thread_fence(memory_order_seq_cst);
-    atomic_store_explicit(&vq->avail.idx, nic->tx_avail_idx, memory_order_release);
-    atomic_thread_fence(memory_order_seq_cst);
-    vnet_notify_queue(nic, 1U, nic->tx_notify_off);
-    mb_spin_unlock(&nic->tx_lock);
-
-    mb_lease_leave(nic->lease);
-    return MB_OK;
-}
-
-mb_errno_t mb_nic_force_unbind(mb_nic_dev_t *MB_NONNULL nic, uint32_t *MB_NULLABLE out_ledger_rem) {
-    mb_lease_t *lease = nic->lease;
-    mb_lease_end(lease, MB_END_ASKED);
-    if (out_ledger_rem != nullptr) {
-        *out_ledger_rem = mb_lease_ledger_count(lease);
-    }
+    mb_logf("  virtio-net: %s mac=%02x:%02x:%02x:%02x:%02x:%02x (%s%s)\n", ifname, v->nic.mac[0],
+            v->nic.mac[1], v->nic.mac[2], v->nic.mac[3], v->nic.mac[4], v->nic.mac[5],
+            v->is_msix ? "MSI-X" : "INTx", v->view.has_iommu ? ", IOMMU" : "");
     return MB_OK;
 }

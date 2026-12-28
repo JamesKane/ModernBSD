@@ -6,8 +6,10 @@
  */
 
 #include "syscall_priv.h"
+#include <sys/disk.h>
 #include <arch/platform.h>
 #include <core/mem.h>
+#include <drivers/pci.h>
 #include <mb/mem.h>
 #include <services/event.h>
 #include <services/fs.h>
@@ -442,6 +444,29 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
     }
 
     if (f->kind == MB_FILE_VNODE && f->vnode != nullptr) {
+        if (req == FIODTYPE) {
+            int dtype = 0;
+            if (f->vnode->vtype == MB_VCHR) {
+                if (mb_geom_find(f->vnode->name) != nullptr) {
+                    dtype = 0x0002; /* D_DISK */
+                } else {
+                    dtype = 0x0008; /* D_MEM (zero/null/random/etc.) */
+                }
+            }
+            return arch_copyout(&dtype, arg_ua, sizeof(dtype));
+        }
+        if (req == DIOCGSECTORSIZE || req == DIOCGMEDIASIZE) {
+            mb_geom_provider_t *gp = mb_geom_find(f->vnode->name);
+            if (gp == nullptr) {
+                return MB_ENOTTY;
+            }
+            if (req == DIOCGSECTORSIZE) {
+                unsigned int ssz = gp->sector_size != 0U ? gp->sector_size : 512U;
+                return arch_copyout(&ssz, arg_ua, sizeof(ssz));
+            }
+            int64_t msz = (int64_t)gp->media_size;
+            return arch_copyout(&msz, arg_ua, sizeof(msz));
+        }
         if (req == FIONREAD) {
             mb_vattr_t va = {};
             int avail = 0;
@@ -461,8 +486,50 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
             if (mb_is_err(err)) {
                 return err;
             }
-            cio.num_matches = 0U;
-            cio.status = PCI_GETCONF_LAST_DEVICE;
+            size_t total = mb_pci_dev_count();
+            size_t max_out = (cio.matches != nullptr && cio.match_buf_len >= sizeof(struct pci_conf))
+                                 ? (size_t)(cio.match_buf_len / sizeof(struct pci_conf))
+                                 : 0U;
+            size_t idx = cio.offset;
+            uint32_t written = 0U;
+            while (idx < total && written < max_out) {
+                const mb_pci_dev_t *pd = mb_pci_dev_get(idx);
+                if (pd != nullptr) {
+                    struct pci_conf pc = {};
+                    pc.pc_sel.pc_domain = 0U;
+                    pc.pc_sel.pc_bus = pd->bus;
+                    pc.pc_sel.pc_dev = pd->dev;
+                    pc.pc_sel.pc_func = pd->func;
+                    pc.pc_hdr = pd->hdr_type;
+                    pc.pc_subvendor = pd->subvendor_id;
+                    pc.pc_subdevice = pd->subdevice_id;
+                    pc.pc_vendor = pd->vendor_id;
+                    pc.pc_device = pd->device_id;
+                    pc.pc_class = pd->class_code;
+                    pc.pc_subclass = pd->subclass;
+                    pc.pc_progif = pd->progif;
+                    pc.pc_revid = pd->rev_id;
+                    size_t nl = strnlen(pd->driver_name, PCI_MAXNAMELEN);
+                    memcpy(pc.pd_name, pd->driver_name, nl);
+                    pc.pd_name[nl] = '\0';
+                    pc.pd_unit = pd->driver_unit;
+                    pc.pd_numa_domain = 0;
+                    pc.pc_reported_len = sizeof(struct pci_conf);
+                    err = arch_copyout(&pc,
+                                       (uint64_t)(uintptr_t)cio.matches +
+                                           (uint64_t)written * sizeof(struct pci_conf),
+                                       sizeof(pc));
+                    if (mb_is_err(err)) {
+                        return err;
+                    }
+                    written++;
+                }
+                idx++;
+            }
+            cio.num_matches = written;
+            cio.offset = (uint32_t)idx;
+            cio.generation = 1U;
+            cio.status = (idx < total) ? PCI_GETCONF_MORE_DEVS : PCI_GETCONF_LAST_DEVICE;
             return arch_copyout(&cio, arg_ua, sizeof(cio));
         }
         if (req == GEOM_CTL && strcmp(f->vnode->name, "geom.ctl") == 0) {
@@ -482,6 +549,10 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         return MB_ENOTTY;
     }
 
+    if (req == FIODTYPE) {
+        int dtype = 0x0004; /* D_TTY */
+        return arch_copyout(&dtype, arg_ua, sizeof(dtype));
+    }
     if (req == TIOCGETA) {
         mb_termios_t mt = {};
         mb_tty_get_termios(tty, &mt);

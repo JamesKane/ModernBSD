@@ -142,9 +142,15 @@ static uint8_t block_tier(enum mb_block_kind kind) {
         return 4U;
     case MB_BLK_CPU:
         return 5U;
+    case MB_BLK_IOMMU:
+        return 6U;
     case MB_BLK_BUS:
         return 6U;
     case MB_BLK_PCI_HOST:
+        return 7U;
+    case MB_BLK_I2C:
+    case MB_BLK_GPIO:
+    case MB_BLK_SDHCI:
         return 7U;
     case MB_BLK_UNKNOWN:
         return 8U;

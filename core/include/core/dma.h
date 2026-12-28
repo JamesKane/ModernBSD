@@ -24,6 +24,7 @@ typedef struct {
     uint64_t max_addr;
     bool cache_coherent;
     bool has_iommu;
+    uint16_t iommu_domain;
 } mb_memview_t;
 
 typedef struct {
@@ -33,21 +34,25 @@ typedef struct {
     void *MB_NULLABLE caller_va;
     size_t len;
     uint32_t order;
+    uint16_t iommu_domain;
     enum mb_dma_dir dir;
     bool bounced;
     bool active;
     uint32_t lease_grant_id;
 } mb_dma_map_t;
 
-/* Default 64-bit coherent memory view (QEMU PCIe across amd64/arm64/riscv64). */
+/* Default 64-bit coherent memory view (or IOMMU-isolated view when attached). */
 static inline mb_memview_t mb_memview_coherent64(void) {
     return (mb_memview_t){
         .bus_offset = 0ULL,
         .max_addr = UINT64_MAX,
         .cache_coherent = true,
         .has_iommu = false,
+        .iommu_domain = 0U,
     };
 }
+
+mb_memview_t mb_memview_for_pci(uint8_t bus, uint8_t dev, uint8_t func);
 
 [[nodiscard]] mb_errno_t mb_dma_alloc_coherent(mb_lease_t *MB_NONNULL lease,
                                                const mb_memview_t *MB_NONNULL view, size_t size,

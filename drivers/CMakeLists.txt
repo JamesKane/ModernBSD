@@ -5,8 +5,15 @@ mb_c_module(drivers
   PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
   SOURCES
     src/pci.c
+    src/nic_core.c
     src/virtio_blk.c
     src/virtio_rng.c
     src/virtio_net.c
-  DEPS foundation core lib_core
+    src/nvme.c
+    src/e1000.c
+    src/rge.c
+    src/xhci.c
+    src/sdhci.c
+    src/platform_bus.c
+  DEPS foundation core lib_core machine
 )

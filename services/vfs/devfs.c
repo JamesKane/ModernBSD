@@ -10,6 +10,7 @@
 #include <arch/platform.h>
 #include <core/mem.h>
 #include <drivers/rng.h>
+#include <drivers/usb.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <services/event.h>
@@ -35,6 +36,7 @@ enum devfs_kind : uint8_t {
     DEV_PTS_SLAVE = 14,
     DEV_GEOM = 15,
     DEV_BPF = 16,
+    DEV_UKBD = 17,
 };
 
 typedef struct {
@@ -61,6 +63,7 @@ static const devfs_entry_t g_devfs_entries[] = {
     { "geom.ctl", DEV_GEOM_CTL, 21ULL, 0640U, 0U },
     { "bpf", DEV_BPF, 22ULL, 0600U, 0U },
     { "bpf0", DEV_BPF, 23ULL, 0600U, 0U },
+    { "ukbd0", DEV_UKBD, 24ULL, 0444U, 0U },
     { "ttyv0", DEV_VT, 30ULL, 0620U, 0U },
     { "ttyv1", DEV_VT, 31ULL, 0620U, 1U },
     { "ttyv2", DEV_VT, 32ULL, 0620U, 2U },
@@ -318,6 +321,10 @@ static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *M
     if (pr->kind == DEV_DEVCTL) {
         return mb_devctl_read(buf, len, false, out_read, ctx);
     }
+    if (pr->kind == DEV_UKBD) {
+        *out_read = mb_usb_kbd_read((uint8_t *)buf, len);
+        return MB_OK;
+    }
     if (pr->kind == DEV_RANDOM) {
         if (mb_rng_is_ready() && mb_is_ok(mb_rng_fill(buf, len, ctx))) {
             *out_read = len;
@@ -393,6 +400,9 @@ static uint16_t devfs_poll(mb_vnode_t *MB_NONNULL vp, uint16_t events) {
     }
     if (pr != nullptr && pr->kind == DEV_KLOG) {
         return (uint16_t)((events & MB_POLLIN) != 0U && mb_log_msgbuf_len() > 0U ? MB_POLLIN : 0U);
+    }
+    if (pr != nullptr && pr->kind == DEV_UKBD) {
+        return (uint16_t)((events & MB_POLLIN) != 0U && mb_usb_kbd_ready() ? MB_POLLIN : 0U);
     }
     return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
 }

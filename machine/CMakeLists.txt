@@ -8,5 +8,5 @@ mb_c_module(machine
     src/acpi.c
     src/corrections.c
     src/resolve.c
-  DEPS foundation
+  DEPS foundation lib_core
 )

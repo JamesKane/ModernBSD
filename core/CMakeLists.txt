@@ -15,6 +15,7 @@ mb_c_module(core
     mem/boot_memory.c
     mem/buddy.c
     mem/dma.c
+    mem/iommu.c
     mem/walker.c
     mem/frames.c
     mem/page_cache.c

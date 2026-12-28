@@ -39,7 +39,7 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M5 | [`packets`](packets.md) | Accepted & implemented (2026-12-28) |
 | M5 | [`interfaces-and-routes`](interfaces-and-routes.md) | Accepted & implemented (2026-12-28) |
 | M5 | [`tcp`](tcp.md) | Accepted & implemented (2026-12-28) |
-| M6 | [`aml`](aml.md) | Accepted (2026-12-28) |
-| M6 | [`iommu`](iommu.md) | Accepted (2026-12-28) |
-| M6 | [`usb`](usb.md) | Accepted (2026-12-28) |
-| M6 | [`scheduler`](scheduler.md) | Accepted (2026-12-28) |
+| M6 | [`aml`](aml.md) | Accepted & implemented (2026-12-28) |
+| M6 | [`iommu`](iommu.md) | Accepted & implemented (2026-12-28) |
+| M6 | [`usb`](usb.md) | Accepted & implemented (2026-12-28) |
+| M6 | [`scheduler`](scheduler.md) | Accepted & implemented (2026-12-28) |

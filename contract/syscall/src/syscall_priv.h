@@ -29,6 +29,7 @@ typedef struct {
 } mb_sysret_t;
 
 extern const mb_boot_info_t *MB_NULLABLE g_syscall_boot_info;
+extern const mb_graph_t *MB_NULLABLE g_syscall_machine_graph;
 
 /* Signal frame ABI marshalers (sys_proc.c). */
 extern const mb_sig_abi_ops_t g_freebsd_sig_abi;

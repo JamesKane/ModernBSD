@@ -34,6 +34,17 @@ enum mb_block_kind : uint8_t {
     MB_BLK_PCI_HOST,
     MB_BLK_PEER,
     MB_BLK_BUS,
+    MB_BLK_IOMMU,
+    MB_BLK_I2C,
+    MB_BLK_GPIO,
+    MB_BLK_SDHCI,
+};
+
+enum mb_iommu_model : uint8_t {
+    MB_IOMMU_MODEL_NONE = 0,
+    MB_IOMMU_MODEL_VTD = 1,
+    MB_IOMMU_MODEL_AMDVI = 2,
+    MB_IOMMU_MODEL_SMMUV3 = 3,
 };
 
 enum mb_intc_model : uint8_t {
@@ -53,6 +64,7 @@ enum mb_uart_model : uint8_t {
     MB_UART_16550_MMIO,
     MB_UART_PL011,
     MB_UART_SBI,
+    MB_UART_DW_APB,
 };
 
 enum mb_timer_model : uint8_t {
@@ -70,6 +82,7 @@ enum mb_peer_model : uint8_t {
     MB_PEER_PSCI_SMC,
     MB_PEER_PSCI_HVC,
     MB_PEER_SBI,
+    MB_PEER_SCMI,
 };
 
 enum mb_block_state : uint8_t {
@@ -118,6 +131,8 @@ typedef struct {
 typedef struct {
     uint64_t hw_id;
     uint32_t acpi_uid;
+    uint16_t cluster_id;
+    uint16_t capacity; /* 0 = default 1024; 1..1024 normalized compute capacity */
     bool can_start;
     bool is_boot_cpu;
 } mb_cpu_desc_t;
@@ -161,6 +176,11 @@ typedef struct {
     uint16_t overlap_count;
     uint16_t dangling_count;
     uint16_t cycle_count;
+    uint64_t dsdt_pa;
+    uint32_t dsdt_len;
+    uint32_t aml_nodes;
+    uint16_t aml_tables;
+    uint16_t aml_devices;
     mb_block_t blocks[MB_GRAPH_MAX_BLOCKS];
     mb_edge_t edges[MB_GRAPH_MAX_EDGES];
     mb_reg_range_t ranges[MB_GRAPH_MAX_RANGES];

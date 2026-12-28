@@ -223,12 +223,16 @@ mb_errno_t mb_virtio_rng_attach(const mb_pci_dev_t *MB_NONNULL d) {
     mb_reg_write8(&r->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 3U);
     mb_reg_write32(&r->common_cfg, ((mb_reg_rw32_t){ .offset = 0x00U }), 1U);
     uint32_t f_hi = mb_reg_read32(&r->common_cfg, ((mb_reg_ro32_t){ .offset = 0x04U }));
+    uint32_t drv_hi = f_hi & 3U; /* VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM */
     mb_reg_write32(&r->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 0U);
     mb_reg_write32(&r->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), 0U);
     mb_reg_write32(&r->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 1U);
-    mb_reg_write32(&r->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), f_hi & 1U);
+    mb_reg_write32(&r->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), drv_hi);
     mb_reg_write8(&r->common_cfg, ((mb_reg_rw8_t){ .offset = 0x14U }), 11U);
     mb_live_regs_release(&r->common_cfg);
+    if ((drv_hi & 2U) != 0U) {
+        r->view = mb_memview_for_pci(d->bus, d->dev, d->func);
+    }
 
     if (mb_is_err(mb_dma_alloc_coherent(lease, &r->view, 4096U, &r->vq_dma)) ||
         mb_is_err(mb_pci_setup_irq(&r->pci, lease, "vtrng0", vrng_irq_handler, r, &r->is_msix))) {

@@ -5,10 +5,12 @@
  * (RSDP, XSDT, MADT, FADT, GTDT, HPET, MCFG, SPCR). Zero raw-boundary lines.
  */
 
+#include <lib/aml.h>
 #include <machine/graph.h>
 #include <mb/mem.h>
 
 constexpr size_t ACPI_MAX_TABLE_LEN = 1024U * 1024U;
+static mb_aml_state_t g_acpi_aml_scratch;
 
 static uint16_t read_le16(const uint8_t *MB_NONNULL p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -229,6 +231,16 @@ static void parse_madt(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, 
 }
 
 static void parse_fadt(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, size_t len) {
+    /* DSDT (32-bit at offset 40) and X_DSDT (64-bit at offset 140). */
+    if (len >= 148U) {
+        uint64_t xdsdt = read_le64(tbl + 140U);
+        if (xdsdt != 0ULL) {
+            g->dsdt_pa = xdsdt;
+        }
+    }
+    if (g->dsdt_pa == 0ULL && len >= 44U) {
+        g->dsdt_pa = read_le32(tbl + 40U);
+    }
     /* PM_TMR_BLK at offset 76 */
     if (len >= 80U) {
         uint32_t pm_tmr = read_le32(tbl + 76U);
@@ -249,6 +261,137 @@ static void parse_fadt(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, 
             uint8_t model = ((arm_arch & 2U) != 0U) ? MB_PEER_PSCI_HVC : MB_PEER_PSCI_SMC;
             (void)mb_graph_add_block(g, MB_BLK_PEER, model, "psci", "arm,psci-1.0");
         }
+    }
+}
+
+static void parse_dmar(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, size_t len) {
+    /* Intel VT-d DMAR header is 48 bytes; DRHD entries have type 0, reg_base at +8. */
+    size_t pos = 48U;
+    uint32_t idx = 0U;
+    while (pos + 4U <= len) {
+        uint16_t etype = read_le16(tbl + pos);
+        uint16_t elen = read_le16(tbl + pos + 2U);
+        if (elen < 4U || pos + elen > len) {
+            break;
+        }
+        if (etype == 0U && elen >= 16U) {
+            uint64_t reg_base = read_le64(tbl + pos + 8U);
+            if (reg_base != 0ULL) {
+                char nm[16] = "vtd0";
+                if (idx < 10U) {
+                    nm[3] = (char)('0' + idx);
+                }
+                uint16_t bid =
+                    mb_graph_add_block(g, MB_BLK_IOMMU, MB_IOMMU_MODEL_VTD, nm, "intel,vtd");
+                if (bid != MB_BLOCK_NONE) {
+                    (void)mb_graph_add_range(
+                        g, bid, (mb_reg_range_t){ .base = reg_base, .size = 0x1000ULL });
+                }
+                idx++;
+            }
+        }
+        pos += elen;
+    }
+}
+
+static void parse_ivrs(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, size_t len) {
+    /* AMD-Vi IVRS header is 48 bytes; IVHD types 0x10/0x11/0x40 have base at +8. */
+    size_t pos = 48U;
+    uint32_t idx = 0U;
+    uint64_t seen_bases[4] = {};
+    size_t seen_count = 0U;
+    while (pos + 4U <= len) {
+        uint8_t etype = tbl[pos];
+        uint16_t elen = read_le16(tbl + pos + 2U);
+        if (elen < 4U || pos + elen > len) {
+            break;
+        }
+        if ((etype == 0x10U || etype == 0x11U || etype == 0x40U) && elen >= 24U) {
+            uint64_t reg_base = read_le64(tbl + pos + 8U);
+            bool dup = false;
+            for (size_t s = 0U; s < seen_count; s++) {
+                if (seen_bases[s] == reg_base) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (reg_base != 0ULL && !dup) {
+                if (seen_count < 4U) {
+                    seen_bases[seen_count++] = reg_base;
+                }
+                char nm[16] = "amdvi0";
+                if (idx < 10U) {
+                    nm[5] = (char)('0' + idx);
+                }
+                uint16_t bid =
+                    mb_graph_add_block(g, MB_BLK_IOMMU, MB_IOMMU_MODEL_AMDVI, nm, "amd,vi");
+                if (bid != MB_BLOCK_NONE) {
+                    (void)mb_graph_add_range(
+                        g, bid, (mb_reg_range_t){ .base = reg_base, .size = 0x4000ULL });
+                }
+                idx++;
+            }
+        }
+        pos += elen;
+    }
+}
+
+static void parse_iort(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, size_t len) {
+    /* ARM IORT header is 48 bytes; node offset at +40, node count at +36. */
+    if (len < 48U) {
+        return;
+    }
+    uint32_t ncount = read_le32(tbl + 36U);
+    uint32_t pos = read_le32(tbl + 40U);
+    uint32_t idx = 0U;
+    for (uint32_t i = 0U; i < ncount && pos + 4U <= len; i++) {
+        uint8_t ntype = tbl[pos];
+        uint16_t nlen = read_le16(tbl + pos + 1U);
+        if (nlen < 16U || (size_t)pos + nlen > len) {
+            break;
+        }
+        if (ntype == 4U /* SMMUv3 */ && nlen >= 24U) {
+            uint64_t reg_base = read_le64(tbl + pos + 16U);
+            if (reg_base != 0ULL) {
+                char nm[16] = "smmu0";
+                if (idx < 10U) {
+                    nm[4] = (char)('0' + idx);
+                }
+                uint16_t bid = mb_graph_add_block(g, MB_BLK_IOMMU, MB_IOMMU_MODEL_SMMUV3, nm,
+                                                  "arm,smmu-v3");
+                if (bid != MB_BLOCK_NONE) {
+                    (void)mb_graph_add_range(
+                        g, bid, (mb_reg_range_t){ .base = reg_base, .size = 0x20000ULL });
+                }
+                idx++;
+            }
+        }
+        pos += nlen;
+    }
+}
+
+static void parse_pptt(mb_graph_t *MB_NONNULL g, const uint8_t *MB_NONNULL tbl, size_t len) {
+    /* ACPI PPTT: assign cluster_id from Processor Hierarchy Node parent offsets. */
+    size_t pos = 36U;
+    while (pos + 20U <= len) {
+        uint8_t ntype = tbl[pos];
+        uint8_t nlen = tbl[pos + 1U];
+        if (nlen < 4U || pos + nlen > len) {
+            break;
+        }
+        if (ntype == 0U && nlen >= 20U) {
+            uint32_t flags = read_le32(tbl + pos + 4U);
+            uint32_t parent = read_le32(tbl + pos + 8U);
+            uint32_t acpi_uid = read_le32(tbl + pos + 12U);
+            if ((flags & 0x02U) != 0U /* ACPI Processor ID valid */) {
+                for (uint16_t c = 0U; c < g->cpu_count; c++) {
+                    if (g->cpus[c].acpi_uid == acpi_uid) {
+                        g->cpus[c].cluster_id = (uint16_t)(parent & 0xffffU);
+                    }
+                }
+            }
+        }
+        pos += nlen;
     }
 }
 
@@ -423,6 +566,8 @@ mb_errno_t mb_graph_from_acpi(const mb_fw_reader_t *MB_NONNULL rd, mb_paddr_t rs
     }
     out->machine_id[mid_pos] = '\0';
 
+    mb_aml_init(&g_acpi_aml_scratch, nullptr);
+
     size_t n_tables = (xlen - 36U) / 8U;
     for (size_t i = 0; i < n_tables; i++) {
         uint64_t tpa = read_le64(xsdt_bytes + 36U + i * 8U);
@@ -455,8 +600,43 @@ mb_errno_t mb_graph_from_acpi(const mb_fw_reader_t *MB_NONNULL rd, mb_paddr_t rs
             parse_mcfg(out, tb, tlen);
         } else if (memcmp(tb, "SPCR", 4U) == 0) {
             parse_spcr(out, tb, tlen);
+        } else if (memcmp(tb, "DMAR", 4U) == 0) {
+            parse_dmar(out, tb, tlen);
+        } else if (memcmp(tb, "IVRS", 4U) == 0) {
+            parse_ivrs(out, tb, tlen);
+        } else if (memcmp(tb, "IORT", 4U) == 0) {
+            parse_iort(out, tb, tlen);
+        } else if (memcmp(tb, "PPTT", 4U) == 0) {
+            parse_pptt(out, tb, tlen);
+        } else if (memcmp(tb, "SSDT", 4U) == 0) {
+            (void)mb_aml_load_table(&g_acpi_aml_scratch, tbl);
         }
     }
+
+    /* Load DSDT referenced by FADT into native C23 AML namespace (Charter D7). */
+    if (out->dsdt_pa != 0ULL) {
+        mb_span_t dhdr = {};
+        if (rd->read_bytes(rd->ctx, (mb_paddr_t){ out->dsdt_pa }, 36U, &dhdr) && dhdr.len >= 36U) {
+            uint32_t dlen = read_le32((const uint8_t *)dhdr.ptr + 4U);
+            if (dlen >= 36U && dlen <= ACPI_MAX_TABLE_LEN) {
+                mb_span_t dtbl = {};
+                if (rd->read_bytes(rd->ctx, (mb_paddr_t){ out->dsdt_pa }, dlen, &dtbl) &&
+                    dtbl.len >= dlen) {
+                    out->dsdt_len = dlen;
+                    (void)mb_aml_load_table(&g_acpi_aml_scratch, dtbl);
+                }
+            }
+        }
+    }
+    out->aml_nodes = g_acpi_aml_scratch.node_count;
+    out->aml_tables = g_acpi_aml_scratch.tables_loaded;
+    uint16_t aml_devs = 0U;
+    for (uint16_t ni = 1U; ni < g_acpi_aml_scratch.node_count; ni++) {
+        if (g_acpi_aml_scratch.nodes[ni].tag == MB_AML_DEVICE) {
+            aml_devs++;
+        }
+    }
+    out->aml_devices = aml_devs;
 
     /* Console UART priority: hw.uart.console tunable -> SPCR -> 0x3f8 on amd64. */
     if (uart_hint != nullptr && uart_hint[0] != '\0') {

@@ -86,6 +86,9 @@ static void print_help(void) {
            "  ./mb disktest [isa...]           Run M3 UFS2/msdosfs/fsck_ffs/power-cut/unbind/fuzz suite\n"
            "  ./mb multiuser [isa...]          Boot stock FreeBSD to login:, inspect, run tests & fsck\n"
            "  ./mb nettest [isa...]            Run M5 dhclient/pkg mirror, dual-VM loss/reorder TCP & net tests\n"
+           "  ./mb metaltest [isa...]          Run M6 NVMe/e1000e/xHCI/SDHCI/IOMMU/AML/unbind suite\n"
+           "  ./mb bench [isa...]              Run M6 interleaved benchmarks vs stock FreeBSD GENERIC\n"
+           "  ./mb metalimg [isa...]           Build flashable UEFI GPT images for bare metal\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
            "  ./mb abi [--check]               Import verbatim FreeBSD ABI headers & generate C23 files\n"
            "  ./mb dump <file>                 Decode a ModernBSD structured crash dump (charter D8)\n"
@@ -129,6 +132,15 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "nettest") == 0) {
         return cmd_nettest(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "metaltest") == 0) {
+        return cmd_metaltest(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "bench") == 0) {
+        return cmd_bench(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "metalimg") == 0) {
+        return cmd_metalimg(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "measure") == 0) {
         return cmd_measure(argc - 2, argv + 2);

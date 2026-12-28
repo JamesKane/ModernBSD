@@ -17,11 +17,16 @@
 #include <contract/syscall.h>
 #include <core/debug.h>
 #include <core/exec.h>
+#include <core/iommu.h>
 #include <core/lease.h>
 #include <core/mem.h>
 #include <drivers/net.h>
+#include <drivers/nvme.h>
 #include <drivers/pci.h>
+#include <drivers/platform.h>
 #include <drivers/rng.h>
+#include <drivers/sdhci.h>
+#include <drivers/usb.h>
 #include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
@@ -574,8 +579,15 @@ static void run_m1_smp_tests(void) {
 
 static mb_boot_info_t g_boot_info;
 
+static void usb_kbd_to_console(uint8_t ch) {
+    mb_tty_input_byte(mb_tty_console(), ch);
+}
+
 static void init_pci_and_geom(void) {
+    mb_iommu_init(&g_machine_graph);
     mb_geom_init();
+    mb_usb_set_kbd_callback(usb_kbd_to_console);
+    mb_platform_bus_init(&g_machine_graph);
     const mb_block_t *pci_blk = mb_graph_find_first(&g_machine_graph, MB_BLK_PCI_HOST, 0U);
     if (pci_blk != nullptr) {
         const mb_reg_range_t *r0 = mb_graph_block_range(&g_machine_graph, pci_blk, 0U);
@@ -720,15 +732,30 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     if (mb_geom_find("vtbd0") != nullptr) {
         mb_devctl_notify("+vtbd0 at slot=1 function=0 on pci0\n");
     }
+    if (mb_geom_find("nda0") != nullptr) {
+        mb_devctl_notify("+nda0 at nvme0 on pci0\n");
+    }
+    if (mb_geom_find("da0") != nullptr) {
+        mb_devctl_notify("+da0 at xhci0 on pci0\n");
+    }
+    if (mb_geom_find("mmcsd0") != nullptr) {
+        mb_devctl_notify("+mmcsd0 at sdhci0 on pci0\n");
+    }
     if (mb_rng_is_ready()) {
         mb_devctl_notify("+vtrng0 at slot=2 function=0 on pci0\n");
     }
-    mb_nic_dev_t *nic = mb_nic_primary();
-    if (nic != nullptr) {
-        mb_netstack_attach_nic(mb_netstack_default(), nic);
-        mb_devctl_notify("+vtnet0 at slot=3 function=0 on pci0\n");
+    size_t n_nics = mb_nic_count();
+    for (size_t i = 0U; i < n_nics; i++) {
+        mb_nic_dev_t *nic = mb_nic_get(i);
+        if (nic != nullptr) {
+            mb_netstack_attach_nic(mb_netstack_default(), nic);
+            char ev[64];
+            mb_snprintf(ev, sizeof(ev), "+%s on pci0\n", mb_nic_name(nic));
+            mb_devctl_notify(ev);
+        }
     }
     mb_netstack_start_timer(mb_netstack_default());
+    mb_syscall_set_graph(&g_machine_graph);
     mb_syscall_init(info);
 
     mb_sleepable_t can_sleep = {};

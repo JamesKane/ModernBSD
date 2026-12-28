@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Layer 4 PCIe ECAM Bus & Virtio 1.0 Driver Enumeration Interface.
- * Zero raw-boundary lines.
+ * Layer 4 PCIe ECAM Bus & Driver Enumeration Interface (virtio, NVMe, Intel
+ * e1000e/igb/igc, Realtek rge, USB xHCI, PCI SDHCI). Zero raw-boundary lines.
  */
 
 #ifndef MB_DRIVERS_PCI_H
@@ -17,18 +17,29 @@ typedef struct {
     uint8_t func;
     uint16_t vendor_id;
     uint16_t device_id;
+    uint16_t subvendor_id;
+    uint16_t subdevice_id;
     uint8_t class_code;
     uint8_t subclass;
+    uint8_t progif;
+    uint8_t rev_id;
+    uint8_t hdr_type;
     uint8_t irq_pin;
     uint64_t bar_pa[6];
     uint64_t bar_size[6];
     bool bar_is_io[6];
+    char driver_name[16];
+    uint32_t driver_unit;
     mb_live_regs_t cfg_regs; /* 4 KiB ECAM window for this BDF */
     mb_lease_t *MB_NONNULL bus_lease;
 } mb_pci_dev_t;
 
-/* Enumerate PCIe bus 0 from ECAM base physical address and attach virtio drivers. */
+/* Enumerate PCIe bus(es) from ECAM base physical address and attach drivers. */
 [[nodiscard]] mb_errno_t mb_pci_init(mb_paddr_t ecam_pa, uint64_t ecam_size);
+
+/* Enumerated PCI device inventory (for /dev/pci PCIOCGETCONF & devinfo). */
+size_t mb_pci_dev_count(void);
+const mb_pci_dev_t *MB_NULLABLE mb_pci_dev_get(size_t idx);
 
 /* PCI config space helpers (zero raw-boundary; capability-checked via cfg_regs). */
 uint8_t mb_pci_cfg_read8(const mb_pci_dev_t *MB_NONNULL d, uint16_t off);
@@ -44,7 +55,7 @@ void mb_pci_cfg_write32(const mb_pci_dev_t *MB_NONNULL d, uint16_t off, uint32_t
                                           mb_irq_handler_fn_t MB_NONNULL fn, void *MB_NULLABLE ctx,
                                           bool *MB_NONNULL out_is_msix);
 
-/* Bus isolation callback for Step 5 of mb_lease_end (disables BME & MMIO). */
+/* Bus isolation callback for Step 5 of mb_lease_end (disables BME/MMIO + detaches IOMMU). */
 void mb_pci_isolate_dev(void *MB_NULLABLE pci_dev_ctx);
 
 /*

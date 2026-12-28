@@ -428,11 +428,31 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
     } else if (compat_contains(n->compat_raw, n->compat_len, "arm,pl011")) {
         kind = MB_BLK_UART;
         sub_model = MB_UART_PL011;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-uart")) {
+        kind = MB_BLK_UART;
+        sub_model = MB_UART_DW_APB;
     } else if (compat_contains(n->compat_raw, n->compat_len, "ns16550a") ||
-               compat_contains(n->compat_raw, n->compat_len, "ns16550") ||
-               compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-uart")) {
+               compat_contains(n->compat_raw, n->compat_len, "ns16550")) {
         kind = MB_BLK_UART;
         sub_model = MB_UART_16550_MMIO;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "arm,smmu-v3")) {
+        kind = MB_BLK_IOMMU;
+        sub_model = MB_IOMMU_MODEL_SMMUV3;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "arm,scmi") ||
+               compat_contains(n->compat_raw, n->compat_len, "arm,scmi-shmem")) {
+        kind = MB_BLK_PEER;
+        sub_model = MB_PEER_SCMI;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-i2c") ||
+               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-i2c")) {
+        kind = MB_BLK_I2C;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-gpio") ||
+               compat_contains(n->compat_raw, n->compat_len, "arm,pl061") ||
+               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-gpio")) {
+        kind = MB_BLK_GPIO;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "generic-sdhci") ||
+               compat_contains(n->compat_raw, n->compat_len, "arasan,sdhci") ||
+               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-sdhci")) {
+        kind = MB_BLK_SDHCI;
     } else if (compat_contains(n->compat_raw, n->compat_len, "arm,psci-1.0") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,psci-0.2") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,psci")) {

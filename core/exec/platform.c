@@ -423,6 +423,7 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
 
     /* 4. Initialize scheduler, CPU 0 boot & idle threads, timers, trap handlers, WITNESS. */
     mb_sched_global_init();
+    mb_sched_init_topology(g);
     mb_timers_init_cpu(0U);
 
     uint64_t idle0_stack = 0ULL;

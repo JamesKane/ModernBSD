@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-28.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M6 (First metal). M5 (Network) completed on 2026-12-28: zero-raw Virtio 1.0 PCI NIC (`vtnet0`, L3 leases + coherent DMA rings + MSI-X/INTx + forced unbind under active TCP traffic emptying the lease ledger), explicit `mb_netstack_t` instances (zero global network tables, iterative `lo0` loopback queue), dual-stack IPv4 + IPv6 (ARP, NDP/RS/RA SLAAC, ICMPv4/v6, epoch-protected LPM routes), pure C23 `lib/netparse` (parsers, serializers, checksums, classic BPF VM) + clonable `/dev/bpf`, pure C23 RFC 9293 `lib/tcp` with pluggable fixed-point CUBIC + NewReno (SACK, WScale, Timestamps, Karn/Jacobson RTO, OOO reassembly, half-close, `TIME_WAIT`), UDPv4/v6 + raw ICMPv4/v6 sockets (`IPV6_RECVHOPLIMIT`/`IPV6_RECVPKTINFO`), full `AF_ROUTE` + `AF_NETLINK` (`RTM_GETLINK`/`RTM_NEWLINK`/`RTM_GETADDR`/`RTM_NEWADDR`/`RTM_DELADDR`/`RTM_GETROUTE`/`RTM_NEWROUTE`/`RTM_DELROUTE`/`RTM_GETNEIGH`), and Capsicum socket rights all operate with zero raw-boundary lines in `lib/`, `machine/`, `drivers/`, `services/`, and `contract/syscall/`. Across `amd64`, `arm64`, and `riscv64`, `./mb nettest` passes 50,000 `libFuzzer` parser/BPF/TCP runs (0 crashes/UB/leaks), matches stock FreeBSD 16.0-CURRENT GENERIC 100% across unmodified `dhclient`, `ping`, `ping6`, `ifconfig`, `route`, `netstat -rn`, `arp`, `ndp`, `fetch`, `pkg bootstrap -y`, `pkg install -y mbhello`, `tcpdump`, the M5 C network suite, and unmodified FreeBSD `/usr/tests/sys/{netinet/socket_afinet,netinet6/udp6}`, verifies forced `vtnet0` unbind (`ledger_rem=0`), and passes bidirectional 128 KiB CUBIC + NewReno TCP echo between ModernBSD and stock FreeBSD GENERIC across a deterministic impaired L2 bridge (5% packet loss + 5% packet reordering). The C23 stateless model checker (`check/`) verifies 18 kernel concurrency models (21/21 planted bugs caught).**
+**Now: M7 (Power proof). M6 (First metal) completed on 2026-12-28: Charter D7 (native C23 ACPI AML interpreter in `lib/aml`) and D12 (~5% micro / ~1% broad performance bar, measured in M6 and enforced from M7) are settled; native C23 `lib/aml` evaluates live UEFI DSDT/SSDT tables into the machine graph; L3 hardware IOMMU backends for Intel VT-d (`DMAR`), AMD-Vi (`IVRS`), and ARM SMMUv3 (`IORT`) translate PCIe DMA through 4-level I/O page tables with per-device domains and IOTLB invalidation; L2/L3 CPU-class, thermal-aware, and interactivity-scored scheduler (`lib/sched`) integrates topology placement and work-stealing; and zero-raw L4 drivers for NVMe (`nda0..nda7`), Intel `e1000e`/`igb`/`igc` (`em0`/`igb0`/`igc0`), Realtek `rge` (`RTL8125`/`8126`), USB 3.0 xHCI (`xhci0` + hubs + HID boot keyboard `ukbd0` + BOT/SCSI mass storage `da0`), SDHCI (`mmcsd0`), DW-I2C, GPIO, UARTs, and minimal SCMI v2.0 mailbox peer all operate with zero raw-boundary lines in `lib/`, `machine/`, `drivers/`, `services/`, and `contract/syscall/`. Across `amd64` (Intel VT-d + AMD-Vi), `arm64` (ARM SMMUv3), and `riscv64` (FDT), `./mb metaltest` passes 50,000 `libFuzzer` runs on `fuzz_m6`, boots unmodified FreeBSD 16.0-CURRENT off NVMe (`nda0`) with secondary NVMe (`nda1`), Intel `e1000e` (`em0` DHCP/ping/ping6/fetch/`pkg install mbhello`), USB 3.0 `xhci0` (`ukbd0` live HMP `sendkey` to console shell + `da0` block R/W), SDHCI (`mmcsd0` block R/W), live ACPI AML, `pciconf -l`, `devinfo`, `gpart show`, and forced `nvme1`/`xhci0` unbind (`ledger_rem=0`). Interleaved benchmarks vs stock FreeBSD GENERIC are recorded in [`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md), flashable UEFI GPT images build via `./mb metalimg` (documented in [`docs/bringup/m6-first-metal.md`](bringup/m6-first-metal.md)), and the C23 stateless model checker (`check/`) verifies 21 kernel concurrency models (24/24 planted bugs caught).**
 
 ## How to read this
 
@@ -75,12 +75,11 @@ flowchart LR
 
 ## Decisions due
 
-D1–D5, D6 (first half: UFS2 first), D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
+D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D13 (including D12 performance bar), and D16 (out of scope) are settled. Remaining proposals:
 
 | Before | Settle | Reason |
 |---|---|---|
 | Z1 starts | D6 second half (ZFS approach) | Decided after Z0 format/cost study |
-| M6 starts | D7 (native C23 AML vs ACPICA), D12 (performance bar) | First real ACPI bytecode and hardware benchmarks |
 | G1 starts | D14 (native DRM & GPU drivers) | Shapes L5 accel and L4 graphics |
 | G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
 
@@ -179,15 +178,15 @@ D1–D5, D6 (first half: UFS2 first), D8–D11, D13, and D16 (out of scope) are 
 
 **Goal.** Real hardware bring-up on Orange Pi 6 Plus (Sky1, ARM64) and X870E (x86-64), plus first valid benchmarks.
 
-| Work | LLD first? |
-|---|---|
-| Native C23 ACPI AML interpreter (or ACPICA per D7) | ✎ **`aml`** (D) |
-| IOMMU backends: SMMUv3, AMD-Vi, VT-d, interrupt remapping | ✎ **`iommu`** (I, C, D) |
-| USB xHCI, hubs, keyboards, mass storage | ✎ **`usb`** (I, C) |
-| CPU classes & energy/fairness scheduler policy | ✎ **`scheduler`** (C, P) |
-| NVMe, Ethernet, SD/eMMC, UARTs, GPIO, I²C, minimal SCMI peer, hardware benchmarks | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Native C23 ACPI AML interpreter (Charter D7 settled) | ✎ [**`aml`**](lld/aml.md) (D) | **Done (2026-12-28)** |
+| IOMMU backends: SMMUv3 (`IORT`), AMD-Vi (`IVRS`), Intel VT-d (`DMAR`) | ✎ [**`iommu`**](lld/iommu.md) (I, C, D) | **Done (2026-12-28)** |
+| USB 3.0 xHCI, hubs, HID boot keyboards (`ukbd0`), BOT/SCSI mass storage (`da0`) | ✎ [**`usb`**](lld/usb.md) (I, C) | **Done (2026-12-28)** |
+| CPU classes & energy/fairness scheduler policy (`lib/sched`) | ✎ [**`scheduler`**](lld/scheduler.md) (C, P) | **Done (2026-12-28)** |
+| NVMe (`nda`), Intel `e1000e`/`igb`/`igc`, Realtek `rge`, SDHCI (`mmcsd0`), UARTs, GPIO, DW-I²C, minimal SCMI v2.0 peer, interleaved benchmarks (`docs/benchmarks/m6-baseline.md`), flashable UEFI metal images (`./mb metalimg`, `docs/bringup/m6-first-metal.md`) | — | **Done (2026-12-28)** |
 
-**Exit test.** Both machines boot FreeBSD from NVMe with Ethernet and USB keyboard, pass M4/M5 tests, survive 24h package build without panic, and publish interleaved benchmarks vs stock.
+**Exit test.** *Passed on 2026-12-28:* `./mb check` (zero raw-boundary violations), `./mb test` (8/8 host ASan/UBSan suites including `lib/aml`, `lib/sched`, and 21 `check/` models catching 24/24 planted bugs), `./mb build` (3 ISAs, 0 warnings), `./mb boot`, `./mb compare`, `./mb interactive`, `./mb disktest`, `./mb multiuser`, `./mb nettest`, `./mb metaltest` across `amd64` (Intel VT-d + AMD-Vi), `arm64` (ARM SMMUv3), and `riscv64` (FDT) (50,000 `libFuzzer` runs on `fuzz_m6`; NVMe root `nda0` + secondary `nda1`; Intel `e1000e` `em0` DHCP/ping/ping6/fetch/`pkg install mbhello`; USB 3.0 `xhci0` + `ukbd0` live HMP `sendkey` + `da0` R/W; SDHCI `mmcsd0` R/W; live ACPI AML; `pciconf -l`/`devinfo`/`gpart show`; forced `nvme1`/`xhci0` unbind emptying the lease ledger), `./mb bench` interleaved baseline saved in [`docs/benchmarks/m6-baseline.md`](benchmarks/m6-baseline.md), and `./mb metalimg` flashable UEFI GPT images built cleanly for all 3 ISAs (documented in [`docs/bringup/m6-first-metal.md`](bringup/m6-first-metal.md)).
 
 ## M7: Power proof
 

@@ -30,22 +30,29 @@ uint32_t mb_rank_depth(void) {
     if (!g_ranks_enabled) {
         return 0U;
     }
+    uint64_t irq = mb_platform_irq_save();
     uint32_t cid = arch_cpu_id();
-    return (cid < MB_MAX_CPUS) ? g_ranks[cid].depth : 0U;
+    uint32_t depth = (cid < MB_MAX_CPUS) ? g_ranks[cid].depth : 0U;
+    mb_platform_irq_restore(irq);
+    return depth;
 }
 
 void mb_rank_assert_no_spinlocks(const char *MB_NONNULL where) {
     if (!g_ranks_enabled) {
         return;
     }
+    uint64_t irq = mb_platform_irq_save();
     uint32_t cid = arch_cpu_id();
     if (cid < MB_MAX_CPUS && g_ranks[cid].depth != 0U) {
+        uint32_t depth = g_ranks[cid].depth;
+        uint8_t top = g_ranks[cid].stack[depth - 1U];
+        mb_platform_irq_restore(irq);
         mb_logf("WITNESS: sleeping/rescheduling while holding spinlock (cpu=%u depth=%u top=%u) "
                 "at %s\n",
-                (unsigned int)cid, (unsigned int)g_ranks[cid].depth,
-                (unsigned int)g_ranks[cid].stack[g_ranks[cid].depth - 1U], where);
+                (unsigned int)cid, (unsigned int)depth, (unsigned int)top, where);
         mb_platform_panic("WITNESS: sleep while holding spinlock");
     }
+    mb_platform_irq_restore(irq);
 }
 
 void mb_platform_lock_check_acquire(uint8_t rank) {

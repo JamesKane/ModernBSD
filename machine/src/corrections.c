@@ -37,8 +37,48 @@ static void quirk_test_force_uart_shift(mb_graph_t *MB_NONNULL g) {
     }
 }
 
+static void quirk_cix_sky1_orangepi6plus(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Orange Pi 6 Plus (CIX Sky1): 12-core tri-cluster (4x A720 big, 4x A720 mid,
+     * 4x A520 little) + SCMI power/clock mailbox peer. Ensure CPU capacities and
+     * SCMI peer node are present even if early UEFI tables omit OPP capacity tags.
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            if (i < 4U) {
+                g->cpus[i].capacity = 512U; /* A520 efficiency cluster */
+                g->cpus[i].cluster_id = 0U;
+            } else if (i < 8U) {
+                g->cpus[i].capacity = 820U; /* A720 mid cluster */
+                g->cpus[i].cluster_id = 1U;
+            } else {
+                g->cpus[i].capacity = 1024U; /* A720 big cluster */
+                g->cpus[i].cluster_id = 2U;
+            }
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_SCMI) == nullptr) {
+        (void)mb_graph_add_block(g, MB_BLK_PEER, MB_PEER_SCMI, "sky1-scmi", "arm,scmi");
+    }
+}
+
+static void quirk_amd_x870e(mb_graph_t *MB_NONNULL g) {
+    /*
+     * X870E desktop (AMD Ryzen 9000 / Zen 5): symmetric full-capacity performance
+     * cores; ensure explicit 1024 capacity tags for scheduler uniformity.
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = 1024U;
+        }
+    }
+}
+
 static const mb_board_correction_t g_corrections[] = {
     { "riscv-virtio", quirk_qemu_riscv_virt },
+    { "cix,sky1", quirk_cix_sky1_orangepi6plus },
+    { "CIX", quirk_cix_sky1_orangepi6plus },
+    { "ALASKA", quirk_amd_x870e },
     { "modernbsd,quirk-test", quirk_test_force_uart_shift },
 };
 

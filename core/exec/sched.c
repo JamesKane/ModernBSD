@@ -14,6 +14,7 @@
 #include <core/exec.h>
 #include <core/mem.h>
 #include <core/vm.h>
+#include <lib/sched.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 
@@ -27,6 +28,10 @@ typedef struct {
 } cpu_rq_t;
 
 static alignas(64) cpu_rq_t g_rq[MB_MAX_CPUS];
+static mb_sched_cpu_info_t g_cpu_topo[MB_MAX_CPUS];
+static atomic_uint_least64_t g_sched_steals = 0ULL;
+static atomic_uint_least64_t g_sched_migrations = 0ULL;
+static uint32_t g_sched_cpu_classes = 1U;
 
 static mb_spinlock_t g_threads_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_THREADS);
 static mb_list_t g_all_threads MB_GUARDED_BY(g_threads_lock);
@@ -84,6 +89,92 @@ void mb_sched_global_init(void) {
     mb_list_init(&g_dead_threads);
     mb_wait_list_init(&g_reaper_wait);
     mb_spin_unlock(&g_threads_lock);
+    for (uint32_t i = 0U; i < MB_MAX_CPUS; i++) {
+        g_cpu_topo[i] = (mb_sched_cpu_info_t){
+            .cpu_id = i,
+            .cluster_id = 0U,
+            .cls = MB_CPU_CLASS_PERF,
+            .base_capacity = MB_SCHED_CAP_MAX,
+            .thermal_ceiling = MB_SCHED_CAP_MAX,
+            .isa_features = 0ULL,
+            .load_nr = 0U,
+            .online = true,
+        };
+    }
+    g_sched_cpu_classes = 1U;
+}
+
+static enum mb_cpu_class class_for_capacity(uint16_t cap) {
+    if (cap >= 900U) {
+        return MB_CPU_CLASS_PERF;
+    }
+    if (cap >= 600U) {
+        return MB_CPU_CLASS_MID;
+    }
+    return MB_CPU_CLASS_EFF;
+}
+
+void mb_sched_init_topology(const mb_graph_t *MB_NONNULL g) {
+    uint32_t boot_hw = (uint32_t)g->boot_hw_cpu_id;
+    uint32_t slot = 1U;
+    uint8_t class_mask = 0U;
+
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        const mb_cpu_desc_t *c = &g->cpus[i];
+        uint32_t cid = ((uint32_t)c->hw_id == boot_hw) ? 0U : slot++;
+        if (cid >= MB_MAX_CPUS) {
+            continue;
+        }
+        uint16_t cap = (c->capacity == 0U || c->capacity > MB_SCHED_CAP_MAX) ? MB_SCHED_CAP_MAX
+                                                                             : c->capacity;
+        enum mb_cpu_class cls = class_for_capacity(cap);
+        g_cpu_topo[cid] = (mb_sched_cpu_info_t){
+            .cpu_id = cid,
+            .cluster_id = c->cluster_id,
+            .cls = cls,
+            .base_capacity = cap,
+            .thermal_ceiling = cap,
+            .isa_features = 0ULL,
+            .load_nr = 0U,
+            .online = true,
+        };
+        class_mask |= (uint8_t)(1U << (uint8_t)cls);
+    }
+
+    uint32_t classes = 0U;
+    for (uint32_t b = 0U; b < 3U; b++) {
+        if ((class_mask & (1U << b)) != 0U) {
+            classes++;
+        }
+    }
+    g_sched_cpu_classes = (classes == 0U) ? 1U : classes;
+}
+
+void mb_sched_set_thermal_ceiling(uint32_t cpu_id, uint16_t cap) {
+    if (cpu_id >= MB_MAX_CPUS) {
+        return;
+    }
+    if (cap == 0U) {
+        cap = 1U;
+    }
+    if (cap > MB_SCHED_CAP_MAX) {
+        cap = MB_SCHED_CAP_MAX;
+    }
+    g_cpu_topo[cpu_id].thermal_ceiling = cap;
+}
+
+void mb_sched_get_stats(mb_sched_stats_t *MB_NONNULL out) {
+    uint32_t online = mb_online_cpu_count();
+    uint32_t throttled = 0U;
+    for (uint32_t i = 0U; i < online && i < MB_MAX_CPUS; i++) {
+        if (g_cpu_topo[i].thermal_ceiling < g_cpu_topo[i].base_capacity) {
+            throttled++;
+        }
+    }
+    out->steals = atomic_load_explicit(&g_sched_steals, memory_order_relaxed);
+    out->migrations = atomic_load_explicit(&g_sched_migrations, memory_order_relaxed);
+    out->cpu_classes = g_sched_cpu_classes;
+    out->thermal_throttled = throttled;
 }
 
 void mb_sched_register_thread(mb_thread_t *MB_NONNULL t) MB_REQUIRES(!&g_threads_lock);
@@ -139,28 +230,45 @@ static uint32_t choose_target_cpu(const mb_thread_t *MB_NONNULL t) {
     if (online == 0U) {
         online = 1U;
     }
+    if (online > MB_MAX_CPUS) {
+        online = MB_MAX_CPUS;
+    }
     if (t->cpu_binding != MB_CPU_NONE && t->cpu_binding < online) {
         return t->cpu_binding;
     }
-    /* Prefer an idle CPU first for immediate SMP utilization. */
-    for (uint32_t i = 0U; i < online; i++) {
-        if (atomic_load_explicit(&g_rq[i].is_idle, memory_order_acquire) != 0U) {
-            return i;
-        }
+
+    /* Populate live CPU-class/load snapshot for lib/sched policy engine. */
+    constexpr uint32_t k_snap_max = 32U;
+    uint32_t nsnap = (online < k_snap_max) ? online : k_snap_max;
+    mb_sched_cpu_info_t snap[32];
+    for (uint32_t i = 0U; i < nsnap; i++) {
+        snap[i] = g_cpu_topo[i];
+        snap[i].cpu_id = i;
+        snap[i].online = true;
+        uint32_t rlen = atomic_load_explicit(&g_rq[i].ready_count, memory_order_relaxed);
+        bool idle = atomic_load_explicit(&g_rq[i].is_idle, memory_order_acquire) != 0U;
+        snap[i].load_nr = idle ? rlen : (rlen + 1U);
     }
-    /* Otherwise pick the least-loaded CPU using round-robin tie-breaking. */
-    uint32_t start = atomic_fetch_add_explicit(&g_rr_cpu, 1U, memory_order_relaxed) % online;
-    uint32_t best = start;
-    uint32_t best_len = atomic_load_explicit(&g_rq[start].ready_count, memory_order_relaxed);
-    for (uint32_t k = 1U; k < online; k++) {
-        uint32_t c = (start + k) % online;
-        uint32_t len = atomic_load_explicit(&g_rq[c].ready_count, memory_order_relaxed);
-        if (len < best_len) {
-            best = c;
-            best_len = len;
-        }
+
+    uint32_t rr_hint = atomic_fetch_add_explicit(&g_rr_cpu, 1U, memory_order_relaxed) % nsnap;
+    mb_sched_task_info_t ti = {
+        .base_prio = t->base_priority,
+        .util_avg = t->util_avg,
+        .sleep_ticks = t->sleep_ticks,
+        .run_ticks = t->run_ticks,
+        .required_isa = 0ULL,
+        .affinity_mask = 0ULL,
+        .last_cpu = (t->last_cpu < nsnap) ? t->last_cpu : rr_hint,
+        .pinned = (t->pin_count > 0U),
+    };
+    uint32_t picked = mb_sched_pick_cpu(snap, nsnap, &ti);
+    if (picked >= nsnap) {
+        picked = rr_hint;
     }
-    return best;
+    if (t->last_cpu != MB_CPU_NONE && t->last_cpu != picked) {
+        atomic_fetch_add_explicit(&g_sched_migrations, 1ULL, memory_order_relaxed);
+    }
+    return picked;
 }
 
 void mb_sched_make_ready(mb_thread_t *MB_NONNULL t) {
@@ -339,6 +447,18 @@ void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lo
     /* Re-enqueue current thread if still runnable (not blocking, exiting, or idle). */
     if (!cur->is_idle) {
         if (reason == MB_SCHED_PREEMPT || reason == MB_SCHED_YIELD) {
+            if (reason == MB_SCHED_PREEMPT) {
+                cur->util_avg = mb_sched_update_util(cur->util_avg, true);
+                if (cur->run_ticks < 1000000U) {
+                    cur->run_ticks++;
+                }
+                if (cur->base_priority > MB_PRIO_HIGH && cur->base_priority < MB_PRIO_LOW &&
+                    mb_list_empty(&cur->owned_locks)) {
+                    uint8_t ep = mb_sched_effective_prio(cur->base_priority, cur->sleep_ticks,
+                                                         cur->run_ticks);
+                    atomic_store_explicit(&cur->priority, ep, memory_order_relaxed);
+                }
+            }
             mb_spin_lock(&rq->lock);
             cur->state = MB_TH_RUNNABLE;
             atomic_store_explicit(&cur->queued_on, cid, memory_order_seq_cst);
@@ -346,6 +466,16 @@ void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lo
             atomic_fetch_add_explicit(&rq->ready_count, 1U, memory_order_seq_cst);
             mb_spin_unlock(&rq->lock);
         } else if (reason == MB_SCHED_BLOCK) {
+            cur->util_avg = mb_sched_update_util(cur->util_avg, false);
+            if (cur->sleep_ticks < 1000000U) {
+                cur->sleep_ticks++;
+            }
+            if (cur->base_priority > MB_PRIO_HIGH && cur->base_priority < MB_PRIO_LOW &&
+                mb_list_empty(&cur->owned_locks)) {
+                uint8_t ep = mb_sched_effective_prio(cur->base_priority, cur->sleep_ticks,
+                                                     cur->run_ticks);
+                atomic_store_explicit(&cur->priority, ep, memory_order_relaxed);
+            }
             cur->state = MB_TH_BLOCKED;
         } else if (reason == MB_SCHED_EXIT) {
             cur->state = MB_TH_DEAD;
@@ -354,13 +484,39 @@ void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lo
 
     mb_thread_t *next = pick_next_from_rq(cid, cid);
     if (next == nullptr) {
-        /* Work-stealing from peer CPUs when local run queue is empty. */
+        /* CPU-class / thermal-aware work-stealing via lib/sched when local RQ is empty. */
         uint32_t online = mb_online_cpu_count();
-        for (uint32_t k = 1U; k < online; k++) {
-            uint32_t peer = (cid + k) % online;
-            next = pick_next_from_rq(cid, peer);
+        if (online > MB_MAX_CPUS) {
+            online = MB_MAX_CPUS;
+        }
+        if (online > 1U) {
+            constexpr uint32_t k_snap_max = 32U;
+            uint32_t nsnap = (online < k_snap_max) ? online : k_snap_max;
+            mb_sched_cpu_info_t snap[32];
+            for (uint32_t i = 0U; i < nsnap; i++) {
+                snap[i] = g_cpu_topo[i];
+                snap[i].cpu_id = i;
+                snap[i].online = true;
+                snap[i].load_nr = atomic_load_explicit(&g_rq[i].ready_count, memory_order_relaxed);
+            }
+            uint32_t donor = mb_sched_pick_steal_donor(snap, nsnap, cid);
+            if (donor != MB_CPU_NONE && donor < online && donor != cid) {
+                next = pick_next_from_rq(cid, donor);
+            }
+            if (next == nullptr) {
+                for (uint32_t k = 1U; k < online; k++) {
+                    uint32_t peer = (cid + k) % online;
+                    if (peer == donor) {
+                        continue;
+                    }
+                    next = pick_next_from_rq(cid, peer);
+                    if (next != nullptr) {
+                        break;
+                    }
+                }
+            }
             if (next != nullptr) {
-                break;
+                atomic_fetch_add_explicit(&g_sched_steals, 1ULL, memory_order_relaxed);
             }
         }
     }
@@ -373,11 +529,13 @@ void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lo
 
     if (next == cur) {
         cur->state = MB_TH_RUNNING;
+        cur->last_cpu = cid;
         atomic_store_explicit(&cur->on_cpu, cid, memory_order_release);
         return;
     }
 
     next->state = MB_TH_RUNNING;
+    next->last_cpu = cid;
     atomic_store_explicit(&next->on_cpu, cid, memory_order_release);
     if (cur->vmspace != nullptr) {
         cur->user_tls = arch_user_get_tls();
@@ -519,6 +677,8 @@ mb_errno_t mb_thread_spawn(const char *MB_NONNULL name, mb_thread_fn_t MB_NONNUL
     atomic_init(&t->queued_on, MB_CPU_NONE);
     t->state = MB_TH_NEW;
     t->cpu_binding = cpu_binding;
+    t->last_cpu = MB_CPU_NONE;
+    t->util_avg = 256U;
     mb_list_init(&t->owned_locks);
     mb_list_init(&t->join_waiters);
     t->saved_sp = arch_thread_prepare(stack_top, thread_trampoline, (uint64_t)(uintptr_t)arg);

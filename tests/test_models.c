@@ -2113,6 +2113,272 @@ static bool run_net_tcp_teardown_model(bool bug) {
     return ok;
 }
 
+/* =========================================================================
+ * Model 19 (M6): IOMMU IOVA Unmap + Synchronous IOTLB Invalidation Before Free
+ * =========================================================================
+ * Driver unmaps DMA buffer and returns physical frame to buddy allocator while
+ * a device DMA engine may still have a cached IOTLB translation. Clean protocol
+ * clears PTE AND issues synchronous IOTLB flush BEFORE freeing the physical
+ * frame. Planted bug frees the frame before flushing IOTLB -> DMA UAF!
+ */
+static bool g_m19_bug = false;
+
+typedef struct {
+    uint32_t w_pte_valid;
+    uint32_t w_iotlb_cached;
+    uint32_t w_dma_active;
+    uint32_t w_frame_freed;
+    uint32_t w_dma_uaf;
+} m19_iommu_t;
+
+static void m19_init(chk_engine_t *eng, void *raw) {
+    m19_iommu_t *c = (m19_iommu_t *)raw;
+    c->w_pte_valid = chk_word_alloc(eng, 1ULL);
+    c->w_iotlb_cached = chk_word_alloc(eng, 1ULL);
+    c->w_dma_active = chk_word_alloc(eng, 0ULL);
+    c->w_frame_freed = chk_word_alloc(eng, 0ULL);
+    c->w_dma_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m19_unmapper(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m19_iommu_t *c = (m19_iommu_t *)raw;
+    chk_word_store(eng, c->w_pte_valid, 0ULL, CHK_MO_RELEASE);
+    if (g_m19_bug) {
+        /* PLANTED BUG: frees physical frame before synchronous IOTLB invalidation! */
+        chk_word_store(eng, c->w_frame_freed, 1ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_iotlb_cached, 0ULL, CHK_MO_SEQ_CST);
+    } else {
+        /* CLEAN: synchronous IOTLB flush clears cached entry and drains in-flight DMA. */
+        chk_word_store(eng, c->w_iotlb_cached, 0ULL, CHK_MO_SEQ_CST);
+        while (chk_word_load(eng, c->w_dma_active, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+        chk_word_store(eng, c->w_frame_freed, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m19_device_dma(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m19_iommu_t *c = (m19_iommu_t *)raw;
+    /* Hardware DMA enters transaction using cached IOTLB entry if still present. */
+    chk_word_fetch_add(eng, c->w_dma_active, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, c->w_iotlb_cached, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_frame_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_dma_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+    chk_word_fetch_add(eng, c->w_dma_active, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m19_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m19_iommu_t *c = (m19_iommu_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_dma_uaf) == 0ULL,
+               "IOMMU device DMA hit freed frame via stale IOTLB entry");
+}
+
+static bool run_m19_iommu_model(bool bug) {
+    g_m19_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "unmapper", .fn = m19_unmapper, .cpu = 0U, .is_irq = false },
+        { .name = "device_dma", .fn = m19_device_dma, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "iommu_iotlb_bug" : "iommu_iotlb_clean",
+        .state_size = sizeof(m19_iommu_t),
+        .init_fn = m19_init,
+        .invariant_fn = m19_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 20 (M6): xHCI TRB Submission vs Forced Lease Unbind Gate/Drain
+ * =========================================================================
+ * Class driver submits a TRB while hot-unplug/unbind closes the lease gate,
+ * halts the xHCI controller, drains active transfers, and frees the ring.
+ * Planted bug frees the transfer ring before waiting for active TRB submitter!
+ */
+static bool g_m20_bug = false;
+
+typedef struct {
+    uint32_t w_gate_open;
+    uint32_t w_in_flight;
+    uint32_t w_ring_freed;
+    uint32_t w_uaf;
+} m20_xhci_t;
+
+static void m20_init(chk_engine_t *eng, void *raw) {
+    m20_xhci_t *c = (m20_xhci_t *)raw;
+    c->w_gate_open = chk_word_alloc(eng, 1ULL);
+    c->w_in_flight = chk_word_alloc(eng, 0ULL);
+    c->w_ring_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m20_submitter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m20_xhci_t *c = (m20_xhci_t *)raw;
+    chk_word_fetch_add(eng, c->w_in_flight, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, c->w_gate_open, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_fetch_add(eng, c->w_in_flight, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+        return;
+    }
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_ring_freed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_fetch_add(eng, c->w_in_flight, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m20_unbinder(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m20_xhci_t *c = (m20_xhci_t *)raw;
+    chk_word_store(eng, c->w_gate_open, 0ULL, CHK_MO_SEQ_CST);
+    if (!g_m20_bug) {
+        while (chk_word_load(eng, c->w_in_flight, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, c->w_ring_freed, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m20_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m20_xhci_t *c = (m20_xhci_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "xHCI TRB submitter touched freed transfer ring during unbind");
+}
+
+static bool run_m20_xhci_model(bool bug) {
+    g_m20_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "submitter", .fn = m20_submitter, .cpu = 0U, .is_irq = false },
+        { .name = "unbinder", .fn = m20_unbinder, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "xhci_unbind_bug" : "xhci_unbind_clean",
+        .state_size = sizeof(m20_xhci_t),
+        .init_fn = m20_init,
+        .invariant_fn = m20_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 21 (M6): CPU-Class Work-Stealing vs Live Thermal Ceiling / Pinning
+ * =========================================================================
+ * Thief CPU 1 steals a task from donor CPU 0 under ordered run-queue locking,
+ * checking task pin_count and live thermal ceiling under lock. Planted bug
+ * skips the pin/affinity re-check after acquiring the donor runq lock!
+ */
+static bool g_m21_bug = false;
+
+typedef struct {
+    uint32_t w_rq0_lock;
+    uint32_t w_task_pinned;
+    uint32_t w_task_cpu;
+    uint32_t w_viol;
+} m21_sched_t;
+
+static void m21_lock(chk_engine_t *eng, uint32_t w) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, w, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        chk_block(eng);
+    }
+}
+
+static void m21_unlock(chk_engine_t *eng, uint32_t w) {
+    chk_word_store(eng, w, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m21_init(chk_engine_t *eng, void *raw) {
+    m21_sched_t *c = (m21_sched_t *)raw;
+    c->w_rq0_lock = chk_word_alloc(eng, 0ULL);
+    c->w_task_pinned = chk_word_alloc(eng, 0ULL);
+    c->w_task_cpu = chk_word_alloc(eng, 0ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m21_pinner(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m21_sched_t *c = (m21_sched_t *)raw;
+    m21_lock(eng, c->w_rq0_lock);
+    chk_word_store(eng, c->w_task_pinned, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_rq0_lock);
+}
+
+static void m21_thief(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m21_sched_t *c = (m21_sched_t *)raw;
+    /* Lockless peek sees task unpinned before taking donor rq lock. */
+    uint64_t pre_pin = chk_word_load(eng, c->w_task_pinned, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_rq0_lock);
+    bool can_steal = g_m21_bug ? (pre_pin == 0ULL)
+                               : (chk_word_load(eng, c->w_task_pinned, CHK_MO_SEQ_CST) == 0ULL);
+    if (can_steal) {
+        chk_word_store(eng, c->w_task_cpu, 1ULL, CHK_MO_SEQ_CST);
+        if (chk_word_load(eng, c->w_task_pinned, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+    m21_unlock(eng, c->w_rq0_lock);
+}
+
+static void m21_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m21_sched_t *c = (m21_sched_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "work-stealer migrated pinned task across CPU classes");
+}
+
+static bool run_m21_sched_model(bool bug) {
+    g_m21_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "pinner", .fn = m21_pinner, .cpu = 0U, .is_irq = false },
+        { .name = "thief", .fn = m21_thief, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "sched_steal_bug" : "sched_steal_clean",
+        .state_size = sizeof(m21_sched_t),
+        .init_fn = m21_init,
+        .invariant_fn = m21_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -2189,6 +2455,18 @@ int main(void) {
     must(run_net_tcp_teardown_model(false), "clean tcp teardown gate must pass");
     must(!run_net_tcp_teardown_model(true), "planted bug: PCB free before RX drain must be caught");
 
-    printf("test_models: 18 kernel models passed, 21/21 planted bugs caught by check/\n");
+    /* 19. M6 IOMMU IOVA unmap + synchronous IOTLB flush before physical frame free */
+    must(run_m19_iommu_model(false), "clean IOMMU IOTLB flush order must pass");
+    must(!run_m19_iommu_model(true), "planted bug: frame free before IOTLB flush must be caught");
+
+    /* 20. M6 xHCI TRB ring submission vs forced lease unbind drain */
+    must(run_m20_xhci_model(false), "clean xHCI unbind drain must pass");
+    must(!run_m20_xhci_model(true), "planted bug: ring free before TRB drain must be caught");
+
+    /* 21. M6 CPU-class work-stealing vs pinning/thermal ceiling re-check */
+    must(run_m21_sched_model(false), "clean work-steal pin check must pass");
+    must(!run_m21_sched_model(true), "planted bug: stale pre-lock pin peek must be caught");
+
+    printf("test_models: 21 kernel models passed, 24/24 planted bugs caught by check/\n");
     return 0;
 }

@@ -6,6 +6,7 @@
  * lib/elf (ELF64 + #! shebang), and lib/signals (FreeBSD signal state machine).
  */
 
+#include <lib/aml.h>
 #include <lib/archive.h>
 #include <lib/elf.h>
 #include <lib/epoch.h>
@@ -14,6 +15,7 @@
 #include <lib/maps.h>
 #include <lib/msdos.h>
 #include <lib/netparse.h>
+#include <lib/sched.h>
 #include <lib/signals.h>
 #include <lib/tcp.h>
 #include <lib/ufs.h>
@@ -788,6 +790,116 @@ static void test_tcp(void) {
     run_tcp_sim(&mb_tcp_cc_cubic, 5U, 5U, "tcp cubic 5% loss + 5% reorder");
 }
 
+static uint64_t g_test_aml_reg = 0x55AAULL;
+
+static bool test_aml_read(void *ctx, enum mb_aml_region_space space, uint64_t addr,
+                          uint8_t bit_width, uint64_t *out) {
+    (void)ctx;
+    (void)bit_width;
+    if (space == MB_AML_SPACE_MEMORY && addr == 0xFE000000ULL) {
+        *out = g_test_aml_reg;
+        return true;
+    }
+    *out = 0ULL;
+    return true;
+}
+
+static bool test_aml_write(void *ctx, enum mb_aml_region_space space, uint64_t addr,
+                           uint8_t bit_width, uint64_t val) {
+    (void)ctx;
+    (void)bit_width;
+    if (space == MB_AML_SPACE_MEMORY && addr == 0xFE000000ULL) {
+        g_test_aml_reg = val;
+        return true;
+    }
+    return true;
+}
+
+static void test_aml(void) {
+    mb_aml_state_t *st = (mb_aml_state_t *)calloc(1, sizeof(*st));
+    check(st != nullptr, "aml alloc");
+    mb_aml_ops_t ops = { .read_region = test_aml_read, .write_region = test_aml_write };
+    mb_aml_init(st, &ops);
+
+    static const uint8_t k_aml[] = {
+        0x10, 0x3b, '\\', '_', 'S', 'B', '_', /* Scope(\_SB_) */
+        0x5b, 0x82, 0x33, 'P', 'C', 'I', '0', /* Device(PCI0) */
+        0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x0a, 0x08,
+        0x5b, 0x80, 'R', 'E', 'G', '0', 0x00, 0x0c, 0x00, 0x00, 0x00, 0xfe, 0x0a, 0x10,
+        0x5b, 0x81, 0x0b, 'R', 'E', 'G', '0', 0x00, 'V', 'A', 'L', '0', 0x10,
+        0x14, 0x0c, '_', 'S', 'T', 'A', 0x00, 0x70, 0x0a, 0x0f, 0x60, 0xa4, 0x60,
+    };
+    uint8_t aml_buf[sizeof(k_aml)];
+    memcpy(aml_buf, k_aml, sizeof(k_aml));
+    aml_buf[1] = (uint8_t)(sizeof(k_aml) - 1U);
+    aml_buf[9] = (uint8_t)(sizeof(k_aml) - 9U);
+
+    check(mb_is_ok(mb_aml_load_termlist(st, 0U, (mb_span_t){ aml_buf, sizeof(aml_buf) })),
+          "aml load termlist");
+
+    char hid[8] = {};
+    mb_aml_decode_eisa_id(0x080AD041U, hid);
+    check(strcmp(hid, "PNP0A08") == 0, "aml decode EISA PNP0A08");
+
+    uint16_t devs[4] = {};
+    size_t nd = mb_aml_find_devices(st, "PNP0A08", devs, 4U);
+    check(nd == 1U, "aml find PNP0A08");
+
+    mb_aml_val_t sta = {};
+    check(mb_is_ok(mb_aml_eval(st, devs[0], "_STA", nullptr, 0U, &sta)) && sta.intval == 0x0fULL,
+          "aml eval _STA == 0x0f");
+
+    mb_aml_val_t regv = {};
+    check(mb_is_ok(mb_aml_eval(st, devs[0], "VAL0", nullptr, 0U, &regv)) &&
+              regv.intval == 0x55AAULL,
+          "aml opregion field read");
+
+    static const uint8_t k_crs[] = {
+        0x86, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00,
+        0x89, 0x06, 0x00, 0x03, 0x01, 42,   0x00, 0x00, 0x00,
+        0x79, 0x00,
+    };
+    mb_aml_res_t res[4] = {};
+    size_t nr = mb_aml_decode_crs((mb_span_t){ k_crs, sizeof(k_crs) }, res, 4U);
+    check(nr == 2U && res[0].kind == MB_AML_RES_MEM && res[0].base == 0x10000000ULL &&
+              res[0].length == 0x1000ULL && res[1].kind == MB_AML_RES_IRQ && res[1].irq == 42U,
+          "aml _CRS decode");
+
+    free(st);
+}
+
+static void test_sched(void) {
+    mb_sched_cpu_info_t cpus[4] = {
+        { .cpu_id = 0, .cluster_id = 0, .cls = MB_CPU_CLASS_PERF, .base_capacity = 1024, .thermal_ceiling = 1024, .isa_features = 0x3, .online = true },
+        { .cpu_id = 1, .cluster_id = 0, .cls = MB_CPU_CLASS_PERF, .base_capacity = 1024, .thermal_ceiling = 1024, .isa_features = 0x3, .online = true },
+        { .cpu_id = 2, .cluster_id = 1, .cls = MB_CPU_CLASS_EFF,  .base_capacity = 512,  .thermal_ceiling = 512,  .isa_features = 0x1, .online = true },
+        { .cpu_id = 3, .cluster_id = 1, .cls = MB_CPU_CLASS_EFF,  .base_capacity = 512,  .thermal_ceiling = 512,  .isa_features = 0x1, .online = true },
+    };
+
+    mb_sched_task_info_t heavy = { .base_prio = 128, .util_avg = 900, .last_cpu = 2 };
+    uint32_t c_heavy = mb_sched_pick_cpu(cpus, 4U, &heavy);
+    check(c_heavy == 0U || c_heavy == 1U, "sched heavy -> P-core");
+
+    mb_sched_task_info_t light = { .base_prio = 128, .util_avg = 128, .last_cpu = 0 };
+    uint32_t c_light = mb_sched_pick_cpu(cpus, 4U, &light);
+    check(c_light == 2U || c_light == 3U, "sched light -> E-core");
+
+    cpus[0].thermal_ceiling = 300U;
+    heavy.last_cpu = 0U;
+    check(mb_sched_pick_cpu(cpus, 4U, &heavy) == 1U, "sched thermal throttle avoids CPU 0");
+    cpus[0].thermal_ceiling = 1024U;
+
+    light.required_isa = 0x2ULL;
+    uint32_t c_isa = mb_sched_pick_cpu(cpus, 4U, &light);
+    check(c_isa == 0U || c_isa == 1U, "sched ISA feature filter");
+
+    check(mb_sched_effective_prio(128U, 1000U, 10U) < 128U, "sched interactive boost");
+    check(mb_sched_effective_prio(128U, 10U, 1000U) > 128U, "sched batch penalty");
+
+    cpus[2].load_nr = 1U;
+    check(mb_sched_pick_steal_donor(cpus, 4U, 0U) == 2U, "sched misfit steal from E-core");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -800,6 +912,8 @@ int main(void) {
     test_msdos();
     test_netparse();
     test_tcp();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp passed\n");
+    test_aml();
+    test_sched();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched passed\n");
     return 0;
 }

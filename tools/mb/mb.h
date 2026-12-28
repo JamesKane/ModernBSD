@@ -83,7 +83,13 @@ int cmd_multiuser(int argc, char **argv);
 int cmd_measure(int argc, char **argv);
 
 /* net_harness.c */
+pid_t mb_start_mirror_daemon(const char *sock_path, const char *mirror_dir);
 int cmd_nettest(int argc, char **argv);
+
+/* metal_harness.c */
+int cmd_metaltest(int argc, char **argv);
+int cmd_bench(int argc, char **argv);
+int cmd_metalimg(int argc, char **argv);
 
 /* abi.c */
 int cmd_abi(int argc, char **argv);

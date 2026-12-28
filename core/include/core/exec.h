@@ -73,6 +73,10 @@ typedef struct mb_thread {
 
     uint32_t pin_count;
     uint32_t cpu_binding; /* MB_CPU_NONE = any CPU */
+    uint32_t last_cpu;
+    uint16_t util_avg;    /* 0..1024 EWMA utilization (lib/sched) */
+    uint32_t sleep_ticks;
+    uint32_t run_ticks;
     uint64_t timer_deadline;
     uint32_t timer_cpu;
 
@@ -171,6 +175,18 @@ void mb_thread_set_priority(mb_thread_t *MB_NONNULL t, uint8_t new_prio);
 
 /* Random-preemption stress mode (M1 exit criterion). */
 void mb_sched_set_random_preempt(bool enabled, uint64_t seed);
+
+/* M6 CPU-class & energy/fairness scheduler topology and telemetry. */
+typedef struct {
+    uint64_t steals;
+    uint64_t migrations;
+    uint32_t cpu_classes;
+    uint32_t thermal_throttled;
+} mb_sched_stats_t;
+
+void mb_sched_init_topology(const mb_graph_t *MB_NONNULL g);
+void mb_sched_set_thermal_ceiling(uint32_t cpu_id, uint16_t cap);
+void mb_sched_get_stats(mb_sched_stats_t *MB_NONNULL out);
 
 /* User-mode hooks registered by L5/L6 (proc/tty/syscall) into L3 platform. */
 typedef struct {

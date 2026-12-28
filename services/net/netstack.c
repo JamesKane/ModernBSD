@@ -67,9 +67,15 @@ typedef struct {
 } net_neigh6_t;
 
 typedef struct {
+    mb_netstack_t *MB_NULLABLE ns;
+    uint32_t ifindex;
+} net_nic_cb_ctx_t;
+
+typedef struct {
     bool active;
     mb_iface_info_t info;
     mb_nic_dev_t *MB_NULLABLE nic;
+    net_nic_cb_ctx_t cb_ctx;
     uint8_t rs_sent;
     bool ra_received;
     uint64_t next_rs_ms;
@@ -1357,15 +1363,15 @@ static void net_ipv6_input(mb_netstack_t *MB_NONNULL ns, uint32_t rx_ifindex, mb
 /* ---------------- Ethernet RX Entrypoint (from NIC worker thread) ---------------- */
 
 static void net_rx_from_nic(void *MB_NULLABLE ctx, const uint8_t *MB_NONNULL frame, size_t len) {
-    mb_netstack_t *ns = (mb_netstack_t *)ctx;
-    if (ns == nullptr || len < MB_ETH_HDR_LEN) {
+    net_nic_cb_ctx_t *nc = (net_nic_cb_ctx_t *)ctx;
+    if (nc == nullptr || nc->ns == nullptr || len < MB_ETH_HDR_LEN) {
         return;
     }
-
+    mb_netstack_t *ns = nc->ns;
     uint32_t rx_ifindex = 0U;
     mb_spin_lock(&ns->stack_lock);
     for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
-        if (ns->ifaces[i].active && ns->ifaces[i].info.kind == MB_IF_ETHERNET) {
+        if (ns->ifaces[i].active && ns->ifaces[i].info.index == nc->ifindex) {
             rx_ifindex = ns->ifaces[i].info.index;
             ns->ifaces[i].info.ipackets++;
             ns->ifaces[i].info.ibytes += len;
@@ -1774,14 +1780,15 @@ mb_errno_t mb_net_tx_ipv6(mb_netstack_t *MB_NONNULL ns, const uint8_t src[MB_NON
 /* ---------------- NIC Attachment, Forced Unbind, & Timer ---------------- */
 
 static void net_on_nic_detach(void *MB_NULLABLE ctx) {
-    mb_netstack_t *ns = (mb_netstack_t *)ctx;
-    if (ns == nullptr) {
+    net_nic_cb_ctx_t *nc = (net_nic_cb_ctx_t *)ctx;
+    if (nc == nullptr || nc->ns == nullptr) {
         return;
     }
+    mb_netstack_t *ns = nc->ns;
     uint32_t downed_ifindex = 0U;
     mb_spin_lock(&ns->stack_lock);
     for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
-        if (ns->ifaces[i].active && ns->ifaces[i].nic != nullptr) {
+        if (ns->ifaces[i].active && ns->ifaces[i].info.index == nc->ifindex) {
             downed_ifindex = ns->ifaces[i].info.index;
             ns->ifaces[i].nic = nullptr;
             ns->ifaces[i].info.link_up = false;
@@ -1802,6 +1809,7 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
     mb_nic_get_mac(nic, mac);
     const char *ifname = mb_nic_name(nic);
     uint32_t ifindex = 0U;
+    net_nic_cb_ctx_t *cb_ctx = nullptr;
 
     mb_spin_lock(&ns->stack_lock);
     for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
@@ -1812,6 +1820,8 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
             ifc->nic = nic;
             ifc->info.index = (uint32_t)(i + 1U);
             ifindex = ifc->info.index;
+            ifc->cb_ctx = (net_nic_cb_ctx_t){ .ns = ns, .ifindex = ifindex };
+            cb_ctx = &ifc->cb_ctx;
             ifc->info.kind = MB_IF_ETHERNET;
             size_t nl = strnlen(ifname, sizeof(ifc->info.name) - 1U);
             memcpy(ifc->info.name, ifname, nl + 1U);
@@ -1826,7 +1836,7 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
     }
     mb_spin_unlock(&ns->stack_lock);
 
-    if (ifindex == 0U) {
+    if (ifindex == 0U || cb_ctx == nullptr) {
         return;
     }
 
@@ -1835,7 +1845,7 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
     make_eui64_addr(ll6, ll_prefix, mac);
     (void)mb_net_iface_add_addr6(ns, ifname, ll6, 64U);
 
-    mb_nic_set_callbacks(nic, net_rx_from_nic, net_on_nic_detach, ns);
+    mb_nic_set_callbacks(nic, net_rx_from_nic, net_on_nic_detach, cb_ctx);
     mb_logf("netstack: attached %s (ifindex=%u mac=%02x:%02x:%02x:%02x:%02x:%02x)\n", ifname,
             (unsigned int)ifindex, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }

@@ -442,7 +442,7 @@ mb_errno_t mb_virtio_blk_attach(const mb_pci_dev_t *MB_NONNULL d) {
 
     v->has_flush = (f_lo & (1U << 9)) != 0U;
     uint32_t drv_lo = v->has_flush ? (1U << 9) : 0U;
-    uint32_t drv_hi = (f_hi & 1U); /* VIRTIO_F_VERSION_1 (bit 32) */
+    uint32_t drv_hi = (f_hi & 3U); /* VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM */
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 0U);
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), drv_lo);
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 1U);
@@ -455,6 +455,9 @@ mb_errno_t mb_virtio_blk_attach(const mb_pci_dev_t *MB_NONNULL d) {
     if ((st & VIRTIO_STATUS_FEATURES_OK) == 0U) {
         mb_lease_end(lease, MB_END_FAILED);
         return MB_EIO;
+    }
+    if ((drv_hi & 2U) != 0U) {
+        v->view = mb_memview_for_pci(d->bus, d->dev, d->func);
     }
 
     if (mb_is_err(mb_dma_alloc_coherent(lease, &v->view, 4096U, &v->vq_dma)) ||

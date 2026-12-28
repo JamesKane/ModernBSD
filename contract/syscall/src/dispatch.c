@@ -12,7 +12,12 @@
 #include "syscalls.h"
 
 const mb_boot_info_t *MB_NULLABLE g_syscall_boot_info = nullptr;
+const mb_graph_t *MB_NULLABLE g_syscall_machine_graph = nullptr;
 static atomic_uint_least8_t g_enosys_logged[MB_SYSCALL_MAX];
+
+void mb_syscall_set_graph(const mb_graph_t *MB_NONNULL graph) {
+    g_syscall_machine_graph = graph;
+}
 
 static void syscall_on_timer_tick(void) {
     mb_tty_poll_rx();

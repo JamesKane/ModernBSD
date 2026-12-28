@@ -688,7 +688,7 @@ static void mirror_handle_frame(mirror_state_t *st, const uint8_t *frame, size_t
     }
 }
 
-static pid_t start_mirror_daemon(const char *sock_path, const char *mirror_dir) {
+pid_t mb_start_mirror_daemon(const char *sock_path, const char *mirror_dir) {
     int lfd = listen_unix_sock(sock_path);
     if (lfd < 0) {
         return -1;
@@ -1077,7 +1077,7 @@ static bool run_mirror_session(mb_isa_t isa, const char *work_dir, const char *d
                                const char *mirror_dir, bool run_unbind, char **out_block) {
     char sock_path[100];
     snprintf(sock_path, sizeof(sock_path), "/tmp/mb_m5m_%s_%d.sock", isa_name(isa), (int)getpid());
-    pid_t sw_pid = start_mirror_daemon(sock_path, mirror_dir);
+    pid_t sw_pid = mb_start_mirror_daemon(sock_path, mirror_dir);
     if (sw_pid < 0) {
         return false;
     }

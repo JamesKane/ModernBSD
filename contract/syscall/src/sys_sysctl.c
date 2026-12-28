@@ -13,11 +13,17 @@
 #include <arch/boot_info.h>
 #include <arch/platform.h>
 #include <arch/user.h>
+#include <core/iommu.h>
 #include <core/mem.h>
 #include <core/vm.h>
 #include <drivers/net.h>
+#include <drivers/nvme.h>
 #include <drivers/pci.h>
+#include <drivers/platform.h>
 #include <drivers/rng.h>
+#include <drivers/sdhci.h>
+#include <drivers/usb.h>
+#include <machine/graph.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <netinet/in_pcb.h>
@@ -220,6 +226,16 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       MB_CTLTYPE_UINT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "IU", "Entropy harvest mask" },
     { "kern.tty_pts_max", { CTL_KERN, 9031 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
       "Maximum pseudo-terminals" },
+    { "kern.sched.name", { CTL_KERN, 9032 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Scheduler name" },
+    { "kern.sched.quantum", { CTL_KERN, 9033 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Scheduler quantum (us)" },
+    { "kern.sched.steals", { CTL_KERN, 9034 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Work-stealing migrations" },
+    { "kern.sched.migrations", { CTL_KERN, 9035 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Cross-CPU wake migrations" },
+    { "kern.sched.cpu_classes", { CTL_KERN, 9036 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Distinct CPU performance classes" },
 
     /* CTL_VM (2) */
     { "vm.vmtotal", { CTL_VM, VM_TOTAL }, 2U, MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP,
@@ -310,6 +326,10 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced disk unbind test" },
     { "debug.mb.force_unbind_net", { CTL_DEBUG, 9008 }, 2U,
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced NIC unbind test" },
+    { "debug.mb.force_unbind_nvme", { CTL_DEBUG, 9009 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced NVMe unbind test" },
+    { "debug.mb.force_unbind_xhci", { CTL_DEBUG, 9010 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced xHCI unbind test" },
 
     /* CTL_HW (6) */
     { "hw.machine", { CTL_HW, HW_MACHINE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -344,6 +364,38 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Pending devctl event queue length" },
     { "hw.bus.devctl_nomatch_enabled", { CTL_HW, 9095 }, 2U,
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Emit devctl nomatch events" },
+    { "hw.iommu.backend", { CTL_HW, 9200 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Active hardware IOMMU backend" },
+    { "hw.iommu.enabled", { CTL_HW, 9201 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Hardware IOMMU DMA isolation enabled" },
+    { "hw.iommu.domains", { CTL_HW, 9202 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active IOMMU device domains" },
+    { "hw.iommu.mapped_pages", { CTL_HW, 9203 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Total IOVA pages mapped through IOMMU" },
+    { "hw.iommu.iotlb_flushes", { CTL_HW, 9204 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Synchronous hardware IOTLB invalidations" },
+    { "hw.acpi.aml_tables", { CTL_HW, 9210 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "ACPI AML DSDT/SSDT tables loaded" },
+    { "hw.acpi.aml_nodes", { CTL_HW, 9211 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "ACPI AML namespace nodes parsed" },
+    { "hw.acpi.aml_devices", { CTL_HW, 9212 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "ACPI AML Device objects discovered" },
+    { "hw.usb.controllers", { CTL_HW, 9220 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Attached xHCI USB controllers" },
+    { "hw.usb.devices", { CTL_HW, 9221 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Enumerated USB devices" },
+    { "hw.usb.keyboards", { CTL_HW, 9222 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Attached USB HID boot keyboards" },
+    { "hw.usb.disks", { CTL_HW, 9223 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Attached USB mass storage disks" },
+    { "hw.usb.kbd_keys_rx", { CTL_HW, 9224 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Keystrokes received from USB keyboards" },
+    { "dev.nvme.0.%desc", { CTL_HW, 9230 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "NVMe controller 0 model description" },
+    { "dev.em.0.%desc", { CTL_HW, 9231 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Intel PCIe Ethernet 0 description" },
+    { "dev.xhci.0.%desc", { CTL_HW, 9232 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "USB 3.0 xHCI host controller 0 description" },
 
     /* CTL_USER (8) */
     { "user.cs_path", { CTL_USER, USER_CS_PATH }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -1042,7 +1094,7 @@ static void fill_udev(struct u_device *MB_NONNULL d, uintptr_t handle, uintptr_t
 [[gnu::noinline]] static mb_errno_t sysctl_hw_bus_devices(const int32_t *MB_NONNULL oid,
                                                           uint32_t oidlen, uint64_t oldp,
                                                           uint64_t oldlenp) {
-    constexpr size_t MAX_DEV = 12U;
+    constexpr size_t MAX_DEV = 48U;
     struct u_device *devs =
         (struct u_device *)mb_kmalloc(MAX_DEV * sizeof(*devs), alignof(struct u_device));
     if (devs == nullptr) {
@@ -1059,21 +1111,26 @@ static void fill_udev(struct u_device *MB_NONNULL d, uintptr_t handle, uintptr_t
     fill_udev(&devs[n++], 4U, 3U, "uart0", "Serial Console UART", "uart", "", "");
     fill_udev(&devs[n++], 5U, 3U, "pcib0", "PCIe ECAM Host Bridge", "pcib", "", "");
     fill_udev(&devs[n++], 6U, 5U, "pci0", "PCI bus", "pci", "", "");
-    if (mb_geom_find("vtbd0") != nullptr) {
-        fill_udev(&devs[n++], 7U, 6U, "virtio_pci0", "VirtIO PCI Block", "virtio_pci",
-                  "vendor=0x1af4 device=0x1042", "slot=1 function=0");
-        fill_udev(&devs[n++], 8U, 7U, "vtblk0", "VirtIO Block Device", "vtblk", "", "");
-    }
-    if (mb_rng_is_ready()) {
-        fill_udev(&devs[n++], 9U, 6U, "virtio_pci1", "VirtIO PCI Entropy", "virtio_pci",
-                  "vendor=0x1af4 device=0x1044", "slot=2 function=0");
-        fill_udev(&devs[n++], 10U, 9U, "vtrng0", "VirtIO Entropy Source", "vtrng", "", "");
-    }
-    mb_iface_info_t vt_inf = {};
-    if (mb_net_get_iface_by_name(mb_netstack_default(), "vtnet0", &vt_inf)) {
-        fill_udev(&devs[n++], 11U, 6U, "virtio_pci2", "VirtIO PCI Network", "virtio_pci",
-                  "vendor=0x1af4 device=0x1041", "slot=3 function=0");
-        fill_udev(&devs[n++], 12U, 11U, "vtnet0", "VirtIO Networking Adapter", "vtnet", "", "");
+
+    uintptr_t next_h = 10U;
+    size_t npci = mb_pci_dev_count();
+    for (size_t i = 0U; i < npci && n < MAX_DEV; i++) {
+        const mb_pci_dev_t *pd = mb_pci_dev_get(i);
+        if (pd == nullptr || strcmp(pd->driver_name, "none") == 0 ||
+            strcmp(pd->driver_name, "hostb") == 0) {
+            continue;
+        }
+        char name[32];
+        char pnp[64];
+        char loc[48];
+        mb_snprintf(name, sizeof(name), "%s%u", pd->driver_name, (unsigned int)pd->driver_unit);
+        mb_snprintf(pnp, sizeof(pnp), "vendor=0x%04x device=0x%04x class=0x%02x%02x%02x",
+                    (unsigned int)pd->vendor_id, (unsigned int)pd->device_id,
+                    (unsigned int)pd->class_code, (unsigned int)pd->subclass,
+                    (unsigned int)pd->progif);
+        mb_snprintf(loc, sizeof(loc), "bus=%u slot=%u function=%u", (unsigned int)pd->bus,
+                    (unsigned int)pd->dev, (unsigned int)pd->func);
+        fill_udev(&devs[n++], next_h++, 6U, name, name, pd->driver_name, pnp, loc);
     }
 
     mb_errno_t err = MB_ENOENT;
@@ -1910,6 +1967,25 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             return sysctl_out_u32(oldp, oldlenp, g_harvest_mask);
         case 9031: /* kern.tty_pts_max */
             return sysctl_out_i32(oldp, oldlenp, 32);
+        case 9032: /* kern.sched.name */
+            return sysctl_out_str(oldp, oldlenp, "ModernBSD-ULE-Class");
+        case 9033: /* kern.sched.quantum */
+            return sysctl_out_i32(oldp, oldlenp, 5000);
+        case 9034: { /* kern.sched.steals */
+            mb_sched_stats_t ss = {};
+            mb_sched_get_stats(&ss);
+            return sysctl_out_u64(oldp, oldlenp, ss.steals);
+        }
+        case 9035: { /* kern.sched.migrations */
+            mb_sched_stats_t ss = {};
+            mb_sched_get_stats(&ss);
+            return sysctl_out_u64(oldp, oldlenp, ss.migrations);
+        }
+        case 9036: { /* kern.sched.cpu_classes */
+            mb_sched_stats_t ss = {};
+            mb_sched_get_stats(&ss);
+            return sysctl_out_u32(oldp, oldlenp, ss.cpu_classes);
+        }
         default:
             return MB_ENOENT;
         }
@@ -2111,6 +2187,38 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         return sysctl_out_i32(oldp, oldlenp, 0);
     }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9009) { /* debug.mb.force_unbind_nvme */
+        int32_t unit = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &unit, sizeof(unit));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            uint32_t rem = 999U;
+            err = mb_nvme_force_unbind((uint32_t)unit, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            return sysctl_out_i32(oldp, oldlenp, (int32_t)rem);
+        }
+        return sysctl_out_i32(oldp, oldlenp, 0);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9010) { /* debug.mb.force_unbind_xhci */
+        int32_t unit = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &unit, sizeof(unit));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            uint32_t rem = 999U;
+            err = mb_xhci_force_unbind((uint32_t)unit, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            return sysctl_out_i32(oldp, oldlenp, (int32_t)rem);
+        }
+        return sysctl_out_i32(oldp, oldlenp, 0);
+    }
 
     /* CTL_HW (6) */
     if (oid[0] == CTL_HW) {
@@ -2149,6 +2257,93 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             return sysctl_out_i32(oldp, oldlenp, (int32_t)mb_devctl_queue_len());
         case 9095: /* hw.bus.devctl_nomatch_enabled */
             return sysctl_out_i32(oldp, oldlenp, 1);
+        case 9200: { /* hw.iommu.backend */
+            mb_iommu_stats_t is = {};
+            mb_iommu_get_stats(&is);
+            const char *bname = "none";
+            if (is.backend == MB_IOMMU_BACKEND_VTD) {
+                bname = "intel-vtd";
+            } else if (is.backend == MB_IOMMU_BACKEND_AMDVI) {
+                bname = "amd-vi";
+            } else if (is.backend == MB_IOMMU_BACKEND_SMMUV3) {
+                bname = "arm-smmuv3";
+            }
+            return sysctl_out_str(oldp, oldlenp, bname);
+        }
+        case 9201: { /* hw.iommu.enabled */
+            mb_iommu_stats_t is = {};
+            mb_iommu_get_stats(&is);
+            return sysctl_out_i32(oldp, oldlenp, is.enabled ? 1 : 0);
+        }
+        case 9202: { /* hw.iommu.domains */
+            mb_iommu_stats_t is = {};
+            mb_iommu_get_stats(&is);
+            return sysctl_out_u32(oldp, oldlenp, is.active_domains);
+        }
+        case 9203: { /* hw.iommu.mapped_pages */
+            mb_iommu_stats_t is = {};
+            mb_iommu_get_stats(&is);
+            return sysctl_out_u64(oldp, oldlenp, is.mapped_pages);
+        }
+        case 9204: { /* hw.iommu.iotlb_flushes */
+            mb_iommu_stats_t is = {};
+            mb_iommu_get_stats(&is);
+            return sysctl_out_u64(oldp, oldlenp, is.iotlb_flushes);
+        }
+        case 9210: /* hw.acpi.aml_tables */
+            return sysctl_out_u32(oldp, oldlenp,
+                                  g_syscall_machine_graph != nullptr
+                                      ? (uint32_t)g_syscall_machine_graph->aml_tables
+                                      : 0U);
+        case 9211: /* hw.acpi.aml_nodes */
+            return sysctl_out_u32(oldp, oldlenp,
+                                  g_syscall_machine_graph != nullptr
+                                      ? g_syscall_machine_graph->aml_nodes
+                                      : 0U);
+        case 9212: /* hw.acpi.aml_devices */
+            return sysctl_out_u32(oldp, oldlenp,
+                                  g_syscall_machine_graph != nullptr
+                                      ? (uint32_t)g_syscall_machine_graph->aml_devices
+                                      : 0U);
+        case 9220: { /* hw.usb.controllers */
+            mb_usb_stats_t us = {};
+            mb_usb_get_stats(&us);
+            return sysctl_out_u32(oldp, oldlenp, us.controllers);
+        }
+        case 9221: { /* hw.usb.devices */
+            mb_usb_stats_t us = {};
+            mb_usb_get_stats(&us);
+            return sysctl_out_u32(oldp, oldlenp, us.devices_attached);
+        }
+        case 9222: { /* hw.usb.keyboards */
+            mb_usb_stats_t us = {};
+            mb_usb_get_stats(&us);
+            return sysctl_out_u32(oldp, oldlenp, us.keyboards);
+        }
+        case 9223: { /* hw.usb.disks */
+            mb_usb_stats_t us = {};
+            mb_usb_get_stats(&us);
+            return sysctl_out_u32(oldp, oldlenp, us.disks);
+        }
+        case 9224: { /* hw.usb.kbd_keys_rx */
+            mb_usb_stats_t us = {};
+            mb_usb_get_stats(&us);
+            return sysctl_out_u64(oldp, oldlenp, us.kbd_keys_rx);
+        }
+        case 9230: { /* dev.nvme.0.%desc */
+            const char *m = mb_nvme_model(0U);
+            return sysctl_out_str(oldp, oldlenp, m != nullptr ? m : "none");
+        }
+        case 9231: { /* dev.em.0.%desc */
+            mb_nic_dev_t *nic = mb_nic_primary();
+            return sysctl_out_str(oldp, oldlenp, nic != nullptr ? mb_nic_desc(nic) : "none");
+        }
+        case 9232: { /* dev.xhci.0.%desc */
+            mb_usb_stats_t us = {};
+            mb_usb_get_stats(&us);
+            return sysctl_out_str(oldp, oldlenp,
+                                  us.controllers > 0U ? "xHCI (generic) USB 3.0 controller" : "none");
+        }
         default:
             return MB_ENOENT;
         }

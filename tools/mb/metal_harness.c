@@ -1,0 +1,900 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * ModernBSD M6 First-Metal & Hardware-Emulation Verification Harness:
+ *   - `./mb metaltest [isa...]`:
+ *       1. 50,000 libFuzzer runs on fuzz_m6 (native C23 AML + CPU-class sched)
+ *       2. Boots ModernBSD on real PCIe hardware emulation across amd64, arm64,
+ *          and riscv64: NVMe root (nda0) + secondary NVMe (nda1), Intel e1000e
+ *          (em0) on offline DHCPv4/NDP/HTTP/pkg mirror, USB 3.0 xHCI (xhci0) +
+ *          HID boot keyboard (ukbd0 with QEMU HMP sendkey injection!) + BOT/SCSI
+ *          mass storage (da0), SDHCI PCI card (mmcsd0), live ACPI AML, hardware
+ *          IOMMU (VT-d + dedicated AMD-Vi check on amd64; ARM SMMUv3 on arm64),
+ *          forced NVMe & xHCI unbind, and clean fsck_ffs on the NVMe root disk!
+ *   - `./mb bench [isa...]`:
+ *       Interleaved (ModernBSD / Stock FreeBSD / ModernBSD / Stock FreeBSD)
+ *       micro-benchmarks + broad workload on NVMe + e1000e, generating
+ *       docs/benchmarks/m6-baseline.md (Charter D12).
+ *   - `./mb metalimg [isa...]`:
+ *       Generates flashable UEFI GPT images for real hardware (Orange Pi 6 Plus
+ *       Cix Sky1 arm64 & AMD X870E amd64) using stock FreeBSD loader.efi.
+ */
+
+#include "mb.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    char *log;
+    size_t len;
+    size_t cap;
+} metal_vm_t;
+
+static void stop_metal_vm(metal_vm_t *vm, const char *save_log_path) {
+    if (vm->pid > 0) {
+        kill(vm->pid, SIGKILL);
+        waitpid(vm->pid, nullptr, 0);
+        vm->pid = -1;
+    }
+    if (vm->in_fd >= 0) {
+        close(vm->in_fd);
+        vm->in_fd = -1;
+    }
+    if (vm->out_fd >= 0) {
+        close(vm->out_fd);
+        vm->out_fd = -1;
+    }
+    if (save_log_path != nullptr && vm->log != nullptr) {
+        write_file_all(save_log_path, vm->log, vm->len);
+    }
+    free(vm->log);
+    vm->log = nullptr;
+    vm->len = 0U;
+    vm->cap = 0U;
+}
+
+static bool send_hmp_cmd(const char *mon_sock, const char *hmp_cmd) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct sockaddr_un sun = {};
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", mon_sock);
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
+        close(fd);
+        return false;
+    }
+    write_all_fd(fd, hmp_cmd, strlen(hmp_cmd));
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 80 * 1000 * 1000 };
+    nanosleep(&ts, nullptr);
+    close(fd);
+    return true;
+}
+
+/*
+ * Launch QEMU with real PCIe hardware emulation:
+ *   - iommu_mode: 0=default (VT-d on amd64, SMMUv3 on arm64, none on riscv64),
+ *                 1=AMD-Vi (amd64 only), 2=no-iommu (used for Stock FreeBSD bench oracle)
+ */
+static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root_disk,
+                            const char *nvme2_disk, const char *usb_disk, const char *sd_disk,
+                            const char *net_sock, const char *mon_sock, int iommu_mode,
+                            metal_vm_t *vm) {
+    memset(vm, 0, sizeof(*vm));
+    vm->pid = -1;
+    vm->in_fd = -1;
+    vm->out_fd = -1;
+
+    char code_fd[PATH_MAX], vars_fd[PATH_MAX];
+    if (!prepare_edk2_flash(isa, work_dir, code_fd, sizeof(code_fd), vars_fd, sizeof(vars_fd))) {
+        return false;
+    }
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        return false;
+    }
+
+    const char *qbin = nullptr;
+    const char *qmach = nullptr;
+    const char *iommu_dev = "";
+    switch (isa) {
+    case ISA_AMD64:
+        qbin = "qemu-system-x86_64";
+        if (iommu_mode == 0) {
+            qmach = "-machine q35,kernel-irqchip=split -accel kvm -accel tcg -cpu max";
+            iommu_dev = "-device intel-iommu,intremap=off";
+        } else if (iommu_mode == 1) {
+            qmach = "-machine q35,kernel-irqchip=split -accel kvm -accel tcg -cpu max";
+            iommu_dev = "-device amd-iommu,intremap=off,dma-remap=on";
+        } else {
+            qmach = "-machine q35 -accel kvm -accel tcg -cpu max";
+            iommu_dev = "";
+        }
+        break;
+    case ISA_ARM64:
+        qbin = "qemu-system-aarch64";
+        qmach = (iommu_mode == 0) ? "-machine virt,gic-version=3,iommu=smmuv3 -cpu neoverse-n1"
+                                  : "-machine virt,gic-version=3 -cpu neoverse-n1";
+        break;
+    case ISA_RISCV64:
+        qbin = "qemu-system-riscv64";
+        qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        break;
+    }
+
+    char extra_devs[2048] = {};
+    size_t ep = 0U;
+    if (nvme2_disk != nullptr) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -drive if=none,id=nv2,format=raw,file='%s' "
+                               "-device nvme,serial=mb1,id=nvme1 "
+                               "-device nvme-ns,drive=nv2,bus=nvme1 ",
+                               nvme2_disk);
+    }
+    if (usb_disk != nullptr) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -device qemu-xhci,id=xhci0 "
+                               "-device usb-kbd,bus=xhci0.0 "
+                               "-drive if=none,id=usbd,format=raw,file='%s' "
+                               "-device usb-storage,drive=usbd,bus=xhci0.0 ",
+                               usb_disk);
+    }
+    if (sd_disk != nullptr) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -device sdhci-pci "
+                               "-drive if=none,id=sdd,format=raw,file='%s' "
+                               "-device sd-card,drive=sdd ",
+                               sd_disk);
+    }
+    if (net_sock != nullptr) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -netdev stream,id=n0,addr.type=unix,addr.path='%s' "
+                               "-device e1000e,netdev=n0,mac=52:54:00:12:34:66 ",
+                               net_sock);
+    } else {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep, " -net none ");
+    }
+    if (mon_sock != nullptr) {
+        (void)unlink(mon_sock);
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -monitor unix:'%s',server,nowait ", mon_sock);
+    } else {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep, " -monitor none ");
+    }
+
+    char qlog_path[PATH_MAX];
+    snprintf(qlog_path, sizeof(qlog_path), "%s/qemu.log", work_dir);
+    write_file_all(qlog_path, "", 0);
+
+    char cmd[6144];
+    snprintf(cmd, sizeof(cmd),
+             "exec %s %s %s -smp 4 -m 2G -display none -no-reboot "
+             "-drive if=pflash,format=raw,readonly=on,file='%s' "
+             "-drive if=pflash,format=raw,file='%s' "
+             "-drive if=none,id=disk,format=raw,file='%s' "
+             "-device nvme,serial=mb0,id=nvme0 "
+             "-device nvme-ns,drive=disk,bus=nvme0,bootindex=0 "
+             "-device virtio-rng-pci "
+             "%s -serial stdio 2>'%s'",
+             qbin, qmach, iommu_dev, code_fd, vars_fd, root_disk, extra_devs, qlog_path);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)nullptr);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+    int fl = fcntl(out_p[0], F_GETFL, 0);
+    (void)fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK);
+
+    vm->pid = pid;
+    vm->in_fd = in_p[1];
+    vm->out_fd = out_p[0];
+    vm->cap = 512 * 1024;
+    vm->log = calloc(1, vm->cap);
+    vm->len = 0U;
+    return vm->log != nullptr;
+}
+
+static bool create_raw_disk(const char *path, size_t mib) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = (ftruncate(fd, (off_t)(mib * 1024ULL * 1024ULL)) == 0);
+    close(fd);
+    return ok;
+}
+
+/* ---------------- `./mb metaltest [isa...]` ---------------- */
+
+static int metaltest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/qemu/metaltest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    /* Cross-compile pkg-static & mbhello for the offline mirror over e1000e! */
+    const char *tgt = freebsd_clang_target(isa);
+    char bin_pkg[PATH_MAX], bin_hello[PATH_MAX];
+    snprintf(bin_pkg, sizeof(bin_pkg), "%s/%s/pkg-static", cwd, work);
+    snprintf(bin_hello, sizeof(bin_hello), "%s/%s/mbhello", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "tests/m5/pkg_static.c -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "tests/m5/mbhello.c -o '%s'",
+             tgt, fb.oracle_dir, bin_pkg, tgt, fb.oracle_dir, bin_hello);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "error: failed to cross-compile mirror tools for %s\n", isa_name(isa));
+        return 1;
+    }
+
+    char mirror_dir[PATH_MAX], pkg_cmd[4096];
+    snprintf(mirror_dir, sizeof(mirror_dir), "%s/%s/mirror", cwd, work);
+    snprintf(pkg_cmd, sizeof(pkg_cmd),
+             "mkdir -p '%s/Latest' '%s/All' '%s/sp/usr/local/sbin' '%s/sh/usr/local/bin' && "
+             "cp '%s' '%s/sp/usr/local/sbin/pkg-static' && chmod 0755 '%s/sp/usr/local/sbin/pkg-static' && "
+             "tar -cf '%s/Latest/pkg.pkg' -C '%s/sp' usr/local/sbin/pkg-static && "
+             "cp '%s' '%s/sh/usr/local/bin/mbhello' && chmod 0755 '%s/sh/usr/local/bin/mbhello' && "
+             "tar -cf '%s/All/mbhello-1.0.pkg' -C '%s/sh' usr/local/bin/mbhello && "
+             "printf 'MODERNBSD_MIRROR_OK\\n' > '%s/test.txt'",
+             mirror_dir, mirror_dir, mirror_dir, mirror_dir, bin_pkg, mirror_dir, mirror_dir,
+             mirror_dir, mirror_dir, bin_hello, mirror_dir, mirror_dir, mirror_dir, mirror_dir,
+             mirror_dir);
+    if (run_sh(pkg_cmd) != 0) {
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rcconf[] =
+        "hostname=\"modernbsd\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\n"
+        "devd_enable=\"NO\"\n"
+        "cron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\n"
+        "background_fsck=\"NO\"\n"
+        "fsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\n"
+        "entropy_file=\"NO\"\n"
+        "growfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\n"
+        "hostid_enable=\"NO\"\n"
+        "cleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\n"
+        "savecore_enable=\"NO\"\n"
+        "dumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\n"
+        "update_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rcconf, strlen(k_rcconf))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/m6_metal_inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/m6/m6_metal_inspect.sh\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, cwd);
+
+    char root_disk[PATH_MAX], nvme2_disk[PATH_MAX], usb_disk[PATH_MAX], sd_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+    snprintf(nvme2_disk, sizeof(nvme2_disk), "%s/nvme2.img", work);
+    snprintf(usb_disk, sizeof(usb_disk), "%s/usb.img", work);
+    snprintf(sd_disk, sizeof(sd_disk), "%s/sd.img", work);
+    if (!create_raw_disk(nvme2_disk, 8U) || !create_raw_disk(usb_disk, 8U) ||
+        !create_raw_disk(sd_disk, 16U)) {
+        return 1;
+    }
+
+    char net_sock[PATH_MAX], mon_sock[PATH_MAX];
+    snprintf(net_sock, sizeof(net_sock), "/tmp/mb_m6_net_%s_%d.sock", isa_name(isa), (int)getpid());
+    snprintf(mon_sock, sizeof(mon_sock), "/tmp/mb_m6_mon_%s_%d.sock", isa_name(isa), (int)getpid());
+
+    pid_t mirror_pid = mb_start_mirror_daemon(net_sock, mirror_dir);
+    if (mirror_pid < 0) {
+        return 1;
+    }
+
+    printf("==> metaltest (%s): booting ModernBSD on NVMe (nda0/nda1) + e1000e (em0) + xHCI (ukbd0/da0) + SDHCI (mmcsd0) + %s\n",
+           isa_name(isa),
+           isa == ISA_AMD64 ? "Intel VT-d IOMMU"
+                            : (isa == ISA_ARM64 ? "ARM SMMUv3 IOMMU" : "FDT bus"));
+
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, nvme2_disk, usb_disk, sd_disk, net_sock, mon_sock,
+                         0, &vm)) {
+        goto cleanup;
+    }
+
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "metaltest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec login_settle = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&login_settle, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        if (strstr(vm.log + mark, "Password:") != nullptr) {
+            write_all_fd(vm.in_fd, "\n", 1U);
+            if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 15)) {
+                fprintf(stderr, "metaltest (%s): login shell failed after Password:\n",
+                        isa_name(isa));
+                goto cleanup;
+            }
+        } else {
+            fprintf(stderr, "metaltest (%s): login shell failed\n", isa_name(isa));
+            goto cleanup;
+        }
+    }
+    nanosleep(&login_settle, nullptr);
+
+    /* Run main hardware inspection + NVMe + e1000e + da0 + mmcsd0 + nvme1 forced unbind! */
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/m6_metal_inspect.sh; printf 'M6_SCRIPT_%s\\n' FINISHED\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M6_SCRIPT_FINISHED", mark, 120) ||
+        strstr(vm.log + mark, "=== M6_READY_FOR_USB_KEY ===") == nullptr) {
+        fprintf(stderr, "metaltest (%s): m6_metal_inspect.sh did not finish\n", isa_name(isa));
+        goto cleanup;
+    }
+
+    /* Verify IOMMU & ACPI assertions in guest output! */
+    const char *out_slice = vm.log + mark;
+    if (isa == ISA_AMD64) {
+        if (strstr(out_slice, "IOMMU backend=intel-vtd enabled=1") == nullptr ||
+            strstr(out_slice, "ACPI aml_tables=0") != nullptr) {
+            fprintf(stderr, "metaltest (amd64): expected Intel VT-d enabled=1 & live ACPI AML!\n");
+            goto cleanup;
+        }
+    } else if (isa == ISA_ARM64) {
+        if (strstr(out_slice, "IOMMU backend=arm-smmuv3 enabled=1") == nullptr) {
+            fprintf(stderr, "metaltest (arm64): expected ARM SMMUv3 enabled=1!\n");
+            goto cleanup;
+        }
+    }
+
+    /* Inject real USB HID keystrokes via QEMU HMP monitor into ukbd0 -> console TTY! */
+    mark = vm.len;
+    static const char *const k_keys[] = {
+        "sendkey e\n", "sendkey c\n", "sendkey h\n", "sendkey o\n", "sendkey spc\n",
+        "sendkey u\n", "sendkey k\n", "sendkey b\n", "sendkey d\n", "sendkey 0\n",
+        "sendkey ret\n",
+    };
+    for (size_t i = 0U; i < sizeof(k_keys) / sizeof(k_keys[0]); i++) {
+        (void)send_hmp_cmd(mon_sock, k_keys[i]);
+    }
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "\nukbd0\r", mark, 20) &&
+        !wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "\nukbd0\n", mark, 5)) {
+        fprintf(stderr, "metaltest (%s): ukbd0 QEMU sendkey did not reach console shell!\n",
+                isa_name(isa));
+        goto cleanup;
+    }
+
+    /* Now verify forced xhci0 unbind empties lease ledger cleanly + sync! */
+    mark = vm.len;
+    const char *fin_cmd =
+        "echo KBD_RX=$(sysctl -n hw.usb.kbd_keys_rx); "
+        "sysctl debug.mb.force_unbind_xhci=0; "
+        "sync; printf 'M6_METAL_ALL_%s\\n' OK\n";
+    write_all_fd(vm.in_fd, fin_cmd, strlen(fin_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M6_METAL_ALL_OK", mark, 30)) {
+        fprintf(stderr, "metaltest (%s): xhci0 forced unbind or final sync failed\n",
+                isa_name(isa));
+        goto cleanup;
+    }
+
+    ok = true;
+
+cleanup:
+    char log_path[PATH_MAX];
+    snprintf(log_path, sizeof(log_path), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- metaltest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, log_path);
+    kill(mirror_pid, SIGKILL);
+    waitpid(mirror_pid, nullptr, 0);
+    (void)unlink(net_sock);
+    (void)unlink(mon_sock);
+    if (!ok) {
+        return 1;
+    }
+
+    /* Dedicated AMD-Vi IOMMU verification pass on amd64! */
+    if (isa == ISA_AMD64) {
+        printf("==> metaltest (amd64): verifying AMD-Vi hardware IOMMU (-device amd-iommu) on NVMe root\n");
+        char amdvi_dir[PATH_MAX];
+        snprintf(amdvi_dir, sizeof(amdvi_dir), "%s/amdvi", work);
+        if (!mkdir_p(amdvi_dir)) {
+            return 1;
+        }
+        metal_vm_t avm = {};
+        bool aok = false;
+        if (launch_metal_vm(ISA_AMD64, amdvi_dir, root_disk, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, 1, &avm)) {
+            if (wait_for_substr(avm.out_fd, avm.log, &avm.len, avm.cap, "login:", 0U, 120)) {
+                struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+                nanosleep(&lset, nullptr);
+                size_t am = avm.len;
+                write_all_fd(avm.in_fd, "root\n", 5U);
+                if (wait_for_substr(avm.out_fd, avm.log, &avm.len, avm.cap, "# ", am, 45)) {
+                    nanosleep(&lset, nullptr);
+                    am = avm.len;
+                    const char *ac =
+                        "echo AMDVI=$(sysctl -n hw.iommu.backend):$(sysctl -n hw.iommu.enabled):$(sysctl -n hw.iommu.mapped_pages); "
+                        "sync; printf 'AMDVI_%s\\n' OK\n";
+                    write_all_fd(avm.in_fd, ac, strlen(ac));
+                    if (wait_for_substr(avm.out_fd, avm.log, &avm.len, avm.cap, "AMDVI_OK", am,
+                                        30) &&
+                        strstr(avm.log + am, "AMDVI=amd-vi:1:") != nullptr) {
+                        aok = true;
+                    }
+                }
+            }
+        }
+        char alog[PATH_MAX];
+        snprintf(alog, sizeof(alog), "%s/serial.log", amdvi_dir);
+        if (!aok) {
+            fprintf(stderr, "metaltest (amd64): AMD-Vi verification FAILED!\n%s\n",
+                    avm.log != nullptr ? avm.log : "");
+        }
+        stop_metal_vm(&avm, alog);
+        if (!aok) {
+            return 1;
+        }
+        printf("metaltest (amd64): AMD-Vi IOMMU PASSED (NVMe root DMA translated via IVRS)\n");
+    }
+
+    printf("metaltest (%s): PASSED (NVMe root nda0 + e1000e em0 DHCP/ping/ping6/fetch/pkg + xHCI ukbd0 sendkey + da0 R/W + SDHCI mmcsd0 R/W + IOMMU + ACPI AML + forced unbind)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_metaltest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> metaltest: building & running 50,000 libFuzzer inputs on fuzz_m6 (AML + sched)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include tests/fuzz_m6.c "
+               "lib/src/aml.c lib/src/sched.c -o build/host/fuzz_m6 && "
+               "./build/host/fuzz_m6 -runs=50000 -max_len=512 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_m6 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("metaltest: fuzz_m6 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (metaltest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (metaltest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- `./mb bench [isa...]` (Charter D12 Interleaved) ---------------- */
+
+typedef struct {
+    uint64_t getpid_ns;
+    uint64_t fork_exit_us;
+    uint64_t pipe_mb_s;
+    uint64_t mmap_fault_ns;
+    uint64_t nvme_4k_iops;
+    uint64_t tcp_lo_mb_s;
+    uint64_t broad_ms;
+} bench_sample_t;
+
+static void parse_bench_log(const char *s, bench_sample_t *out) {
+    memset(out, 0, sizeof(*out));
+    const char *p = s;
+    while ((p = strstr(p, "BENCH ")) != nullptr) {
+        char name[64] = {};
+        unsigned long long val = 0ULL;
+        if (sscanf(p, "BENCH %63s %llu", name, &val) == 2) {
+            if (strcmp(name, "getpid_ns") == 0) out->getpid_ns = val;
+            else if (strcmp(name, "fork_exit_us") == 0) out->fork_exit_us = val;
+            else if (strcmp(name, "pipe_mb_s") == 0) out->pipe_mb_s = val;
+            else if (strcmp(name, "mmap_fault_ns") == 0) out->mmap_fault_ns = val;
+            else if (strcmp(name, "nvme_4k_iops") == 0) out->nvme_4k_iops = val;
+            else if (strcmp(name, "tcp_lo_mb_s") == 0) out->tcp_lo_mb_s = val;
+            else if (strcmp(name, "broad_ms") == 0) out->broad_ms = val;
+        }
+        p += 6;
+    }
+}
+
+static bool run_one_bench(mb_isa_t isa, const char *work_dir, const char *disk, bool is_modernbsd,
+                          bench_sample_t *out) {
+    if (!mkdir_p(work_dir)) {
+        return false;
+    }
+    metal_vm_t vm = {};
+    /* Use identical no-IOMMU NVMe config for fair apples-to-apples microbenchmarking vs GENERIC. */
+    if (!launch_metal_vm(isa, work_dir, disk, nullptr, nullptr, nullptr, nullptr, nullptr, 2, &vm)) {
+        return false;
+    }
+    int to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, to)) {
+        struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+        nanosleep(&lset, nullptr);
+        size_t m = vm.len;
+        write_all_fd(vm.in_fd, "root\n", 5U);
+        (void)is_modernbsd;
+        if (wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", m, 45)) {
+            nanosleep(&lset, nullptr);
+            m = vm.len;
+            const char *bc = "/mb/m6_bench\n";
+            write_all_fd(vm.in_fd, bc, strlen(bc));
+            if (wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M6_BENCH_DONE", m, 120)) {
+                parse_bench_log(vm.log + m, out);
+                ok = true;
+            }
+        }
+    }
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work_dir);
+    stop_metal_vm(&vm, lp);
+    return ok;
+}
+
+static uint64_t avg2(uint64_t a, uint64_t b) {
+    return (a + b) / 2ULL;
+}
+
+int cmd_bench(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    mb_isa_t isas[3];
+    size_t n_isas = 0U;
+    if (argc == 0) {
+        isas[0] = ISA_AMD64;
+        isas[1] = ISA_ARM64;
+        isas[2] = ISA_RISCV64;
+        n_isas = 3U;
+    } else {
+        for (int i = 0; i < argc && n_isas < 3U; i++) {
+            if (!parse_isa(argv[i], &isas[n_isas])) {
+                fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+                return 1;
+            }
+            n_isas++;
+        }
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+
+    char md[16384];
+    size_t mp = 0U;
+    mp += (size_t)snprintf(
+        md + mp, sizeof(md) - mp,
+        "# ModernBSD M6 Interleaved Benchmark Baseline (Charter D12)\n\n"
+        "Measured interleaved (**ModernBSD -> Stock FreeBSD GENERIC -> ModernBSD -> Stock FreeBSD GENERIC**)\n"
+        "on identical QEMU NVMe hardware (`4 CPUs`, `2 GiB RAM`, unmodified FreeBSD 16.0-CURRENT userland).\n"
+        "Per Charter D12 (settled in M6), this baseline is measured and recorded in M6 and enforced against\n"
+        "the ~5%% micro / ~1%% broad performance bar starting in M7.\n\n");
+
+    for (size_t idx = 0U; idx < n_isas; idx++) {
+        mb_isa_t isa = isas[idx];
+        if (build_one_isa(isa_name(isa)) != 0) {
+            return 1;
+        }
+        freebsd_paths_t fb = {};
+        if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+            return 1;
+        }
+
+        char work[PATH_MAX];
+        snprintf(work, sizeof(work), "build/%s/qemu/bench", isa_name(isa));
+        char rm_cmd[PATH_MAX + 32];
+        snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+        run_sh(rm_cmd);
+        if (!mkdir_p(work)) {
+            return 1;
+        }
+
+        char bin_bench[PATH_MAX];
+        snprintf(bin_bench, sizeof(bin_bench), "%s/%s/m6_bench", cwd, work);
+        char cc[2048];
+        snprintf(cc, sizeof(cc),
+                 "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+                 "tests/m6/m6_bench.c -o '%s'",
+                 freebsd_clang_target(isa), fb.oracle_dir, bin_bench);
+        if (run_sh(cc) != 0) {
+            return 1;
+        }
+
+        char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+        snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+        snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+        static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+        static const char k_rc[] =
+            "hostname=\"modernbsd\"\n"
+            "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+            "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+            "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+            "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+            "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+            "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+            "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+        if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+            !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+            return 1;
+        }
+
+        char mb_dir[PATH_MAX], or_dir[PATH_MAX];
+        snprintf(mb_dir, sizeof(mb_dir), "%s/mb_img", work);
+        snprintf(or_dir, sizeof(or_dir), "%s/or_img", work);
+        if (!mkdir_p(mb_dir) || !mkdir_p(or_dir)) {
+            return 1;
+        }
+
+        char common_mf[4096], mb_mf[4096];
+        snprintf(common_mf, sizeof(common_mf),
+                 "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+                 "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+                 "./mb/m6_bench type=file uname=root gname=wheel mode=0755 contents=%s\n",
+                 fstab_path, rcconf_path, bin_bench);
+        snprintf(mb_mf, sizeof(mb_mf),
+                 "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n%s",
+                 cwd, isa_name(isa), common_mf);
+
+        char mb_disk[PATH_MAX], or_disk[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, mb_dir, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:nda0p2\"\n", "64m", mb_mf, mb_disk,
+                              sizeof(mb_disk)) ||
+            !make_oracle_disk(isa, &fb, or_dir, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:/dev/gpt/root\"\n", "64m", common_mf,
+                              or_disk, sizeof(or_disk))) {
+            return 1;
+        }
+
+        bench_sample_t mb1 = {}, or1 = {}, mb2 = {}, or2 = {};
+        char rdir[PATH_MAX];
+        printf("==> bench (%s): interleaved pass 1/2 (ModernBSD -> Stock FreeBSD)\n", isa_name(isa));
+        snprintf(rdir, sizeof(rdir), "%s/mb1", work);
+        if (!run_one_bench(isa, rdir, mb_disk, true, &mb1)) return 1;
+        snprintf(rdir, sizeof(rdir), "%s/or1", work);
+        if (!run_one_bench(isa, rdir, or_disk, false, &or1)) return 1;
+
+        printf("==> bench (%s): interleaved pass 2/2 (ModernBSD -> Stock FreeBSD)\n", isa_name(isa));
+        snprintf(rdir, sizeof(rdir), "%s/mb2", work);
+        if (!run_one_bench(isa, rdir, mb_disk, true, &mb2)) return 1;
+        snprintf(rdir, sizeof(rdir), "%s/or2", work);
+        if (!run_one_bench(isa, rdir, or_disk, false, &or2)) return 1;
+
+        bench_sample_t mb = {
+            .getpid_ns = avg2(mb1.getpid_ns, mb2.getpid_ns),
+            .fork_exit_us = avg2(mb1.fork_exit_us, mb2.fork_exit_us),
+            .pipe_mb_s = avg2(mb1.pipe_mb_s, mb2.pipe_mb_s),
+            .mmap_fault_ns = avg2(mb1.mmap_fault_ns, mb2.mmap_fault_ns),
+            .nvme_4k_iops = avg2(mb1.nvme_4k_iops, mb2.nvme_4k_iops),
+            .tcp_lo_mb_s = avg2(mb1.tcp_lo_mb_s, mb2.tcp_lo_mb_s),
+            .broad_ms = avg2(mb1.broad_ms, mb2.broad_ms),
+        };
+        bench_sample_t st = {
+            .getpid_ns = avg2(or1.getpid_ns, or2.getpid_ns),
+            .fork_exit_us = avg2(or1.fork_exit_us, or2.fork_exit_us),
+            .pipe_mb_s = avg2(or1.pipe_mb_s, or2.pipe_mb_s),
+            .mmap_fault_ns = avg2(or1.mmap_fault_ns, or2.mmap_fault_ns),
+            .nvme_4k_iops = avg2(or1.nvme_4k_iops, or2.nvme_4k_iops),
+            .tcp_lo_mb_s = avg2(or1.tcp_lo_mb_s, or2.tcp_lo_mb_s),
+            .broad_ms = avg2(or1.broad_ms, or2.broad_ms),
+        };
+
+        printf("\n=== Interleaved Benchmark Summary (%s) ===\n", isa_name(isa));
+        printf("%-18s %14s %14s\n", "Metric", "ModernBSD", "Stock FreeBSD");
+        printf("%-18s %11llu ns %11llu ns\n", "getpid", (unsigned long long)mb.getpid_ns,
+               (unsigned long long)st.getpid_ns);
+        printf("%-18s %11llu us %11llu us\n", "fork+exit", (unsigned long long)mb.fork_exit_us,
+               (unsigned long long)st.fork_exit_us);
+        printf("%-18s %9llu MiB/s %9llu MiB/s\n", "pipe 64K BW", (unsigned long long)mb.pipe_mb_s,
+               (unsigned long long)st.pipe_mb_s);
+        printf("%-18s %11llu ns %11llu ns\n", "mmap fault", (unsigned long long)mb.mmap_fault_ns,
+               (unsigned long long)st.mmap_fault_ns);
+        printf("%-18s %9llu IOPS %9llu IOPS\n", "NVMe 4K read", (unsigned long long)mb.nvme_4k_iops,
+               (unsigned long long)st.nvme_4k_iops);
+        printf("%-18s %9llu MiB/s %9llu MiB/s\n", "TCP loopback BW",
+               (unsigned long long)mb.tcp_lo_mb_s, (unsigned long long)st.tcp_lo_mb_s);
+        printf("%-18s %11llu ms %11llu ms\n\n", "broad workload", (unsigned long long)mb.broad_ms,
+               (unsigned long long)st.broad_ms);
+
+        mp += (size_t)snprintf(
+            md + mp, sizeof(md) - mp,
+            "## `%s`\n\n"
+            "| Metric | ModernBSD | Stock FreeBSD GENERIC | Direction |\n"
+            "|---|---:|---:|---|\n"
+            "| `getpid` syscall latency | %llu ns | %llu ns | lower is better |\n"
+            "| `fork + exit` lifecycle | %llu us | %llu us | lower is better |\n"
+            "| `pipe` 64 KiB bandwidth | %llu MiB/s | %llu MiB/s | higher is better |\n"
+            "| `mmap` anon page fault | %llu ns | %llu ns | lower is better |\n"
+            "| NVMe 4 KiB read IOPS | %llu IOPS | %llu IOPS | higher is better |\n"
+            "| TCP loopback bandwidth | %llu MiB/s | %llu MiB/s | higher is better |\n"
+            "| Broad VFS+tar+cksum workload | %llu ms | %llu ms | lower is better |\n\n",
+            isa_name(isa), (unsigned long long)mb.getpid_ns, (unsigned long long)st.getpid_ns,
+            (unsigned long long)mb.fork_exit_us, (unsigned long long)st.fork_exit_us,
+            (unsigned long long)mb.pipe_mb_s, (unsigned long long)st.pipe_mb_s,
+            (unsigned long long)mb.mmap_fault_ns, (unsigned long long)st.mmap_fault_ns,
+            (unsigned long long)mb.nvme_4k_iops, (unsigned long long)st.nvme_4k_iops,
+            (unsigned long long)mb.tcp_lo_mb_s, (unsigned long long)st.tcp_lo_mb_s,
+            (unsigned long long)mb.broad_ms, (unsigned long long)st.broad_ms);
+    }
+
+    if (mkdir_p("docs/benchmarks")) {
+        (void)write_file_all("docs/benchmarks/m6-baseline.md", md, mp);
+        printf("bench: saved interleaved results to docs/benchmarks/m6-baseline.md\n");
+    }
+    return 0;
+}
+
+/* ---------------- `./mb metalimg [isa...]` (Flashable UEFI Metal Images) ---------------- */
+
+static int metalimg_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/metal", isa_name(isa));
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rcconf[] =
+        "hostname=\"modernbsd-metal\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "ifconfig_DEFAULT=\"DHCP\"\n"
+        "sshd_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rcconf, strlen(k_rcconf))) {
+        return 1;
+    }
+
+    char mf[4096];
+    snprintf(mf, sizeof(mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path);
+
+    char raw_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                          "vfs.root.mountfrom=\"ufs:nda0p2\"\n", "128m", mf, raw_disk,
+                          sizeof(raw_disk))) {
+        return 1;
+    }
+
+    char final_img[PATH_MAX];
+    snprintf(final_img, sizeof(final_img), "%s/modernbsd-%s-metal.img", work, isa_name(isa));
+    if (rename(raw_disk, final_img) != 0) {
+        if (!copy_file(raw_disk, final_img, 0644)) {
+            return 1;
+        }
+    }
+    printf("metalimg (%s): created flashable UEFI GPT image %s\n", isa_name(isa), final_img);
+    printf("  Flash to USB/NVMe/SD: dd if=%s of=/dev/sdX bs=4M status=progress conv=fsync\n",
+           final_img);
+    return 0;
+}
+
+int cmd_metalimg(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (metalimg_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (metalimg_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}

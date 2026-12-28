@@ -72,11 +72,13 @@ add_executable(test_machine
   "${PROJECT_SOURCE_DIR}/machine/src/acpi.c"
   "${PROJECT_SOURCE_DIR}/machine/src/corrections.c"
   "${PROJECT_SOURCE_DIR}/machine/src/resolve.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/aml.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
 target_include_directories(test_machine PRIVATE
   "${PROJECT_SOURCE_DIR}/foundation/include"
   "${PROJECT_SOURCE_DIR}/foundation/generated"
+  "${PROJECT_SOURCE_DIR}/lib/include"
   "${PROJECT_SOURCE_DIR}/machine/include"
 )
 target_compile_options(test_machine PRIVATE
@@ -154,6 +156,8 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/msdos.c"
   "${PROJECT_SOURCE_DIR}/lib/src/netparse.c"
   "${PROJECT_SOURCE_DIR}/lib/src/tcp.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/aml.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/sched.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE

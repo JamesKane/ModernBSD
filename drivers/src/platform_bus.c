@@ -1,0 +1,348 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * Layer 4 Zero-Raw Platform Bus Drivers: DesignWare APB I2C, PL061/DW-APB GPIO,
+ * UART inventory, MMIO SDHCI binding, and minimal SCMI v2.0 mailbox peer.
+ * Zero raw-boundary lines.
+ */
+
+#include <arch/platform.h>
+#include <core/lease.h>
+#include <drivers/platform.h>
+#include <drivers/sdhci.h>
+#include <mb/log.h>
+#include <mb/mem.h>
+#include <mb/mmio.h>
+#include <stdatomic.h>
+
+constexpr size_t PLAT_MAX_I2C = 8U;
+constexpr size_t PLAT_MAX_GPIO = 8U;
+
+typedef struct {
+    bool active;
+    mb_live_regs_t regs;
+    mb_spinlock_t lock;
+} plat_i2c_t;
+
+typedef struct {
+    bool active;
+    bool is_pl061;
+    mb_live_regs_t regs;
+    mb_spinlock_t lock;
+} plat_gpio_t;
+
+typedef struct {
+    bool active;
+    mb_live_regs_t shmem;
+    mb_live_regs_t doorbell;
+    bool has_doorbell;
+    mb_spinlock_t lock;
+    uint16_t token;
+    char vendor[16];
+} plat_scmi_t;
+
+static const mb_lease_ops_t g_plat_lease_ops = {
+    .name = "platform-bus",
+};
+
+static mb_lease_t *MB_NULLABLE g_plat_lease = nullptr;
+static plat_i2c_t g_i2c[PLAT_MAX_I2C];
+static plat_gpio_t g_gpio[PLAT_MAX_GPIO];
+static plat_scmi_t g_scmi;
+static uint32_t g_i2c_count = 0U;
+static uint32_t g_gpio_count = 0U;
+static uint32_t g_uart_count = 0U;
+
+/* ---------------- SCMI v2.0 Shared-Memory Mailbox Peer ---------------- */
+
+static mb_errno_t scmi_call(uint8_t proto_id, uint8_t msg_id, const uint32_t *MB_NULLABLE req,
+                            size_t req_words, uint32_t *MB_NULLABLE resp, size_t max_resp_words,
+                            size_t *MB_NULLABLE out_words) {
+    if (!g_scmi.active) {
+        return MB_ENOENT;
+    }
+    mb_spin_lock(&g_scmi.lock);
+
+    /* Wait for channel free (shmem + 0x04 bit 0 == 1). */
+    bool free_ok = false;
+    mb_live_regs_acquire(&g_scmi.shmem);
+    for (uint32_t i = 0U; i < 100000U; i++) {
+        uint32_t ch_st = mb_reg_read32(&g_scmi.shmem, ((mb_reg_ro32_t){ .offset = 0x04U }));
+        if ((ch_st & 1U) != 0U) {
+            free_ok = true;
+            break;
+        }
+        mb_platform_cpu_relax();
+    }
+    if (!free_ok) {
+        mb_live_regs_release(&g_scmi.shmem);
+        mb_spin_unlock(&g_scmi.lock);
+        return MB_EBUSY;
+    }
+
+    uint16_t tok = (uint16_t)(++g_scmi.token & 0x3ffU);
+    uint32_t hdr = (uint32_t)msg_id | ((uint32_t)proto_id << 10) | ((uint32_t)tok << 18);
+    mb_reg_write32(&g_scmi.shmem, ((mb_reg_rw32_t){ .offset = 0x04U }), 0U); /* claim channel */
+    mb_reg_write32(&g_scmi.shmem, ((mb_reg_rw32_t){ .offset = 0x10U }), 0U); /* flags = poll */
+    mb_reg_write32(&g_scmi.shmem, ((mb_reg_rw32_t){ .offset = 0x14U }),
+                   (uint32_t)(4U + req_words * 4U));
+    mb_reg_write32(&g_scmi.shmem, ((mb_reg_rw32_t){ .offset = 0x18U }), hdr);
+    for (size_t i = 0U; i < req_words; i++) {
+        mb_reg_write32(&g_scmi.shmem,
+                       ((mb_reg_rw32_t){ .offset = (uint32_t)(0x1cU + i * 4U) }), req[i]);
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    mb_live_regs_release(&g_scmi.shmem);
+
+    if (g_scmi.has_doorbell) {
+        mb_live_regs_acquire(&g_scmi.doorbell);
+        mb_reg_write32(&g_scmi.doorbell, ((mb_reg_rw32_t){ .offset = 0x00U }), 1U);
+        mb_live_regs_release(&g_scmi.doorbell);
+    }
+
+    mb_live_regs_acquire(&g_scmi.shmem);
+    bool done = false;
+    for (uint32_t i = 0U; i < 200000U; i++) {
+        uint32_t ch_st = mb_reg_read32(&g_scmi.shmem, ((mb_reg_ro32_t){ .offset = 0x04U }));
+        if ((ch_st & 1U) != 0U) {
+            done = true;
+            break;
+        }
+        mb_platform_cpu_relax();
+    }
+    if (!done) {
+        mb_live_regs_release(&g_scmi.shmem);
+        mb_spin_unlock(&g_scmi.lock);
+        return MB_ETIMEDOUT;
+    }
+
+    uint32_t rlen = mb_reg_read32(&g_scmi.shmem, ((mb_reg_ro32_t){ .offset = 0x14U }));
+    int32_t scmi_st = (int32_t)mb_reg_read32(&g_scmi.shmem, ((mb_reg_ro32_t){ .offset = 0x1cU }));
+    size_t pay_words = (rlen >= 8U) ? ((rlen - 8U) / 4U) : 0U;
+    if (pay_words > max_resp_words) {
+        pay_words = max_resp_words;
+    }
+    if (resp != nullptr) {
+        for (size_t i = 0U; i < pay_words; i++) {
+            resp[i] = mb_reg_read32(&g_scmi.shmem,
+                                    ((mb_reg_ro32_t){ .offset = (uint32_t)(0x20U + i * 4U) }));
+        }
+    }
+    mb_live_regs_release(&g_scmi.shmem);
+    mb_spin_unlock(&g_scmi.lock);
+
+    if (out_words != nullptr) {
+        *out_words = pay_words;
+    }
+    return (scmi_st == 0) ? MB_OK : MB_EIO;
+}
+
+mb_errno_t mb_scmi_power_set(uint32_t domain_id, uint32_t state) {
+    uint32_t req[3] = { 0U, domain_id, state };
+    return scmi_call(0x11U /* POWER */, 0x04U /* STATE_SET */, req, 3U, nullptr, 0U, nullptr);
+}
+
+mb_errno_t mb_scmi_clock_rate_get(uint32_t clock_id, uint64_t *MB_NONNULL out_hz) {
+    uint32_t req[1] = { clock_id };
+    uint32_t resp[2] = {};
+    size_t nw = 0U;
+    mb_errno_t err = scmi_call(0x14U /* CLOCK */, 0x06U /* RATE_GET */, req, 1U, resp, 2U, &nw);
+    if (mb_is_ok(err)) {
+        *out_hz = (uint64_t)resp[0] | ((uint64_t)resp[1] << 32);
+    }
+    return err;
+}
+
+mb_errno_t mb_scmi_perf_level_set(uint32_t domain_id, uint32_t level) {
+    uint32_t req[2] = { domain_id, level };
+    return scmi_call(0x13U /* PERF */, 0x07U /* LEVEL_SET */, req, 2U, nullptr, 0U, nullptr);
+}
+
+/* ---------------- DesignWare APB I2C Master ---------------- */
+
+mb_errno_t mb_i2c_xfer(uint32_t bus, uint16_t addr7, const uint8_t *MB_NULLABLE tx, size_t tx_len,
+                       uint8_t *MB_NULLABLE rx, size_t rx_len) {
+    if (bus >= g_i2c_count || !g_i2c[bus].active) {
+        return MB_ENOENT;
+    }
+    plat_i2c_t *ic = &g_i2c[bus];
+    mb_spin_lock(&ic->lock);
+    mb_live_regs_acquire(&ic->regs);
+
+    mb_reg_write32(&ic->regs, ((mb_reg_rw32_t){ .offset = 0x6cU /* IC_ENABLE */ }), 0U);
+    mb_reg_write32(&ic->regs, ((mb_reg_rw32_t){ .offset = 0x00U /* IC_CON */ }), 0x0065U);
+    mb_reg_write32(&ic->regs, ((mb_reg_rw32_t){ .offset = 0x04U /* IC_TAR */ }), addr7 & 0x7fU);
+    mb_reg_write32(&ic->regs, ((mb_reg_rw32_t){ .offset = 0x6cU /* IC_ENABLE */ }), 1U);
+
+    for (size_t i = 0U; i < tx_len; i++) {
+        uint32_t cmd = (uint32_t)tx[i];
+        if (i + 1U == tx_len && rx_len == 0U) {
+            cmd |= (1U << 9); /* STOP */
+        }
+        mb_reg_write32(&ic->regs, ((mb_reg_rw32_t){ .offset = 0x10U /* IC_DATA_CMD */ }), cmd);
+    }
+    for (size_t i = 0U; i < rx_len; i++) {
+        uint32_t cmd = (1U << 8); /* READ */
+        if (i + 1U == rx_len) {
+            cmd |= (1U << 9); /* STOP */
+        }
+        mb_reg_write32(&ic->regs, ((mb_reg_rw32_t){ .offset = 0x10U }), cmd);
+        bool got = false;
+        for (uint32_t spins = 0U; spins < 50000U; spins++) {
+            uint32_t st = mb_reg_read32(&ic->regs, ((mb_reg_ro32_t){ .offset = 0x70U }));
+            if ((st & (1U << 3) /* RFNE */) != 0U) {
+                rx[i] = (uint8_t)mb_reg_read32(&ic->regs, ((mb_reg_ro32_t){ .offset = 0x10U }));
+                got = true;
+                break;
+            }
+            mb_platform_cpu_relax();
+        }
+        if (!got) {
+            mb_live_regs_release(&ic->regs);
+            mb_spin_unlock(&ic->lock);
+            return MB_ETIMEDOUT;
+        }
+    }
+
+    mb_live_regs_release(&ic->regs);
+    mb_spin_unlock(&ic->lock);
+    return MB_OK;
+}
+
+/* ---------------- Generic MMIO GPIO (PL061 / DW-APB) ---------------- */
+
+mb_errno_t mb_gpio_set_dir(uint32_t bank, uint8_t pin, bool is_output) {
+    if (bank >= g_gpio_count || !g_gpio[bank].active || pin >= 32U) {
+        return MB_ENOENT;
+    }
+    plat_gpio_t *gp = &g_gpio[bank];
+    uint32_t off = gp->is_pl061 ? 0x400U : 0x04U; /* PL061 GPIODIR / DW SWPORTA_DDR */
+    mb_spin_lock(&gp->lock);
+    mb_live_regs_acquire(&gp->regs);
+    uint32_t v = mb_reg_read32(&gp->regs, ((mb_reg_ro32_t){ .offset = off }));
+    if (is_output) {
+        v |= (1U << pin);
+    } else {
+        v &= ~(1U << pin);
+    }
+    mb_reg_write32(&gp->regs, ((mb_reg_rw32_t){ .offset = off }), v);
+    mb_live_regs_release(&gp->regs);
+    mb_spin_unlock(&gp->lock);
+    return MB_OK;
+}
+
+mb_errno_t mb_gpio_write(uint32_t bank, uint8_t pin, bool high) {
+    if (bank >= g_gpio_count || !g_gpio[bank].active || pin >= 32U) {
+        return MB_ENOENT;
+    }
+    plat_gpio_t *gp = &g_gpio[bank];
+    uint32_t off = gp->is_pl061 ? 0x3fcU : 0x00U; /* PL061 DATA / DW SWPORTA_DR */
+    mb_spin_lock(&gp->lock);
+    mb_live_regs_acquire(&gp->regs);
+    uint32_t v = mb_reg_read32(&gp->regs, ((mb_reg_ro32_t){ .offset = off }));
+    if (high) {
+        v |= (1U << pin);
+    } else {
+        v &= ~(1U << pin);
+    }
+    mb_reg_write32(&gp->regs, ((mb_reg_rw32_t){ .offset = off }), v);
+    mb_live_regs_release(&gp->regs);
+    mb_spin_unlock(&gp->lock);
+    return MB_OK;
+}
+
+mb_errno_t mb_gpio_read(uint32_t bank, uint8_t pin, bool *MB_NONNULL out_high) {
+    if (bank >= g_gpio_count || !g_gpio[bank].active || pin >= 32U) {
+        return MB_ENOENT;
+    }
+    plat_gpio_t *gp = &g_gpio[bank];
+    uint32_t off = gp->is_pl061 ? 0x3fcU : 0x50U; /* PL061 DATA / DW EXT_PORTA */
+    mb_spin_lock(&gp->lock);
+    mb_live_regs_acquire(&gp->regs);
+    uint32_t v = mb_reg_read32(&gp->regs, ((mb_reg_ro32_t){ .offset = off }));
+    mb_live_regs_release(&gp->regs);
+    mb_spin_unlock(&gp->lock);
+    *out_high = (v & (1U << pin)) != 0U;
+    return MB_OK;
+}
+
+/* ---------------- Graph Discovery & Initialization ---------------- */
+
+void mb_platform_bus_init(const mb_graph_t *MB_NONNULL g) {
+    if (mb_is_err(mb_lease_create("platform-bus", nullptr, &g_plat_lease_ops, &g_plat_lease))) {
+        return;
+    }
+    mb_lease_mark_live(g_plat_lease);
+
+    for (uint16_t i = 0U; i < g->block_count; i++) {
+        const mb_block_t *b = &g->blocks[i];
+        if (b->state != MB_START_OK) {
+            continue;
+        }
+        const mb_reg_range_t *r0 = mb_graph_block_range(g, b, 0U);
+        if (b->kind == MB_BLK_UART) {
+            g_uart_count++;
+        } else if (b->kind == MB_BLK_I2C && r0 != nullptr && g_i2c_count < PLAT_MAX_I2C) {
+            plat_i2c_t *ic = &g_i2c[g_i2c_count];
+            mb_spin_init_rank(&ic->lock, MB_RANK_PLATFORM);
+            if (mb_is_ok(mb_lease_grant_regs(g_plat_lease, b->name, (mb_paddr_t){ r0->base },
+                                             r0->size < 4096ULL ? 4096U : (size_t)r0->size,
+                                             MB_MEM_DEVICE, &ic->regs))) {
+                ic->active = true;
+                g_i2c_count++;
+            }
+        } else if (b->kind == MB_BLK_GPIO && r0 != nullptr && g_gpio_count < PLAT_MAX_GPIO) {
+            plat_gpio_t *gp = &g_gpio[g_gpio_count];
+            mb_spin_init_rank(&gp->lock, MB_RANK_PLATFORM);
+            gp->is_pl061 = (strncmp(b->name, "pl061", 5U) == 0);
+            if (mb_is_ok(mb_lease_grant_regs(g_plat_lease, b->name, (mb_paddr_t){ r0->base },
+                                             r0->size < 4096ULL ? 4096U : (size_t)r0->size,
+                                             MB_MEM_DEVICE, &gp->regs))) {
+                gp->active = true;
+                g_gpio_count++;
+            }
+        } else if (b->kind == MB_BLK_SDHCI && r0 != nullptr) {
+            (void)mb_sdhci_attach_mmio((mb_paddr_t){ r0->base },
+                                       r0->size < 4096ULL ? 4096U : (size_t)r0->size, g_plat_lease);
+        } else if (b->kind == MB_BLK_PEER && b->sub_model == MB_PEER_SCMI && r0 != nullptr &&
+                   !g_scmi.active) {
+            mb_spin_init_rank(&g_scmi.lock, MB_RANK_PLATFORM);
+            if (mb_is_ok(mb_lease_grant_regs(g_plat_lease, "scmi-shmem", (mb_paddr_t){ r0->base },
+                                             r0->size < 4096ULL ? 4096U : (size_t)r0->size,
+                                             MB_MEM_DEVICE, &g_scmi.shmem))) {
+                const mb_reg_range_t *r1 = mb_graph_block_range(g, b, 1U);
+                if (r1 != nullptr &&
+                    mb_is_ok(mb_lease_grant_regs(g_plat_lease, "scmi-db", (mb_paddr_t){ r1->base },
+                                                 r1->size < 4096ULL ? 4096U : (size_t)r1->size,
+                                                 MB_MEM_DEVICE, &g_scmi.doorbell))) {
+                    g_scmi.has_doorbell = true;
+                }
+                g_scmi.active = true;
+                uint32_t vwords[4] = {};
+                size_t nw = 0U;
+                if (mb_is_ok(scmi_call(0x10U /* BASE */, 0x03U /* DISCOVER_VENDOR */, nullptr, 0U,
+                                       vwords, 4U, &nw))) {
+                    memcpy(g_scmi.vendor, vwords, sizeof(g_scmi.vendor) - 1U);
+                    g_scmi.vendor[sizeof(g_scmi.vendor) - 1U] = '\0';
+                }
+                mb_logf("  platform: SCMI v2.0 peer ready (vendor=%s)\n",
+                        g_scmi.vendor[0] != '\0' ? g_scmi.vendor : "generic");
+            }
+        }
+    }
+
+    if (g_i2c_count > 0U || g_gpio_count > 0U || g_uart_count > 0U) {
+        mb_logf("  platform-bus: uart=%u i2c=%u gpio=%u scmi=%s\n", (unsigned int)g_uart_count,
+                (unsigned int)g_i2c_count, (unsigned int)g_gpio_count,
+                g_scmi.active ? "ready" : "none");
+    }
+}
+
+void mb_platform_bus_stats(mb_platform_stats_t *MB_NONNULL out) {
+    memset(out, 0, sizeof(*out));
+    out->i2c_count = g_i2c_count;
+    out->gpio_count = g_gpio_count;
+    out->uart_count = g_uart_count;
+    out->scmi_ready = g_scmi.active;
+    memcpy(out->scmi_vendor, g_scmi.vendor, sizeof(out->scmi_vendor));
+}

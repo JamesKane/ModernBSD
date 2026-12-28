@@ -15,5 +15,7 @@ mb_c_module(lib_core
     src/msdos.c
     src/netparse.c
     src/tcp.c
+    src/aml.c
+    src/sched.c
   DEPS foundation
 )
