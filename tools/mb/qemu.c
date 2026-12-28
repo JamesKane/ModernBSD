@@ -31,8 +31,8 @@ static const char *efi_boot_filename(mb_isa_t isa) {
     return "BOOTX64.EFI";
 }
 
-static bool prepare_edk2_flash(mb_isa_t isa, const char *work_dir, char *code_out, size_t code_sz,
-                               char *vars_out, size_t vars_sz) {
+bool prepare_edk2_flash(mb_isa_t isa, const char *work_dir, char *code_out, size_t code_sz,
+                        char *vars_out, size_t vars_sz) {
     const char *src_code = nullptr;
     const char *src_vars = nullptr;
     switch (isa) {
@@ -383,10 +383,10 @@ static bool write_dedup_manifest(const char *metalog_src, const char *extra_line
 }
 
 /* Build a GPT+ESP+UFS2 disk image from stock FreeBSD oracle with extra files injected. */
-static bool make_oracle_disk(mb_isa_t isa, const freebsd_paths_t *fb, const char *work_dir,
-                             const char *runner_path, const char *script_path,
-                             const char *extra_loader_conf, const char *free_space,
-                             const char *extra_manifest_lines, char *disk_out, size_t disk_sz) {
+bool make_oracle_disk(mb_isa_t isa, const freebsd_paths_t *fb, const char *work_dir,
+                      const char *runner_path, const char *script_path,
+                      const char *extra_loader_conf, const char *free_space,
+                      const char *extra_manifest_lines, char *disk_out, size_t disk_sz) {
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) == nullptr) {
         return false;
@@ -948,8 +948,8 @@ int cmd_compare(int argc, char **argv) {
     return 0;
 }
 
-static bool wait_for_substr(int fd, char *buf, size_t *len, size_t cap, const char *needle,
-                            size_t search_from, int timeout_sec) {
+bool wait_for_substr(int fd, char *buf, size_t *len, size_t cap, const char *needle,
+                     size_t search_from, int timeout_sec) {
     time_t start = time(nullptr);
     while (time(nullptr) - start < timeout_sec) {
         if (*len >= search_from && strstr(buf + search_from, needle) != nullptr) {
@@ -975,7 +975,7 @@ static bool wait_for_substr(int fd, char *buf, size_t *len, size_t cap, const ch
     return (*len >= search_from && strstr(buf + search_from, needle) != nullptr);
 }
 
-static void write_all_fd(int fd, const char *s, size_t n) {
+void write_all_fd(int fd, const char *s, size_t n) {
     size_t off = 0;
     while (off < n) {
         ssize_t w = write(fd, s + off, 1);
@@ -1680,7 +1680,7 @@ int cmd_measure(int argc, char **argv) {
     return 0;
 }
 
-static const char *freebsd_clang_target(mb_isa_t isa) {
+const char *freebsd_clang_target(mb_isa_t isa) {
     switch (isa) {
     case ISA_AMD64:
         return "x86_64-unknown-freebsd16.0";

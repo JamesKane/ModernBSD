@@ -36,3 +36,6 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M4 | [`sysctl-projection`](sysctl-projection.md) | Accepted & implemented (2026-12-28) |
 | M4 | [`authorization`](authorization.md) | Accepted & implemented (2026-12-28) |
 | M4 | [`sockets`](sockets.md) | Accepted & implemented (2026-12-28) |
+| M5 | [`packets`](packets.md) | Accepted & implemented (2026-12-28) |
+| M5 | [`interfaces-and-routes`](interfaces-and-routes.md) | Accepted & implemented (2026-12-28) |
+| M5 | [`tcp`](tcp.md) | Accepted & implemented (2026-12-28) |

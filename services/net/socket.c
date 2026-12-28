@@ -7,10 +7,12 @@
  * Zero raw-boundary lines.
  */
 
+#include "sock_priv.h"
 #include <core/mem.h>
 #include <mb/mem.h>
 #include <services/event.h>
 #include <services/net.h>
+#include <services/netstack.h>
 
 constexpr size_t SOCK_MAX_ALL = 128U;
 constexpr size_t SOCK_DEFAULT_BUF = 65536U;
@@ -75,6 +77,9 @@ struct mb_socket {
     uint32_t gc_inflight;
     bool gc_marked;
     atomic_uint_least32_t ext_fd_refs;
+
+    /* Layer 5 INET/INET6 transport PCB (TCP/UDP/RAW over mb_netstack_t). */
+    mb_inet_pcb_t *MB_NULLABLE inet;
 };
 
 static mb_spinlock_t g_sock_tbl_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_UNIX_GC);
@@ -87,6 +92,7 @@ static mb_lo0_info_t g_lo0 MB_GUARDED_BY(g_lo0_lock);
 static bool g_net_ready = false;
 
 void mb_net_init(void) MB_REQUIRES(!&g_lo0_lock) {
+    mb_netstack_init_default();
     if (g_net_ready) {
         return;
     }
@@ -110,6 +116,25 @@ void mb_lo0_get_info(mb_lo0_info_t *MB_NONNULL out) MB_REQUIRES(!&g_lo0_lock) {
     if (!g_net_ready) {
         mb_net_init();
     }
+    mb_iface_info_t info = {};
+    if (mb_net_get_iface_by_name(mb_netstack_default(), "lo0", &info)) {
+        memset(out, 0, sizeof(*out));
+        memcpy(out->name, "lo0", 4U);
+        out->index = info.index;
+        out->flags = info.flags;
+        out->mtu = info.mtu;
+        if (info.n_addr4 > 0U) {
+            out->addr4 = info.addr4[0].addr;
+            out->mask4 = info.addr4[0].mask;
+        }
+        if (info.n_addr6 > 0U) {
+            memcpy(out->addr6, info.addr6[0].addr, 16U);
+        }
+        if (info.n_addr6 > 1U) {
+            memcpy(out->lladdr6, info.addr6[1].addr, 16U);
+        }
+        return;
+    }
     mb_spin_lock(&g_lo0_lock);
     *out = g_lo0;
     mb_spin_unlock(&g_lo0_lock);
@@ -119,6 +144,7 @@ void mb_lo0_set_flags(uint32_t flags) MB_REQUIRES(!&g_lo0_lock) {
     if (!g_net_ready) {
         mb_net_init();
     }
+    (void)mb_net_iface_set_flags(mb_netstack_default(), "lo0", flags);
     mb_spin_lock(&g_lo0_lock);
     g_lo0.flags = flags | 0x0008U; /* preserve IFF_LOOPBACK */
     mb_spin_unlock(&g_lo0_lock);
@@ -128,6 +154,7 @@ void mb_lo0_set_mtu(uint32_t mtu) MB_REQUIRES(!&g_lo0_lock) {
     if (!g_net_ready) {
         mb_net_init();
     }
+    (void)mb_net_iface_set_mtu(mb_netstack_default(), "lo0", mtu);
     if (mtu >= 576U && mtu <= 65536U) {
         mb_spin_lock(&g_lo0_lock);
         g_lo0.mtu = mtu;
@@ -139,6 +166,7 @@ void mb_lo0_set_addr4(uint32_t addr4, uint32_t mask4) MB_REQUIRES(!&g_lo0_lock) 
     if (!g_net_ready) {
         mb_net_init();
     }
+    (void)mb_net_iface_add_addr4(mb_netstack_default(), "lo0", addr4, mask4, 0U);
     mb_spin_lock(&g_lo0_lock);
     g_lo0.addr4 = addr4;
     if (mask4 != 0U) {
@@ -151,6 +179,7 @@ void mb_lo0_set_addr6(const uint8_t addr6[MB_NONNULL static 16]) MB_REQUIRES(!&g
     if (!g_net_ready) {
         mb_net_init();
     }
+    (void)mb_net_iface_add_addr6(mb_netstack_default(), "lo0", addr6, 128U);
     mb_spin_lock(&g_lo0_lock);
     memcpy(g_lo0.addr6, addr6, 16U);
     mb_spin_unlock(&g_lo0_lock);
@@ -220,6 +249,15 @@ mb_errno_t mb_sock_create(int domain, int type, int protocol,
     mb_wait_list_init(&so->write_waiters);
     mb_spin_unlock(&so->lock);
 
+    if (domain == MB_AF_INET || domain == MB_AF_INET6) {
+        mb_errno_t ierr =
+            mb_inet_pcb_create(mb_netstack_default(), domain, type, protocol, so->serial, &so->inet);
+        if (mb_is_err(ierr) || so->inet == nullptr) {
+            mb_kfree(so, sizeof(mb_socket_t), alignof(mb_socket_t));
+            return mb_is_err(ierr) ? ierr : MB_ENOMEM;
+        }
+    }
+
     bool added = false;
     mb_spin_lock(&g_sock_tbl_lock);
     for (size_t i = 0U; i < SOCK_MAX_ALL; i++) {
@@ -231,6 +269,10 @@ mb_errno_t mb_sock_create(int domain, int type, int protocol,
     }
     mb_spin_unlock(&g_sock_tbl_lock);
     if (!added) {
+        if (so->inet != nullptr) {
+            mb_inet_pcb_close(so->inet);
+            mb_inet_pcb_release(so->inet);
+        }
         mb_kfree(so, sizeof(mb_socket_t), alignof(mb_socket_t));
         return MB_ENFILE;
     }
@@ -280,6 +322,9 @@ void mb_sock_retain(mb_socket_t *MB_NONNULL so) {
 
 void mb_sock_close(mb_socket_t *MB_NONNULL so) MB_REQUIRES(!&g_sock_tbl_lock) {
     atomic_fetch_sub_explicit(&so->ext_fd_refs, 1U, memory_order_acq_rel);
+    if (so->inet != nullptr) {
+        mb_inet_pcb_close(so->inet);
+    }
     mb_socket_t *peer = nullptr;
     sock_msg_t *drop_msgs = nullptr;
     accept_node_t *drop_acc = nullptr;
@@ -345,6 +390,10 @@ void mb_sock_release(mb_socket_t *MB_NONNULL so) MB_REQUIRES(!&g_sock_tbl_lock) 
         }
     }
     mb_spin_unlock(&g_sock_tbl_lock);
+    if (so->inet != nullptr) {
+        mb_inet_pcb_release(so->inet);
+        so->inet = nullptr;
+    }
     mb_kfree(so, sizeof(mb_socket_t), alignof(mb_socket_t));
 }
 
@@ -472,34 +521,11 @@ static mb_socket_t *MB_NULLABLE find_unix_bound(const char *MB_NONNULL path)
     return found;
 }
 
-static mb_socket_t *MB_NULLABLE find_lo0_dgram_bound(int domain, uint16_t port)
-    MB_REQUIRES(!&g_sock_tbl_lock) {
-    if (port == 0U) {
-        return nullptr;
-    }
-    mb_socket_t *found = nullptr;
-    mb_spin_lock(&g_sock_tbl_lock);
-    for (size_t i = 0U; i < SOCK_MAX_ALL; i++) {
-        mb_socket_t *s = g_all_socks[i];
-        if (s == nullptr || s->domain != domain || s->type != MB_SOCK_DGRAM) {
-            continue;
-        }
-        mb_spin_lock(&s->lock);
-        bool match = (s->state == SS_BOUND || s->state == SS_CONNECTED) &&
-                     s->local_addr.port == port;
-        mb_spin_unlock(&s->lock);
-        if (match) {
-            mb_sock_retain(s);
-            found = s;
-            break;
-        }
-    }
-    mb_spin_unlock(&g_sock_tbl_lock);
-    return found;
-}
-
 mb_errno_t mb_sock_bind(mb_socket_t *MB_NONNULL so, const mb_sockaddr_t *MB_NONNULL addr)
     MB_REQUIRES(!&g_sock_tbl_lock) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_bind(so->inet, addr);
+    }
     if (so->domain == MB_AF_UNIX) {
         if (addr->unix_path[0] == '\0') {
             return MB_EINVAL;
@@ -531,6 +557,9 @@ mb_errno_t mb_sock_bind(mb_socket_t *MB_NONNULL so, const mb_sockaddr_t *MB_NONN
 }
 
 mb_errno_t mb_sock_listen(mb_socket_t *MB_NONNULL so, int backlog) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_listen(so->inet, backlog);
+    }
     if (so->type != MB_SOCK_STREAM && so->type != MB_SOCK_SEQPACKET) {
         return MB_EOPNOTSUPP;
     }
@@ -549,7 +578,39 @@ mb_errno_t mb_sock_accept(mb_socket_t *MB_NONNULL so, bool nonblock,
                           mb_socket_t *MB_NULLABLE *MB_NONNULL out_peer,
                           mb_sockaddr_t *MB_NULLABLE out_addr, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
+    if (so->inet != nullptr) {
+        mb_inet_pcb_t *child_pcb = nullptr;
+        mb_errno_t err = mb_inet_pcb_accept(so->inet, nonblock, &child_pcb, out_addr, ctx);
+        if (mb_is_err(err) || child_pcb == nullptr) {
+            return mb_is_err(err) ? err : MB_EIO;
+        }
+        mb_socket_t *cso = (mb_socket_t *)mb_kmalloc(sizeof(mb_socket_t), alignof(mb_socket_t));
+        if (cso == nullptr) {
+            mb_inet_pcb_close(child_pcb);
+            mb_inet_pcb_release(child_pcb);
+            return MB_ENOMEM;
+        }
+        memset(cso, 0, sizeof(*cso));
+        mb_ref_init(&cso->refs, 1U);
+        atomic_init(&cso->ext_fd_refs, 1U);
+        cso->serial = atomic_fetch_add_explicit(&g_sock_serial, 1ULL, memory_order_acq_rel);
+        cso->domain = so->domain;
+        cso->type = so->type;
+        cso->protocol = so->protocol;
+        cso->inet = child_pcb;
+        mb_spin_init_rank(&cso->lock, MB_RANK_SOCKET);
+        mb_spin_lock(&cso->lock);
+        cso->state = SS_CONNECTED;
+        cso->rcvbuf = SOCK_DEFAULT_BUF;
+        cso->sndbuf = SOCK_DEFAULT_BUF;
+        mb_wait_list_init(&cso->read_waiters);
+        mb_wait_list_init(&cso->write_waiters);
+        mb_spin_unlock(&cso->lock);
+        *out_peer = cso;
+        return MB_OK;
+    }
     for (;;) {
+        bool sig_pending = mb_vfs_has_pending_signal();
         mb_spin_lock(&so->lock);
         if (so->state != SS_LISTENING) {
             mb_spin_unlock(&so->lock);
@@ -579,7 +640,7 @@ mb_errno_t mb_sock_accept(mb_socket_t *MB_NONNULL so, bool nonblock,
             mb_spin_unlock(&so->lock);
             return MB_EAGAIN;
         }
-        if (mb_vfs_has_pending_signal()) {
+        if (sig_pending) {
             mb_spin_unlock(&so->lock);
             return MB_EINTR;
         }
@@ -589,8 +650,13 @@ mb_errno_t mb_sock_accept(mb_socket_t *MB_NONNULL so, bool nonblock,
 }
 
 mb_errno_t mb_sock_connect(mb_socket_t *MB_NONNULL so, const mb_sockaddr_t *MB_NONNULL addr,
-                           const mb_sock_creds_t *MB_NONNULL creds, mb_sleepable_t *MB_NONNULL ctx)
+                           const mb_sock_creds_t *MB_NONNULL creds, bool nonblock,
+                           mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) MB_REQUIRES(!&g_sock_tbl_lock) MB_REQUIRES(!&g_lo0_lock) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_connect(so->inet, addr, nonblock, ctx);
+    }
+    (void)nonblock;
     (void)ctx;
     if (so->domain == MB_AF_UNIX) {
         if (addr->unix_path[0] == '\0') {
@@ -687,6 +753,9 @@ mb_errno_t mb_sock_connect(mb_socket_t *MB_NONNULL so, const mb_sockaddr_t *MB_N
 }
 
 mb_errno_t mb_sock_shutdown(mb_socket_t *MB_NONNULL so, int how) MB_REQUIRES(!&g_sock_tbl_lock) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_shutdown(so->inet, how);
+    }
     mb_socket_t *peer = nullptr;
     mb_spin_lock(&so->lock);
     if (how == MB_SHUT_RD || how == MB_SHUT_RDWR) {
@@ -714,6 +783,9 @@ mb_errno_t mb_sock_shutdown(mb_socket_t *MB_NONNULL so, int how) MB_REQUIRES(!&g
 }
 
 mb_errno_t mb_sock_getsockname(mb_socket_t *MB_NONNULL so, mb_sockaddr_t *MB_NONNULL out) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_getsockname(so->inet, out);
+    }
     mb_spin_lock(&so->lock);
     *out = so->local_addr;
     mb_spin_unlock(&so->lock);
@@ -721,6 +793,9 @@ mb_errno_t mb_sock_getsockname(mb_socket_t *MB_NONNULL so, mb_sockaddr_t *MB_NON
 }
 
 mb_errno_t mb_sock_getpeername(mb_socket_t *MB_NONNULL so, mb_sockaddr_t *MB_NONNULL out) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_getpeername(so->inet, out);
+    }
     mb_spin_lock(&so->lock);
     if (so->state != SS_CONNECTED) {
         mb_spin_unlock(&so->lock);
@@ -767,126 +842,9 @@ static void netlink_enqueue(mb_socket_t *MB_NONNULL so, const uint8_t *MB_NONNUL
     mb_spin_unlock(&so->lock);
 }
 
-static size_t nl_put_nla(uint8_t *MB_NONNULL dst, size_t off, uint16_t type,
-                         const void *MB_NONNULL val, size_t vlen) {
-    uint16_t nla_len = (uint16_t)(4U + vlen);
-    memcpy(dst + off, &nla_len, 2U);
-    memcpy(dst + off + 2U, &type, 2U);
-    memcpy(dst + off + 4U, val, vlen);
-    return off + ((nla_len + 3U) & ~3U);
-}
-
-/* Synthesize minimal FreeBSD NETLINK_ROUTE replies for lo0 (ifconfig / route). */
-static void handle_netlink_request(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data,
-                                   size_t len) MB_REQUIRES(!&g_lo0_lock) {
-    if (data == nullptr || len < 16U) {
-        return;
-    }
-    const uint8_t *req = (const uint8_t *)data;
-    uint16_t nlmsg_type = (uint16_t)((uint32_t)req[4] | ((uint32_t)req[5] << 8));
-    uint16_t nlmsg_flags = (uint16_t)((uint32_t)req[6] | ((uint32_t)req[7] << 8));
-    uint32_t nlmsg_seq = (uint32_t)req[8] | ((uint32_t)req[9] << 8) | ((uint32_t)req[10] << 16) |
-                         ((uint32_t)req[11] << 24);
-    uint32_t nlmsg_pid = (uint32_t)req[12] | ((uint32_t)req[13] << 8) | ((uint32_t)req[14] << 16) |
-                         ((uint32_t)req[15] << 24);
-    bool is_dump_req = (nlmsg_flags & 0x0300U) != 0U; /* NLM_F_DUMP */
-
-    mb_lo0_info_t lo = {};
-    mb_lo0_get_info(&lo);
-
-    if (nlmsg_type == 18U /* RTM_GETLINK */) {
-        uint8_t msg[128] = {};
-        /* nlmsghdr (16B) + ifinfomsg (16B): family=0, type=772(ARPHRD_LOOPBACK), index=1, flags */
-        uint16_t rtype = 16U; /* RTM_NEWLINK */
-        uint16_t rflags = is_dump_req ? 2U /* NLM_F_MULTI */ : 0U;
-        uint16_t arphrd_lo = 24U; /* IFT_LOOP */
-        int32_t ifidx = (int32_t)lo.index;
-        uint32_t ifflags = lo.flags;
-        memcpy(msg + 4U, &rtype, 2U);
-        memcpy(msg + 6U, &rflags, 2U);
-        memcpy(msg + 8U, &nlmsg_seq, 4U);
-        memcpy(msg + 12U, &nlmsg_pid, 4U);
-        memcpy(msg + 18U, &arphrd_lo, 2U);
-        memcpy(msg + 20U, &ifidx, 4U);
-        memcpy(msg + 24U, &ifflags, 4U);
-        size_t off = 32U;
-        off = nl_put_nla(msg, off, 3U /* IFLA_IFNAME */, "lo0", 4U);
-        uint32_t mtu = lo.mtu;
-        off = nl_put_nla(msg, off, 4U /* IFLA_MTU */, &mtu, sizeof(mtu));
-        uint8_t oper = 6U; /* IF_OPER_UP */
-        off = nl_put_nla(msg, off, 16U /* IFLA_OPERSTATE */, &oper, 1U);
-        uint32_t mlen = (uint32_t)off;
-        memcpy(msg + 0U, &mlen, 4U);
-        netlink_enqueue(so, msg, off);
-        if (is_dump_req) {
-            uint8_t done[20] = {};
-            uint32_t dlen = 20U;
-            uint16_t dtype = 3U; /* NLMSG_DONE */
-            uint16_t dflags = 2U;
-            memcpy(done + 0U, &dlen, 4U);
-            memcpy(done + 4U, &dtype, 2U);
-            memcpy(done + 6U, &dflags, 2U);
-            memcpy(done + 8U, &nlmsg_seq, 4U);
-            memcpy(done + 12U, &nlmsg_pid, 4U);
-            netlink_enqueue(so, done, sizeof(done));
-        }
-        mb_kq_notify_io();
-        return;
-    }
-
-    if (nlmsg_type == 22U /* RTM_GETADDR */) {
-        uint8_t msg[96] = {};
-        /* nlmsghdr (16B) + ifaddrmsg (8B): family=AF_INET(2), prefixlen=8, flags=0x80, scope=254, index=1 */
-        uint16_t rtype = 20U; /* RTM_NEWADDR */
-        uint16_t rflags = is_dump_req ? 2U : 0U;
-        memcpy(msg + 4U, &rtype, 2U);
-        memcpy(msg + 6U, &rflags, 2U);
-        memcpy(msg + 8U, &nlmsg_seq, 4U);
-        memcpy(msg + 12U, &nlmsg_pid, 4U);
-        msg[16] = (uint8_t)MB_AF_INET;
-        msg[17] = 8U;
-        msg[18] = 0x80U; /* IFA_F_PERMANENT */
-        msg[19] = 254U;  /* RT_SCOPE_HOST */
-        uint32_t ifidx = lo.index;
-        memcpy(msg + 20U, &ifidx, 4U);
-        size_t off = 24U;
-        off = nl_put_nla(msg, off, 1U /* IFA_ADDRESS */, &lo.addr4, 4U);
-        off = nl_put_nla(msg, off, 2U /* IFA_LOCAL */, &lo.addr4, 4U);
-        off = nl_put_nla(msg, off, 3U /* IFA_LABEL */, "lo0", 4U);
-        uint32_t mlen = (uint32_t)off;
-        memcpy(msg + 0U, &mlen, 4U);
-        netlink_enqueue(so, msg, off);
-        if (is_dump_req) {
-            uint8_t done[20] = {};
-            uint32_t dlen = 20U;
-            uint16_t dtype = 3U;
-            uint16_t dflags = 2U;
-            memcpy(done + 0U, &dlen, 4U);
-            memcpy(done + 4U, &dtype, 2U);
-            memcpy(done + 6U, &dflags, 2U);
-            memcpy(done + 8U, &nlmsg_seq, 4U);
-            memcpy(done + 12U, &nlmsg_pid, 4U);
-            netlink_enqueue(so, done, sizeof(done));
-        }
-        mb_kq_notify_io();
-        return;
-    }
-
-    /* Other dumps -> NLMSG_DONE; mutations -> NLMSG_ERROR (err=0 ACK). */
-    bool is_dump = is_dump_req || (nlmsg_type == 26U /* RTM_GETROUTE */);
-    uint8_t ack[36] = {};
-    size_t resp_len = is_dump ? 20U : 36U;
-    uint32_t nlen = (uint32_t)resp_len;
-    uint16_t rtype = is_dump ? 3U /* NLMSG_DONE */ : 2U /* NLMSG_ERROR */;
-    memcpy(ack + 0U, &nlen, 4U);
-    memcpy(ack + 4U, &rtype, 2U);
-    memcpy(ack + 8U, &nlmsg_seq, 4U);
-    memcpy(ack + 12U, &nlmsg_pid, 4U);
-    if (!is_dump) {
-        memcpy(ack + 20U, req, 16U);
-    }
-    netlink_enqueue(so, ack, resp_len);
-    mb_kq_notify_io();
+static void ctrl_reply_cb(void *MB_NONNULL ctx, const uint8_t *MB_NONNULL buf, size_t len) {
+    mb_socket_t *so = (mb_socket_t *)ctx;
+    netlink_enqueue(so, buf, len);
 }
 
 mb_errno_t mb_sock_send(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data, size_t len,
@@ -895,39 +853,27 @@ mb_errno_t mb_sock_send(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data
                         const mb_sock_creds_t *MB_NONNULL creds, uint32_t flags, bool nonblock,
                         size_t *MB_NONNULL out_sent, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) MB_REQUIRES(!&g_sock_tbl_lock) MB_REQUIRES(!&g_lo0_lock) {
-    (void)nonblock;
-    (void)ctx;
     if (nrights > MB_SOCK_MAX_RIGHTS) {
         return MB_EMFILE;
     }
 
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_send(so->inet, data, len, dst, flags, nonblock, out_sent, ctx);
+    }
     if (so->domain == MB_AF_NETLINK) {
-        handle_netlink_request(so, data, len);
+        if (data != nullptr && len > 0U) {
+            mb_net_handle_netlink_msg(mb_netstack_default(), (const uint8_t *)data, len,
+                                      ctrl_reply_cb, so);
+            mb_kq_notify_io();
+        }
         *out_sent = len;
         return MB_OK;
     }
     if (so->domain == MB_AF_ROUTE) {
-        /* Echo routing command cleanly back as ACK for route(8). */
         if (data != nullptr && len > 0U) {
-            uint8_t *copy = (uint8_t *)mb_kmalloc(len, 64U);
-            sock_msg_t *m = (sock_msg_t *)mb_kmalloc(sizeof(*m), alignof(sock_msg_t));
-            if (copy != nullptr && m != nullptr) {
-                memset(m, 0, sizeof(*m));
-                memcpy(copy, data, len);
-                m->data = copy;
-                m->len = len;
-                mb_spin_lock(&so->lock);
-                enqueue_msg_locked(so, m);
-                mb_spin_unlock(&so->lock);
-                mb_kq_notify_io();
-            } else {
-                if (copy != nullptr) {
-                    mb_kfree(copy, len, 64U);
-                }
-                if (m != nullptr) {
-                    mb_kfree(m, sizeof(*m), alignof(sock_msg_t));
-                }
-            }
+            mb_net_handle_route_msg(mb_netstack_default(), (const uint8_t *)data, len,
+                                    ctrl_reply_cb, so);
+            mb_kq_notify_io();
         }
         *out_sent = len;
         return MB_OK;
@@ -969,26 +915,6 @@ mb_errno_t mb_sock_send(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data
                 /* Caller (L6) delivers SIGPIPE on MB_EPIPE if !MSG_NOSIGNAL. */
             }
             return MB_EPIPE;
-        }
-    } else if ((so->domain == MB_AF_INET || so->domain == MB_AF_INET6) &&
-               so->type == MB_SOCK_DGRAM) {
-        mb_spin_lock(&so->lock);
-        src_addr = so->local_addr;
-        mb_sockaddr_t saved_peer = so->peer_addr;
-        bool is_conn = (so->state == SS_CONNECTED);
-        mb_spin_unlock(&so->lock);
-
-        const mb_sockaddr_t *to = (dst != nullptr && dst->port != 0U)
-                                      ? dst
-                                      : (is_conn ? &saved_peer : nullptr);
-        if (to == nullptr) {
-            return MB_EDESTADDRREQ;
-        }
-        target = find_lo0_dgram_bound(so->domain, to->port);
-        if (target == nullptr) {
-            /* UDP to unbound loopback port drops quietly (or ICMP unreachable). */
-            *out_sent = len;
-            return MB_OK;
         }
     } else {
         return MB_ENETUNREACH;
@@ -1050,12 +976,58 @@ mb_errno_t mb_sock_recv(mb_socket_t *MB_NONNULL so, void *MB_NULLABLE buf, size_
     if (out_creds != nullptr) {
         memset(out_creds, 0, sizeof(*out_creds));
     }
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_recv(so->inet, buf, len, out_src, flags, nonblock, out_got, ctx);
+    }
     bool peek = (flags & MB_MSG_PEEK) != 0U;
     bool nb = nonblock || ((flags & MB_MSG_DONTWAIT) != 0U);
 
     for (;;) {
+        bool sig_pending = mb_vfs_has_pending_signal();
         mb_spin_lock(&so->lock);
         if (so->rq_head != nullptr) {
+            if (so->type == MB_SOCK_STREAM && !peek && out_rights == nullptr) {
+                size_t total = 0U;
+                sock_msg_t *free_list = nullptr;
+                while (total < len && so->rq_head != nullptr) {
+                    sock_msg_t *m = so->rq_head;
+                    if (m->nrights > 0U && total > 0U) {
+                        break;
+                    }
+                    if (total == 0U && out_src != nullptr && m->has_src) {
+                        *out_src = m->src;
+                    }
+                    if (total == 0U && out_creds != nullptr && so->want_creds && m->creds.valid) {
+                        *out_creds = m->creds;
+                    }
+                    size_t avail = m->len - m->off;
+                    size_t take = (avail < (len - total)) ? avail : (len - total);
+                    if (take > 0U && buf != nullptr && m->data != nullptr) {
+                        memcpy((uint8_t *)buf + total, m->data + m->off, take);
+                    }
+                    total += take;
+                    if (take < avail) {
+                        m->off += take;
+                        so->rq_bytes -= take;
+                        break;
+                    }
+                    so->rq_head = m->next;
+                    if (so->rq_head == nullptr) {
+                        so->rq_tail = nullptr;
+                    }
+                    so->rq_bytes -= avail;
+                    m->next = free_list;
+                    free_list = m;
+                }
+                mb_spin_unlock(&so->lock);
+                while (free_list != nullptr) {
+                    sock_msg_t *nxt = free_list->next;
+                    free_sock_msg(free_list);
+                    free_list = nxt;
+                }
+                *out_got = total;
+                return MB_OK;
+            }
             sock_msg_t *m = so->rq_head;
             size_t avail = m->len - m->off;
             size_t take = (avail < len) ? avail : len;
@@ -1107,7 +1079,7 @@ mb_errno_t mb_sock_recv(mb_socket_t *MB_NONNULL so, void *MB_NULLABLE buf, size_
             mb_spin_unlock(&so->lock);
             return MB_EAGAIN;
         }
-        if (mb_vfs_has_pending_signal()) {
+        if (sig_pending) {
             mb_spin_unlock(&so->lock);
             return MB_EINTR;
         }
@@ -1117,6 +1089,9 @@ mb_errno_t mb_sock_recv(mb_socket_t *MB_NONNULL so, void *MB_NULLABLE buf, size_
 }
 
 uint16_t mb_sock_poll(mb_socket_t *MB_NONNULL so, uint16_t events) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_poll(so->inet, events);
+    }
     uint16_t rev = 0U;
     mb_spin_lock(&so->lock);
     if ((events & MB_POLLIN) != 0U) {
@@ -1168,10 +1143,47 @@ void mb_sock_get_bufsizes(mb_socket_t *MB_NONNULL so, uint32_t *MB_NONNULL out_r
 }
 
 size_t mb_sock_bytes_available(mb_socket_t *MB_NONNULL so) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_bytes_available(so->inet);
+    }
     mb_spin_lock(&so->lock);
     size_t n = so->rq_bytes;
     mb_spin_unlock(&so->lock);
     return n;
+}
+
+int mb_sock_take_error(mb_socket_t *MB_NONNULL so) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_take_error(so->inet);
+    }
+    return 0;
+}
+
+void mb_sock_get_opts(mb_socket_t *MB_NONNULL so, mb_sock_opts_t *MB_NONNULL out) {
+    if (so->inet != nullptr) {
+        mb_inet_pcb_get_opts(so->inet, out);
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->ttl = 64U;
+    memcpy(out->tcp_cc, "cubic", 6U);
+}
+
+mb_errno_t mb_sock_set_opts(mb_socket_t *MB_NONNULL so, const mb_sock_opts_t *MB_NONNULL opts) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_set_opts(so->inet, opts);
+    }
+    return MB_OK;
+}
+
+bool mb_sock_is_listening(mb_socket_t *MB_NONNULL so) {
+    if (so->inet != nullptr) {
+        return mb_inet_pcb_is_listening(so->inet);
+    }
+    mb_spin_lock(&so->lock);
+    bool l = (so->state == SS_LISTENING);
+    mb_spin_unlock(&so->lock);
+    return l;
 }
 
 size_t mb_unix_list_pcbs(int sock_type, mb_unix_pcb_info_t *MB_NONNULL out, size_t max_out)

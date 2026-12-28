@@ -13,5 +13,7 @@ mb_c_module(lib_core
     src/geom.c
     src/ufs.c
     src/msdos.c
+    src/netparse.c
+    src/tcp.c
   DEPS foundation
 )

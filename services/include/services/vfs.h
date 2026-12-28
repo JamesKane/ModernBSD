@@ -78,6 +78,7 @@ constexpr uint16_t MB_POLLOUT = 0x0004U;
 constexpr uint16_t MB_POLLERR = 0x0008U;
 constexpr uint16_t MB_POLLHUP = 0x0010U;
 constexpr uint16_t MB_POLLNVAL = 0x0020U;
+constexpr uint16_t MB_POLLRDHUP = 0x4000U;
 
 /* Seek whence (native). */
 enum mb_seek_whence : uint8_t {
@@ -118,7 +119,12 @@ constexpr mb_cap_rights_t MB_CAP_LISTEN = 1ULL << 24;
 constexpr mb_cap_rights_t MB_CAP_PDGETPID = 1ULL << 25;
 constexpr mb_cap_rights_t MB_CAP_PDKILL = 1ULL << 26;
 constexpr mb_cap_rights_t MB_CAP_FLOCK = 1ULL << 27;
-constexpr mb_cap_rights_t MB_CAP_ALL = 0x0fffffffULL;
+constexpr mb_cap_rights_t MB_CAP_GETPEERNAME = 1ULL << 28;
+constexpr mb_cap_rights_t MB_CAP_GETSOCKNAME = 1ULL << 29;
+constexpr mb_cap_rights_t MB_CAP_GETSOCKOPT = 1ULL << 30;
+constexpr mb_cap_rights_t MB_CAP_SETSOCKOPT = 1ULL << 31;
+constexpr mb_cap_rights_t MB_CAP_SHUTDOWN = 1ULL << 32;
+constexpr mb_cap_rights_t MB_CAP_ALL = 0x1ffffffffULL;
 
 constexpr uint32_t MB_CAP_FCNTL_GETFL = 1U << 3;
 constexpr uint32_t MB_CAP_FCNTL_SETFL = 1U << 4;
@@ -138,6 +144,7 @@ typedef struct mb_kqueue mb_kqueue_t;
 typedef struct mb_inotify mb_inotify_t;
 typedef struct mb_socket mb_socket_t;
 typedef struct mb_shm_obj mb_shm_obj_t;
+typedef struct mb_bpf_desc mb_bpf_desc_t;
 
 typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
@@ -176,6 +183,7 @@ typedef struct mb_vops {
                                       mb_dirent_info_t *MB_NONNULL out, bool *MB_NONNULL out_eof);
     mb_vm_object_t *MB_NULLABLE (*MB_NULLABLE get_vmobj)(mb_vnode_t *MB_NONNULL vp);
     mb_tty_t *MB_NULLABLE (*MB_NULLABLE get_tty)(mb_vnode_t *MB_NONNULL vp);
+    bool (*MB_NULLABLE is_bpf)(mb_vnode_t *MB_NONNULL vp);
     uint16_t (*MB_NULLABLE poll)(mb_vnode_t *MB_NONNULL vp, uint16_t events);
     void (*MB_NULLABLE reclaim)(mb_vnode_t *MB_NONNULL vp);
 } mb_vops_t;
@@ -226,6 +234,7 @@ enum mb_file_kind : uint8_t {
     MB_FILE_SOCKET = 6,
     MB_FILE_PROCDESC = 7,
     MB_FILE_SHM = 8,
+    MB_FILE_BPF = 9,
 };
 
 typedef struct mb_file {
@@ -243,6 +252,7 @@ typedef struct mb_file {
     mb_inotify_t *MB_NULLABLE inotify;
     mb_socket_t *MB_NULLABLE socket;
     mb_shm_obj_t *MB_NULLABLE shm;
+    mb_bpf_desc_t *MB_NULLABLE bpf;
     int32_t procdesc_pid;
     bool procdesc_daemon;
     bool procdesc_exited;
@@ -332,6 +342,8 @@ mb_file_t *MB_NULLABLE mb_file_alloc_kqueue(mb_kqueue_t *MB_NONNULL kq, uint32_t
 mb_file_t *MB_NULLABLE mb_file_alloc_inotify(mb_inotify_t *MB_NONNULL ino, uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_socket(mb_socket_t *MB_NONNULL so, uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_shm(mb_shm_obj_t *MB_NONNULL shm, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_bpf(mb_bpf_desc_t *MB_NONNULL bpf, mb_vnode_t *MB_NULLABLE vp,
+                                         uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags);
 void mb_file_retain(mb_file_t *MB_NONNULL f);

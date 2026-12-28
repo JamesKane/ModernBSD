@@ -34,6 +34,7 @@ enum devfs_kind : uint8_t {
     DEV_PTS_DIR = 13,
     DEV_PTS_SLAVE = 14,
     DEV_GEOM = 15,
+    DEV_BPF = 16,
 };
 
 typedef struct {
@@ -58,6 +59,8 @@ static const devfs_entry_t g_devfs_entries[] = {
     { "devctl2", DEV_DEVCTL2, 19ULL, 0600U, 0U },
     { "pci", DEV_PCI, 20ULL, 0644U, 0U },
     { "geom.ctl", DEV_GEOM_CTL, 21ULL, 0640U, 0U },
+    { "bpf", DEV_BPF, 22ULL, 0600U, 0U },
+    { "bpf0", DEV_BPF, 23ULL, 0600U, 0U },
     { "ttyv0", DEV_VT, 30ULL, 0620U, 0U },
     { "ttyv1", DEV_VT, 31ULL, 0620U, 1U },
     { "ttyv2", DEV_VT, 32ULL, 0620U, 2U },
@@ -548,6 +551,14 @@ static mb_tty_t *MB_NULLABLE devfs_get_tty(mb_vnode_t *MB_NONNULL vp) {
     return nullptr;
 }
 
+static bool devfs_is_bpf(mb_vnode_t *MB_NONNULL vp) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    return pr->kind == DEV_BPF;
+}
+
 static void devfs_reclaim(mb_vnode_t *MB_NONNULL vp) {
     if (vp->parent != nullptr && vp->parent != vp) {
         mb_vnode_release(vp->parent);
@@ -571,6 +582,7 @@ static const mb_vops_t g_devfs_vops = {
     .getattr = devfs_getattr,
     .readdir = devfs_readdir,
     .get_tty = devfs_get_tty,
+    .is_bpf = devfs_is_bpf,
     .poll = devfs_poll,
     .reclaim = devfs_reclaim,
 };

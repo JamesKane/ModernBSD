@@ -65,6 +65,38 @@ typedef struct mb_unix_pcb_info {
     size_t snd_cc;
 } mb_unix_pcb_info_t;
 
+typedef struct mb_inet_pcb_info {
+    uint64_t serial;
+    int domain; /* MB_AF_INET or MB_AF_INET6 */
+    int proto;  /* 6=TCP, 17=UDP */
+    uint32_t laddr4;
+    uint32_t faddr4;
+    uint8_t laddr6[16];
+    uint8_t faddr6[16];
+    uint16_t lport; /* host byte order */
+    uint16_t fport; /* host byte order */
+    uint8_t tcp_state;
+    size_t rcv_cc;
+    size_t snd_cc;
+} mb_inet_pcb_info_t;
+
+typedef struct mb_sock_opts {
+    bool reuseaddr;
+    bool reuseport;
+    bool broadcast;
+    bool keepalive;
+    bool nodelay;
+    bool v6only;
+    bool hdrincl;
+    bool recvhoplimit;
+    bool recvpktinfo;
+    uint8_t ttl;
+    uint16_t maxseg;
+    uint64_t rcvtimeo_ms;
+    uint64_t sndtimeo_ms;
+    char tcp_cc[16];
+} mb_sock_opts_t;
+
 typedef struct mb_lo0_info {
     char name[16];
     uint32_t index;
@@ -100,7 +132,7 @@ uint64_t mb_sock_serial(const mb_socket_t *MB_NONNULL so);
                                         mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
 [[nodiscard]] mb_errno_t mb_sock_connect(mb_socket_t *MB_NONNULL so,
                                          const mb_sockaddr_t *MB_NONNULL addr,
-                                         const mb_sock_creds_t *MB_NONNULL creds,
+                                         const mb_sock_creds_t *MB_NONNULL creds, bool nonblock,
                                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
 [[nodiscard]] mb_errno_t mb_sock_shutdown(mb_socket_t *MB_NONNULL so, int how);
 [[nodiscard]] mb_errno_t mb_sock_getsockname(mb_socket_t *MB_NONNULL so,
@@ -132,12 +164,18 @@ void mb_sock_set_bufsizes(mb_socket_t *MB_NONNULL so, uint32_t rcvbuf, uint32_t 
 void mb_sock_get_bufsizes(mb_socket_t *MB_NONNULL so, uint32_t *MB_NONNULL out_rcv,
                           uint32_t *MB_NONNULL out_snd);
 size_t mb_sock_bytes_available(mb_socket_t *MB_NONNULL so);
+int mb_sock_take_error(mb_socket_t *MB_NONNULL so);
+void mb_sock_get_opts(mb_socket_t *MB_NONNULL so, mb_sock_opts_t *MB_NONNULL out);
+[[nodiscard]] mb_errno_t mb_sock_set_opts(mb_socket_t *MB_NONNULL so,
+                                          const mb_sock_opts_t *MB_NONNULL opts);
+bool mb_sock_is_listening(mb_socket_t *MB_NONNULL so);
 
 /* AF_UNIX SCM_RIGHTS cycle GC (called on socket close). */
 void mb_unix_gc(void);
 
-/* Projections for sockstat / sysctl / ifconfig. */
+/* Projections for sockstat / netstat / sysctl / ifconfig. */
 size_t mb_unix_list_pcbs(int sock_type, mb_unix_pcb_info_t *MB_NONNULL out, size_t max_out);
+size_t mb_inet_list_pcbs(int proto, mb_inet_pcb_info_t *MB_NONNULL out, size_t max_out);
 void mb_lo0_get_info(mb_lo0_info_t *MB_NONNULL out);
 void mb_lo0_set_flags(uint32_t flags);
 void mb_lo0_set_mtu(uint32_t mtu);

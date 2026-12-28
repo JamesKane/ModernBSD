@@ -9,9 +9,13 @@
 #include "syscall_priv.h"
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <net/bpf.h>
 #include <net/if.h>
+#include <net/if_media.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <services/net.h>
+#include <services/netstack.h>
 #include <sys/un.h>
 
 static uint16_t bswap16(uint16_t v) {
@@ -70,6 +74,43 @@ static mb_errno_t copyin_sockaddr(uint64_t ua, uint32_t ulen, mb_sockaddr_t *MB_
     return MB_OK;
 }
 
+static socklen_t encode_sockaddr_raw(const mb_sockaddr_t *MB_NONNULL addr,
+                                     uint8_t raw[MB_NONNULL static 128]) {
+    memset(raw, 0, 128U);
+    if (addr->family == AF_UNIX) {
+        struct sockaddr_un sun = {};
+        sun.sun_family = AF_UNIX;
+        size_t pl = strnlen(addr->unix_path, sizeof(sun.sun_path) - 1U);
+        memcpy(sun.sun_path, addr->unix_path, pl);
+        sun.sun_path[pl] = '\0';
+        socklen_t total = (socklen_t)(2U + pl + 1U);
+        sun.sun_len = (uint8_t)total;
+        memcpy(raw, &sun, total);
+        return total;
+    }
+    if (addr->family == AF_INET) {
+        struct sockaddr_in sin = {};
+        sin.sin_len = sizeof(sin);
+        sin.sin_family = AF_INET;
+        sin.sin_port = bswap16(addr->port);
+        sin.sin_addr.s_addr = addr->addr4;
+        memcpy(raw, &sin, sizeof(sin));
+        return sizeof(sin);
+    }
+    if (addr->family == AF_INET6) {
+        struct sockaddr_in6 sin6 = {};
+        sin6.sin6_len = sizeof(sin6);
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = bswap16(addr->port);
+        memcpy(&sin6.sin6_addr, addr->addr6, 16U);
+        memcpy(raw, &sin6, sizeof(sin6));
+        return sizeof(sin6);
+    }
+    raw[0] = 2U;
+    raw[1] = addr->family;
+    return 2U;
+}
+
 static mb_errno_t copyout_sockaddr(const mb_sockaddr_t *MB_NONNULL addr, uint64_t ua,
                                    uint64_t lenp_ua) {
     if (ua == 0ULL || lenp_ua == 0ULL) {
@@ -81,37 +122,7 @@ static mb_errno_t copyout_sockaddr(const mb_sockaddr_t *MB_NONNULL addr, uint64_
         return err;
     }
     uint8_t raw[128] = {};
-    socklen_t total = 0U;
-    if (addr->family == AF_UNIX) {
-        struct sockaddr_un sun = {};
-        sun.sun_family = AF_UNIX;
-        size_t pl = strnlen(addr->unix_path, sizeof(sun.sun_path) - 1U);
-        memcpy(sun.sun_path, addr->unix_path, pl);
-        sun.sun_path[pl] = '\0';
-        total = (socklen_t)(2U + pl + 1U);
-        sun.sun_len = (uint8_t)total;
-        memcpy(raw, &sun, total);
-    } else if (addr->family == AF_INET) {
-        struct sockaddr_in sin = {};
-        sin.sin_len = sizeof(sin);
-        sin.sin_family = AF_INET;
-        sin.sin_port = bswap16(addr->port);
-        sin.sin_addr.s_addr = addr->addr4;
-        total = sizeof(sin);
-        memcpy(raw, &sin, total);
-    } else if (addr->family == AF_INET6) {
-        struct sockaddr_in6 sin6 = {};
-        sin6.sin6_len = sizeof(sin6);
-        sin6.sin6_family = AF_INET6;
-        sin6.sin6_port = bswap16(addr->port);
-        memcpy(&sin6.sin6_addr, addr->addr6, 16U);
-        total = sizeof(sin6);
-        memcpy(raw, &sin6, total);
-    } else {
-        raw[0] = 2U;
-        raw[1] = addr->family;
-        total = 2U;
-    }
+    socklen_t total = encode_sockaddr_raw(addr, raw);
     socklen_t ncopy = (cap < total) ? cap : total;
     if (ncopy > 0U) {
         err = arch_copyout(raw, ua, ncopy);
@@ -126,18 +137,301 @@ static size_t cmsg_align_up(size_t n) {
     return (n + sizeof(uintptr_t) - 1U) & ~(sizeof(uintptr_t) - 1U);
 }
 
+static uint8_t ipv6_mask_plen(const uint8_t m[static 16]) {
+    uint8_t bits = 0U;
+    for (size_t i = 0U; i < 16U; i++) {
+        for (int b = 7; b >= 0; b--) {
+            if ((m[i] & (1U << b)) != 0U) {
+                bits++;
+            } else {
+                return bits;
+            }
+        }
+    }
+    return bits;
+}
+
+static void plen_to_ipv6_mask(uint8_t plen, uint8_t out[static 16]) {
+    memset(out, 0, 16U);
+    if (plen > 128U) {
+        plen = 128U;
+    }
+    size_t fb = plen / 8U;
+    uint8_t rb = (uint8_t)(plen % 8U);
+    if (fb > 0U) {
+        memset(out, 0xff, fb);
+    }
+    if (rb > 0U && fb < 16U) {
+        out[fb] = (uint8_t)(0xffU << (8U - rb));
+    }
+}
+
+bool mb_sys_bpf_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
+                      mb_errno_t *MB_NONNULL out_err) {
+    if (f->kind != MB_FILE_BPF || f->bpf == nullptr) {
+        return false;
+    }
+    mb_bpf_desc_t *b = f->bpf;
+    switch (cmd) {
+    case FIONREAD: {
+        int avail = (int)mb_bpf_bytes_available(b);
+        *out_err = arch_copyout(&avail, arg_ua, sizeof(avail));
+        return true;
+    }
+    case BIOCGBLEN: {
+        u_int bl = (u_int)mb_bpf_get_blen(b);
+        *out_err = arch_copyout(&bl, arg_ua, sizeof(bl));
+        return true;
+    }
+    case BIOCSBLEN: {
+        u_int req = 0U;
+        mb_errno_t err = arch_copyin(arg_ua, &req, sizeof(req));
+        if (mb_is_ok(err)) {
+            u_int actual = (u_int)mb_bpf_set_blen(b, req);
+            err = arch_copyout(&actual, arg_ua, sizeof(actual));
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCSETF:
+    case BIOCSETFNR: {
+        struct bpf_program prog = {};
+        mb_errno_t err = arch_copyin(arg_ua, &prog, sizeof(prog));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        if (prog.bf_len == 0U || prog.bf_insns == nullptr) {
+            *out_err = mb_bpf_set_filter(b, nullptr, 0U, cmd == BIOCSETF);
+            return true;
+        }
+        if (prog.bf_len > MB_BPF_MAX_INSNS) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        size_t bytes = (size_t)prog.bf_len * sizeof(mb_bpf_insn_t);
+        mb_bpf_insn_t *insns = (mb_bpf_insn_t *)mb_kmalloc(bytes, alignof(mb_bpf_insn_t));
+        if (insns == nullptr) {
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        err = arch_copyin((uint64_t)(uintptr_t)prog.bf_insns, insns, bytes);
+        if (mb_is_ok(err)) {
+            err = mb_bpf_set_filter(b, insns, prog.bf_len, cmd == BIOCSETF);
+        }
+        mb_kfree(insns, bytes, alignof(mb_bpf_insn_t));
+        *out_err = err;
+        return true;
+    }
+    case BIOCFLUSH:
+        mb_bpf_flush(b);
+        *out_err = MB_OK;
+        return true;
+    case BIOCPROMISC:
+    case BIOCLOCK:
+    case BIOCFEEDBACK:
+    case BIOCSETWF:
+        *out_err = MB_OK;
+        return true;
+    case BIOCGDLT: {
+        u_int dlt = DLT_EN10MB;
+        *out_err = arch_copyout(&dlt, arg_ua, sizeof(dlt));
+        return true;
+    }
+    case BIOCSDLT: {
+        u_int dlt = 0U;
+        mb_errno_t err = arch_copyin(arg_ua, &dlt, sizeof(dlt));
+        *out_err = (mb_is_ok(err) && dlt == DLT_EN10MB) ? MB_OK : MB_EINVAL;
+        return true;
+    }
+    case BIOCGDLTLIST: {
+        struct bpf_dltlist dl = {};
+        mb_errno_t err = arch_copyin(arg_ua, &dl, sizeof(dl));
+        if (mb_is_ok(err)) {
+            u_int dlt = DLT_EN10MB;
+            if (dl.bfl_list != nullptr && dl.bfl_len >= 1U) {
+                err = arch_copyout(&dlt, (uint64_t)(uintptr_t)dl.bfl_list, sizeof(dlt));
+            }
+            dl.bfl_len = 1U;
+            if (mb_is_ok(err)) {
+                err = arch_copyout(&dl, arg_ua, sizeof(dl));
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCGETIF: {
+        struct ifreq ifr = {};
+        mb_errno_t err = mb_bpf_get_if(b, ifr.ifr_name, sizeof(ifr.ifr_name));
+        if (mb_is_ok(err)) {
+            err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCSETIF: {
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_ok(err)) {
+            ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+            err = mb_bpf_set_if(b, ifr.ifr_name);
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCSRTIMEOUT: {
+        struct timeval tv = {};
+        mb_errno_t err = arch_copyin(arg_ua, &tv, sizeof(tv));
+        if (mb_is_ok(err)) {
+            uint64_t ms = 0ULL;
+            if (tv.tv_sec > 0) {
+                ms += (uint64_t)tv.tv_sec * 1000ULL;
+            }
+            if (tv.tv_usec > 0) {
+                ms += (uint64_t)(tv.tv_usec + 999) / 1000ULL;
+            }
+            mb_bpf_set_timeout_ms(b, ms);
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCGRTIMEOUT: {
+        uint64_t ms = mb_bpf_get_timeout_ms(b);
+        struct timeval tv = {
+            .tv_sec = (time_t)(ms / 1000ULL),
+            .tv_usec = (suseconds_t)((ms % 1000ULL) * 1000ULL),
+        };
+        *out_err = arch_copyout(&tv, arg_ua, sizeof(tv));
+        return true;
+    }
+    case BIOCGSTATS: {
+        struct bpf_stat st = {};
+        mb_bpf_get_stats(b, &st.bs_recv, &st.bs_drop);
+        *out_err = arch_copyout(&st, arg_ua, sizeof(st));
+        return true;
+    }
+    case BIOCIMMEDIATE: {
+        u_int imm = 0U;
+        mb_errno_t err = arch_copyin(arg_ua, &imm, sizeof(imm));
+        if (mb_is_ok(err)) {
+            mb_bpf_set_immediate(b, imm != 0U);
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCVERSION: {
+        struct bpf_version bv = {
+            .bv_major = BPF_MAJOR_VERSION,
+            .bv_minor = BPF_MINOR_VERSION,
+        };
+        *out_err = arch_copyout(&bv, arg_ua, sizeof(bv));
+        return true;
+    }
+    case BIOCGHDRCMPLT: {
+        u_int hc = mb_bpf_get_hdrcmplt(b) ? 1U : 0U;
+        *out_err = arch_copyout(&hc, arg_ua, sizeof(hc));
+        return true;
+    }
+    case BIOCSHDRCMPLT: {
+        u_int hc = 0U;
+        mb_errno_t err = arch_copyin(arg_ua, &hc, sizeof(hc));
+        if (mb_is_ok(err)) {
+            mb_bpf_set_hdrcmplt(b, hc != 0U);
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCGDIRECTION: {
+        u_int dir = mb_bpf_get_sees_sent(b) ? BPF_D_INOUT : BPF_D_IN;
+        *out_err = arch_copyout(&dir, arg_ua, sizeof(dir));
+        return true;
+    }
+    case BIOCSDIRECTION: {
+        u_int dir = 0U;
+        mb_errno_t err = arch_copyin(arg_ua, &dir, sizeof(dir));
+        if (mb_is_ok(err)) {
+            mb_bpf_set_sees_sent(b, dir != BPF_D_IN);
+        }
+        *out_err = err;
+        return true;
+    }
+    case BIOCGETBUFMODE: {
+        u_int mode = BPF_BUFMODE_BUFFER;
+        *out_err = arch_copyout(&mode, arg_ua, sizeof(mode));
+        return true;
+    }
+    case BIOCSETBUFMODE: {
+        u_int mode = 0U;
+        mb_errno_t err = arch_copyin(arg_ua, &mode, sizeof(mode));
+        *out_err = (mb_is_ok(err) && mode == BPF_BUFMODE_BUFFER) ? MB_OK : MB_EINVAL;
+        return true;
+    }
+    case BIOCGTSTAMP: {
+        u_int ts = BPF_T_MICROTIME;
+        *out_err = arch_copyout(&ts, arg_ua, sizeof(ts));
+        return true;
+    }
+    case BIOCSTSTAMP:
+        *out_err = MB_OK;
+        return true;
+    default:
+        *out_err = MB_ENOTTY;
+        return true;
+    }
+}
+
 bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
                          mb_errno_t *MB_NONNULL out_err) {
     if (f->kind != MB_FILE_SOCKET || f->socket == nullptr) {
         return false;
     }
-    mb_lo0_info_t lo = {};
-    mb_lo0_get_info(&lo);
+    mb_netstack_t *ns = mb_netstack_default();
 
     switch (cmd) {
     case FIONREAD: {
         int avail = (int)mb_sock_bytes_available(f->socket);
         *out_err = arch_copyout(&avail, arg_ua, sizeof(avail));
+        return true;
+    }
+    case SIOCGIFCONF: {
+        struct ifconf ifc = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifc, sizeof(ifc));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_iface_info_t *ifs =
+            (mb_iface_info_t *)mb_kmalloc(MB_NET_MAX_IFACES * sizeof(*ifs),
+                                          alignof(mb_iface_info_t));
+        if (ifs == nullptr) {
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        size_t n = mb_net_list_ifaces(ns, ifs, MB_NET_MAX_IFACES);
+        int cap = ifc.ifc_len;
+        int written = 0;
+        for (size_t i = 0U; i < n && mb_is_ok(err); i++) {
+            for (size_t a = 0U; a < ifs[i].n_addr4 && mb_is_ok(err); a++) {
+                if (ifc.ifc_buf != nullptr && written + (int)sizeof(struct ifreq) <= cap) {
+                    struct ifreq ifr = {};
+                    memcpy(ifr.ifr_name, ifs[i].name, sizeof(ifr.ifr_name));
+                    struct sockaddr_in sin = {};
+                    sin.sin_len = sizeof(sin);
+                    sin.sin_family = AF_INET;
+                    sin.sin_addr.s_addr = ifs[i].addr4[a].addr;
+                    memcpy(&ifr.ifr_addr, &sin, sizeof(sin));
+                    err = arch_copyout(&ifr, (uint64_t)(uintptr_t)ifc.ifc_buf + (uint64_t)written,
+                                       sizeof(ifr));
+                }
+                written += (int)sizeof(struct ifreq);
+            }
+        }
+        mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+        if (mb_is_ok(err)) {
+            ifc.ifc_len = (ifc.ifc_buf != nullptr && written > cap) ? cap : written;
+            err = arch_copyout(&ifc, arg_ua, sizeof(ifc));
+        }
+        *out_err = err;
         return true;
     }
     case SIOCGIFFLAGS: {
@@ -147,12 +441,14 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifr.ifr_name, &info)) {
             *out_err = MB_ENXIO;
             return true;
         }
-        ifr.ifr_flags = (short)(lo.flags & 0xffffU);
-        ifr.ifr_flagshigh = (short)((lo.flags >> 16) & 0xffffU);
+        ifr.ifr_flags = (short)(info.flags & 0xffffU);
+        ifr.ifr_flagshigh = (short)((info.flags >> 16) & 0xffffU);
         *out_err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
         return true;
     }
@@ -163,14 +459,10 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
-            *out_err = MB_ENXIO;
-            return true;
-        }
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
         uint32_t fl = (uint32_t)(uint16_t)ifr.ifr_flags |
                       ((uint32_t)(uint16_t)ifr.ifr_flagshigh << 16);
-        mb_lo0_set_flags(fl);
-        *out_err = MB_OK;
+        *out_err = mb_net_iface_set_flags(ns, ifr.ifr_name, fl);
         return true;
     }
     case SIOCGIFMTU: {
@@ -180,11 +472,13 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifr.ifr_name, &info)) {
             *out_err = MB_ENXIO;
             return true;
         }
-        ifr.ifr_mtu = (int)lo.mtu;
+        ifr.ifr_mtu = (int)info.mtu;
         *out_err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
         return true;
     }
@@ -195,45 +489,114 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
-            *out_err = MB_ENXIO;
-            return true;
-        }
-        mb_lo0_set_mtu((uint32_t)ifr.ifr_mtu);
-        *out_err = MB_OK;
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        *out_err = mb_net_iface_set_mtu(ns, ifr.ifr_name, (uint32_t)ifr.ifr_mtu);
         return true;
     }
-    case SIOCGIFMETRIC: {
+    case SIOCGIFMETRIC:
+    case SIOCGIFCAP:
+    case SIOCGIFPHYS: {
         struct ifreq ifr = {};
         mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
         if (mb_is_err(err)) {
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifr.ifr_name, &info)) {
             *out_err = MB_ENXIO;
             return true;
         }
-        ifr.ifr_metric = 0;
+        if (cmd == SIOCGIFMETRIC) {
+            ifr.ifr_metric = 0;
+        } else if (cmd == SIOCGIFCAP) {
+            ifr.ifr_reqcap = 0;
+            ifr.ifr_curcap = 0;
+        } else {
+            ifr.ifr_phys = 0;
+        }
         *out_err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
         return true;
     }
+    case SIOCGIFMEDIA: {
+        struct ifmediareq ifm = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifm, sizeof(ifm));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifm.ifm_name[sizeof(ifm.ifm_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifm.ifm_name, &info)) {
+            *out_err = MB_ENXIO;
+            return true;
+        }
+        if (info.kind == MB_IF_LOOPBACK) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        int media = IFM_ETHER | IFM_10G_T | IFM_FDX;
+        ifm.ifm_current = media;
+        ifm.ifm_active = media;
+        ifm.ifm_status = IFM_AVALID | (info.link_up ? IFM_ACTIVE : 0);
+        if (ifm.ifm_count > 0 && ifm.ifm_ulist != nullptr) {
+            (void)arch_copyout(&media, (uint64_t)(uintptr_t)ifm.ifm_ulist, sizeof(media));
+        }
+        ifm.ifm_count = 1;
+        *out_err = arch_copyout(&ifm, arg_ua, sizeof(ifm));
+        return true;
+    }
+    case SIOCGIFSTATUS: {
+        struct ifstat *ifs = (struct ifstat *)mb_kmalloc(sizeof(*ifs), alignof(struct ifstat));
+        if (ifs == nullptr) {
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        mb_errno_t err = arch_copyin(arg_ua, ifs, sizeof(*ifs));
+        if (mb_is_ok(err)) {
+            ifs->ifs_name[sizeof(ifs->ifs_name) - 1U] = '\0';
+            mb_iface_info_t info = {};
+            if (!mb_net_get_iface_by_name(ns, ifs->ifs_name, &info)) {
+                err = MB_ENXIO;
+            } else {
+                ifs->ascii[0] = '\0';
+                err = arch_copyout(ifs, arg_ua, sizeof(*ifs));
+            }
+        }
+        mb_kfree(ifs, sizeof(*ifs), alignof(struct ifstat));
+        *out_err = err;
+        return true;
+    }
     case SIOCGIFADDR:
-    case SIOCGIFNETMASK: {
+    case SIOCGIFNETMASK:
+    case SIOCGIFBRDADDR: {
         struct ifreq ifr = {};
         mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
         if (mb_is_err(err)) {
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifr.ifr_name, &info)) {
             *out_err = MB_ENXIO;
+            return true;
+        }
+        if (info.n_addr4 == 0U) {
+            *out_err = MB_EADDRNOTAVAIL;
             return true;
         }
         struct sockaddr_in sin = {};
         sin.sin_len = sizeof(sin);
         sin.sin_family = AF_INET;
-        sin.sin_addr.s_addr = (cmd == SIOCGIFADDR) ? lo.addr4 : lo.mask4;
+        if (cmd == SIOCGIFADDR) {
+            sin.sin_addr.s_addr = info.addr4[0].addr;
+        } else if (cmd == SIOCGIFNETMASK) {
+            sin.sin_addr.s_addr = info.addr4[0].mask;
+        } else {
+            sin.sin_addr.s_addr = info.addr4[0].broadcast;
+        }
         memcpy(&ifr.ifr_addr, &sin, sizeof(sin));
         *out_err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
         return true;
@@ -245,12 +608,126 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        if (strncmp(ifr.ifr_name, "lo0", 4U) != 0) {
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifr.ifr_name, &info)) {
             *out_err = MB_ENXIO;
             return true;
         }
-        ifr.ifr_index = (short)lo.index;
+        ifr.ifr_index = (short)info.index;
         *out_err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
+        return true;
+    }
+    case SIOCSIFADDR: {
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        struct sockaddr_in sin = {};
+        memcpy(&sin, &ifr.ifr_addr, sizeof(sin));
+        *out_err = mb_net_iface_add_addr4(ns, ifr.ifr_name, sin.sin_addr.s_addr, 0x00ffffffU, 0U);
+        return true;
+    }
+    case SIOCSIFNETMASK: {
+        *out_err = MB_OK;
+        return true;
+    }
+    case SIOCAIFADDR: {
+        struct ifaliasreq ifra = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifra, sizeof(ifra));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifra.ifra_name[sizeof(ifra.ifra_name) - 1U] = '\0';
+        struct sockaddr_in addr = {}, mask = {}, bcast = {};
+        memcpy(&addr, &ifra.ifra_addr, sizeof(addr));
+        memcpy(&mask, &ifra.ifra_mask, sizeof(mask));
+        memcpy(&bcast, &ifra.ifra_broadaddr, sizeof(bcast));
+        *out_err = mb_net_iface_add_addr4(ns, ifra.ifra_name, addr.sin_addr.s_addr,
+                                          mask.sin_addr.s_addr, bcast.sin_addr.s_addr);
+        return true;
+    }
+    case SIOCDIFADDR: {
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        struct sockaddr_in sin = {};
+        memcpy(&sin, &ifr.ifr_addr, sizeof(sin));
+        *out_err = mb_net_iface_del_addr4(ns, ifr.ifr_name, sin.sin_addr.s_addr);
+        return true;
+    }
+    case SIOCAIFADDR_IN6: {
+        struct in6_aliasreq ifra = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifra, sizeof(ifra));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifra.ifra_name[sizeof(ifra.ifra_name) - 1U] = '\0';
+        uint8_t addr6[16], mask6[16];
+        memcpy(addr6, &ifra.ifra_addr.sin6_addr, 16U);
+        memcpy(mask6, &ifra.ifra_prefixmask.sin6_addr, 16U);
+        uint8_t plen = ipv6_mask_plen(mask6);
+        *out_err = mb_net_iface_add_addr6(ns, ifra.ifra_name, addr6, plen);
+        return true;
+    }
+    case SIOCDIFADDR_IN6: {
+        struct in6_ifreq ifr6 = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr6, sizeof(ifr6));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifr6.ifr_name[sizeof(ifr6.ifr_name) - 1U] = '\0';
+        uint8_t addr6[16];
+        memcpy(addr6, &ifr6.ifr_ifru.ifru_addr.sin6_addr, 16U);
+        *out_err = mb_net_iface_del_addr6(ns, ifr6.ifr_name, addr6);
+        return true;
+    }
+    case SIOCGIFNETMASK_IN6:
+    case SIOCGIFAFLAG_IN6:
+    case SIOCGIFALIFETIME_IN6: {
+        struct in6_ifreq ifr6 = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr6, sizeof(ifr6));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifr6.ifr_name[sizeof(ifr6.ifr_name) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, ifr6.ifr_name, &info)) {
+            *out_err = MB_ENXIO;
+            return true;
+        }
+        if (cmd == SIOCGIFNETMASK_IN6) {
+            uint8_t plen = 64U;
+            for (size_t a = 0U; a < info.n_addr6; a++) {
+                if (memcmp(info.addr6[a].addr, &ifr6.ifr_ifru.ifru_addr.sin6_addr, 16U) == 0) {
+                    plen = info.addr6[a].prefix_len;
+                    break;
+                }
+            }
+            uint8_t m6[16];
+            plen_to_ipv6_mask(plen, m6);
+            memset(&ifr6.ifr_ifru.ifru_addr, 0, sizeof(ifr6.ifr_ifru.ifru_addr));
+            ifr6.ifr_ifru.ifru_addr.sin6_len = sizeof(struct sockaddr_in6);
+            ifr6.ifr_ifru.ifru_addr.sin6_family = AF_INET6;
+            memcpy(&ifr6.ifr_ifru.ifru_addr.sin6_addr, m6, 16U);
+        } else if (cmd == SIOCGIFAFLAG_IN6) {
+            ifr6.ifr_ifru.ifru_flags6 = 0;
+        } else {
+            ifr6.ifr_ifru.ifru_lifetime.ia6t_vltime = 0xffffffffU;
+            ifr6.ifr_ifru.ifru_lifetime.ia6t_pltime = 0xffffffffU;
+        }
+        *out_err = arch_copyout(&ifr6, arg_ua, sizeof(ifr6));
         return true;
     }
     case SIOCGIFINFO_IN6: {
@@ -260,11 +737,16 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        if (strncmp(nd.ifname, "lo0", 4U) != 0) {
+        nd.ifname[sizeof(nd.ifname) - 1U] = '\0';
+        mb_iface_info_t info = {};
+        if (!mb_net_get_iface_by_name(ns, nd.ifname, &info)) {
             *out_err = MB_ENXIO;
             return true;
         }
         nd.ndi.flags = ND6_IFF_PERFORMNUD | ND6_IFF_AUTO_LINKLOCAL;
+        nd.ndi.linkmtu = info.mtu;
+        nd.ndi.maxmtu = info.mtu;
+        nd.ndi.chlim = 64;
         *out_err = arch_copyout(&nd, arg_ua, sizeof(nd));
         return true;
     }
@@ -275,17 +757,17 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             *out_err = err;
             return true;
         }
-        nd.ifindex = lo.index;
+        mb_iface_info_t *ifs =
+            (mb_iface_info_t *)mb_kmalloc(MB_NET_MAX_IFACES * sizeof(*ifs),
+                                          alignof(mb_iface_info_t));
+        if (ifs == nullptr) {
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        size_t n = mb_net_list_ifaces(ns, ifs, MB_NET_MAX_IFACES);
+        nd.ifindex = (n > 1U) ? ifs[1].index : 1U;
+        mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
         *out_err = arch_copyout(&nd, arg_ua, sizeof(nd));
-        return true;
-    }
-    case SIOCSIFADDR:
-    case SIOCSIFNETMASK:
-    case SIOCAIFADDR:
-    case SIOCDIFADDR:
-    case SIOCAIFADDR_IN6:
-    case SIOCDIFADDR_IN6: {
-        *out_err = MB_OK;
         return true;
     }
     default:
@@ -494,7 +976,8 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         err = copyin_sockaddr(args[1], (uint32_t)args[2], &addr);
         if (mb_is_ok(err)) {
             mb_sock_creds_t cr = proc_sock_creds(p);
-            err = mb_sock_connect(f->socket, &addr, &cr, ctx);
+            bool nb = (f->open_flags & MB_O_NONBLOCK) != 0U;
+            err = mb_sock_connect(f->socket, &addr, &cr, nb, ctx);
         }
         mb_file_release(f);
         *out_err = err;
@@ -504,7 +987,7 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
 
     case SYS_shutdown: {
         mb_file_t *f = nullptr;
-        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_WRITE, &f);
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_SHUTDOWN, &f);
         if (mb_is_err(err) || f == nullptr) {
             *out_err = mb_is_err(err) ? err : MB_EBADF;
             return true;
@@ -524,7 +1007,8 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
     case SYS_getsockname:
     case SYS_getpeername: {
         mb_file_t *f = nullptr;
-        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_FSTAT, &f);
+        mb_cap_rights_t req = (num == SYS_getsockname) ? MB_CAP_GETSOCKNAME : MB_CAP_GETPEERNAME;
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], req, &f);
         if (mb_is_err(err) || f == nullptr) {
             *out_err = mb_is_err(err) ? err : MB_EBADF;
             return true;
@@ -837,7 +1321,19 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
             }
         }
 
-        /* Emit SCM_RIGHTS control message if rights were received. */
+        /* Copy out peer source address if requested. */
+        if (mb_is_ok(err) && msg.msg_name != nullptr && msg.msg_namelen > 0U && src.family != 0U) {
+            uint8_t raw[128] = {};
+            socklen_t total = encode_sockaddr_raw(&src, raw);
+            socklen_t ncopy = (msg.msg_namelen < total) ? msg.msg_namelen : total;
+            if (ncopy > 0U) {
+                (void)arch_copyout(raw, (uint64_t)(uintptr_t)msg.msg_name, ncopy);
+            }
+            msg.msg_namelen = total;
+        }
+
+        /* Emit ancillary control messages (SCM_RIGHTS / IPV6_HOPLIMIT / IPV6_PKTINFO). */
+        uint8_t cbuf[256] = {};
         size_t cused = 0U;
         if (mb_is_ok(err) && nrights > 0U && msg.msg_control != nullptr && msg.msg_controllen > 0U) {
             int new_fds[MB_SOCK_MAX_RIGHTS];
@@ -856,23 +1352,72 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
             }
             size_t hdr_al = cmsg_align_up(sizeof(struct cmsghdr));
             size_t need = hdr_al + installed * sizeof(int);
-            if (installed > 0U && need <= msg.msg_controllen) {
-                uint8_t cbuf[256] = {};
+            size_t space = cmsg_align_up(need);
+            if (installed > 0U && cused + space <= sizeof(cbuf) &&
+                cused + need <= msg.msg_controllen) {
                 struct cmsghdr chdr = {
                     .cmsg_len = (socklen_t)need,
                     .cmsg_level = SOL_SOCKET,
                     .cmsg_type = SCM_RIGHTS,
                 };
-                memcpy(cbuf, &chdr, sizeof(chdr));
-                memcpy(cbuf + hdr_al, new_fds, installed * sizeof(int));
-                (void)arch_copyout(cbuf, (uint64_t)(uintptr_t)msg.msg_control, need);
-                cused = need;
+                memcpy(cbuf + cused, &chdr, sizeof(chdr));
+                memcpy(cbuf + cused + hdr_al, new_fds, installed * sizeof(int));
+                cused += space;
             }
         }
         for (size_t i = 0U; i < nrights; i++) {
             if (got_rights[i] != nullptr) {
                 mb_file_release(got_rights[i]);
             }
+        }
+
+        if (mb_is_ok(err) && mb_sock_domain(f->socket) == MB_AF_INET6 &&
+            msg.msg_control != nullptr && msg.msg_controllen > 0U) {
+            mb_sock_opts_t sopts = {};
+            mb_sock_get_opts(f->socket, &sopts);
+            size_t hdr_al = cmsg_align_up(sizeof(struct cmsghdr));
+            if (sopts.recvhoplimit) {
+                size_t need = hdr_al + sizeof(int);
+                size_t space = cmsg_align_up(need);
+                if (cused + space <= sizeof(cbuf) && cused + space <= msg.msg_controllen) {
+                    struct cmsghdr chdr = {
+                        .cmsg_len = (socklen_t)need,
+                        .cmsg_level = IPPROTO_IPV6,
+                        .cmsg_type = IPV6_HOPLIMIT,
+                    };
+                    int hoplim = 64;
+                    memcpy(cbuf + cused, &chdr, sizeof(chdr));
+                    memcpy(cbuf + cused + hdr_al, &hoplim, sizeof(hoplim));
+                    cused += space;
+                }
+            }
+            if (sopts.recvpktinfo) {
+                size_t need = hdr_al + sizeof(struct in6_pktinfo);
+                size_t space = cmsg_align_up(need);
+                if (cused + space <= sizeof(cbuf) && cused + space <= msg.msg_controllen) {
+                    struct cmsghdr chdr = {
+                        .cmsg_len = (socklen_t)need,
+                        .cmsg_level = IPPROTO_IPV6,
+                        .cmsg_type = IPV6_PKTINFO,
+                    };
+                    struct in6_pktinfo pi = {};
+                    mb_route6_entry_t rt6 = {};
+                    uint8_t dst6[16] = {};
+                    if (mb_net_route6_lookup(mb_netstack_default(), src.addr6, &rt6, dst6)) {
+                        memcpy(&pi.ipi6_addr, dst6, 16U);
+                        pi.ipi6_ifindex = rt6.ifindex;
+                    } else {
+                        pi.ipi6_ifindex = 2U;
+                    }
+                    memcpy(cbuf + cused, &chdr, sizeof(chdr));
+                    memcpy(cbuf + cused + hdr_al, &pi, sizeof(pi));
+                    cused += space;
+                }
+            }
+        }
+
+        if (mb_is_ok(err) && cused > 0U && msg.msg_control != nullptr) {
+            (void)arch_copyout(cbuf, (uint64_t)(uintptr_t)msg.msg_control, cused);
         }
 
         if (mb_is_ok(err)) {
@@ -892,7 +1437,7 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
 
     case SYS_setsockopt: {
         mb_file_t *f = nullptr;
-        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_WRITE, &f);
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_SETSOCKOPT, &f);
         if (mb_is_err(err) || f == nullptr) {
             *out_err = mb_is_err(err) ? err : MB_EBADF;
             return true;
@@ -904,28 +1449,99 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         }
         int level = (int)args[1];
         int opt = (int)args[2];
+        size_t optlen = (size_t)args[4];
         int val = 0;
-        if (args[3] != 0ULL && args[4] >= sizeof(int)) {
+        if (args[3] != 0ULL && optlen >= sizeof(int)) {
             (void)arch_copyin(args[3], &val, sizeof(val));
         }
+        mb_sock_opts_t sopts = {};
+        mb_sock_get_opts(f->socket, &sopts);
+        mb_errno_t serr = MB_OK;
+
         if (level == SOL_SOCKET) {
             if (opt == SO_RCVBUF) {
                 mb_sock_set_bufsizes(f->socket, (uint32_t)val, 0U);
             } else if (opt == SO_SNDBUF) {
                 mb_sock_set_bufsizes(f->socket, 0U, (uint32_t)val);
+            } else if (opt == SO_REUSEADDR) {
+                sopts.reuseaddr = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == SO_REUSEPORT) {
+                sopts.reuseport = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == SO_BROADCAST) {
+                sopts.broadcast = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == SO_KEEPALIVE) {
+                sopts.keepalive = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if ((opt == SO_RCVTIMEO || opt == SO_SNDTIMEO) && args[3] != 0ULL &&
+                       optlen >= sizeof(struct timeval)) {
+                struct timeval tv = {};
+                if (mb_is_ok(arch_copyin(args[3], &tv, sizeof(tv)))) {
+                    uint64_t ms = (tv.tv_sec > 0 ? (uint64_t)tv.tv_sec * 1000ULL : 0ULL) +
+                                  (tv.tv_usec > 0 ? (uint64_t)(tv.tv_usec + 999) / 1000ULL : 0ULL);
+                    if (opt == SO_RCVTIMEO) {
+                        sopts.rcvtimeo_ms = ms;
+                    } else {
+                        sopts.sndtimeo_ms = ms;
+                    }
+                    serr = mb_sock_set_opts(f->socket, &sopts);
+                }
             }
-        } else if (level == 0 /* SOL_LOCAL */ && (opt == LOCAL_CREDS || opt == LOCAL_CREDS_PERSISTENT)) {
-            mb_sock_set_want_creds(f->socket, val != 0);
+        } else if (level == 0 /* SOL_LOCAL / IPPROTO_IP */) {
+            if (mb_sock_domain(f->socket) == MB_AF_UNIX &&
+                (opt == LOCAL_CREDS || opt == LOCAL_CREDS_PERSISTENT)) {
+                mb_sock_set_want_creds(f->socket, val != 0);
+            } else if (opt == IP_TTL && val > 0 && val <= 255) {
+                sopts.ttl = (uint8_t)val;
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == IP_HDRINCL) {
+                sopts.hdrincl = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            }
+        } else if (level == IPPROTO_IPV6) {
+            if (opt == IPV6_V6ONLY) {
+                sopts.v6only = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == IPV6_UNICAST_HOPS && val > 0 && val <= 255) {
+                sopts.ttl = (uint8_t)val;
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == IPV6_RECVHOPLIMIT) {
+                sopts.recvhoplimit = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == IPV6_RECVPKTINFO) {
+                sopts.recvpktinfo = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            }
+        } else if (level == IPPROTO_TCP) {
+            if (opt == TCP_NODELAY) {
+                sopts.nodelay = (val != 0);
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == TCP_MAXSEG && val >= 216 && val <= 1460) {
+                sopts.maxseg = (uint16_t)val;
+                serr = mb_sock_set_opts(f->socket, &sopts);
+            } else if (opt == TCP_CONGESTION && args[3] != 0ULL && optlen > 0U) {
+                char alg[16] = {};
+                size_t cl = (optlen < sizeof(alg) - 1U) ? optlen : (sizeof(alg) - 1U);
+                if (mb_is_ok(arch_copyin(args[3], alg, cl))) {
+                    alg[cl] = '\0';
+                    memcpy(sopts.tcp_cc, alg, sizeof(sopts.tcp_cc));
+                    serr = mb_sock_set_opts(f->socket, &sopts);
+                } else {
+                    serr = MB_EFAULT;
+                }
+            }
         }
         mb_file_release(f);
-        *out_err = MB_OK;
+        *out_err = serr;
         ret->r0 = 0ULL;
         return true;
     }
 
     case SYS_getsockopt: {
         mb_file_t *f = nullptr;
-        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_READ, &f);
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_GETSOCKOPT, &f);
         if (mb_is_err(err) || f == nullptr) {
             *out_err = mb_is_err(err) ? err : MB_EBADF;
             return true;
@@ -957,18 +1573,70 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
                     err = arch_copyout(&sz, args[4], sizeof(sz));
                 }
             }
+        } else if (mb_is_ok(err) && level == IPPROTO_TCP && opt == TCP_CONGESTION &&
+                   args[3] != 0ULL) {
+            mb_sock_opts_t sopts = {};
+            mb_sock_get_opts(f->socket, &sopts);
+            size_t sl = strnlen(sopts.tcp_cc, sizeof(sopts.tcp_cc) - 1U) + 1U;
+            socklen_t sz = (olen < sl) ? olen : (socklen_t)sl;
+            err = arch_copyout(sopts.tcp_cc, args[3], sz);
+            if (mb_is_ok(err)) {
+                err = arch_copyout(&sz, args[4], sizeof(sz));
+            }
+        } else if (mb_is_ok(err) && level == IPPROTO_TCP && opt == TCP_INFO && args[3] != 0ULL) {
+            struct tcp_info ti = {};
+            ti.tcpi_snd_mss = 1460U;
+            ti.tcpi_rcv_mss = 1460U;
+            ti.tcpi_options = TCPI_OPT_TIMESTAMPS | TCPI_OPT_SACK | TCPI_OPT_WSCALE;
+            socklen_t sz = (olen < sizeof(ti)) ? olen : (socklen_t)sizeof(ti);
+            err = arch_copyout(&ti, args[3], sz);
+            if (mb_is_ok(err)) {
+                err = arch_copyout(&sz, args[4], sizeof(sz));
+            }
         } else if (mb_is_ok(err) && args[3] != 0ULL && olen >= sizeof(int)) {
             int val = 0;
             uint32_t rcv = 0U, snd = 0U;
             mb_sock_get_bufsizes(f->socket, &rcv, &snd);
-            if (level == SOL_SOCKET && opt == SO_TYPE) {
-                val = mb_sock_type(f->socket);
-            } else if (level == SOL_SOCKET && opt == SO_RCVBUF) {
-                val = (int)rcv;
-            } else if (level == SOL_SOCKET && opt == SO_SNDBUF) {
-                val = (int)snd;
-            } else if (level == SOL_SOCKET && opt == SO_ERROR) {
-                val = 0;
+            mb_sock_opts_t sopts = {};
+            mb_sock_get_opts(f->socket, &sopts);
+            if (level == SOL_SOCKET) {
+                if (opt == SO_TYPE) {
+                    val = mb_sock_type(f->socket);
+                } else if (opt == SO_RCVBUF) {
+                    val = (int)rcv;
+                } else if (opt == SO_SNDBUF) {
+                    val = (int)snd;
+                } else if (opt == SO_ERROR) {
+                    val = mb_sock_take_error(f->socket);
+                } else if (opt == SO_REUSEADDR) {
+                    val = sopts.reuseaddr ? 1 : 0;
+                } else if (opt == SO_REUSEPORT) {
+                    val = sopts.reuseport ? 1 : 0;
+                } else if (opt == SO_BROADCAST) {
+                    val = sopts.broadcast ? 1 : 0;
+                } else if (opt == SO_KEEPALIVE) {
+                    val = sopts.keepalive ? 1 : 0;
+                } else if (opt == SO_ACCEPTCONN) {
+                    val = mb_sock_is_listening(f->socket) ? 1 : 0;
+                }
+            } else if (level == IPPROTO_IP) {
+                if (opt == IP_TTL) {
+                    val = sopts.ttl;
+                } else if (opt == IP_HDRINCL) {
+                    val = sopts.hdrincl ? 1 : 0;
+                }
+            } else if (level == IPPROTO_IPV6) {
+                if (opt == IPV6_V6ONLY) {
+                    val = sopts.v6only ? 1 : 0;
+                } else if (opt == IPV6_UNICAST_HOPS) {
+                    val = sopts.ttl;
+                }
+            } else if (level == IPPROTO_TCP) {
+                if (opt == TCP_NODELAY) {
+                    val = sopts.nodelay ? 1 : 0;
+                } else if (opt == TCP_MAXSEG) {
+                    val = sopts.maxseg;
+                }
             }
             socklen_t sz = sizeof(val);
             err = arch_copyout(&val, args[3], sz);

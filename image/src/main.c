@@ -19,12 +19,14 @@
 #include <core/exec.h>
 #include <core/lease.h>
 #include <core/mem.h>
+#include <drivers/net.h>
 #include <drivers/pci.h>
 #include <drivers/rng.h>
 #include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
 #include <services/net.h>
+#include <services/netstack.h>
 #include <services/proc.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -721,6 +723,12 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     if (mb_rng_is_ready()) {
         mb_devctl_notify("+vtrng0 at slot=2 function=0 on pci0\n");
     }
+    mb_nic_dev_t *nic = mb_nic_primary();
+    if (nic != nullptr) {
+        mb_netstack_attach_nic(mb_netstack_default(), nic);
+        mb_devctl_notify("+vtnet0 at slot=3 function=0 on pci0\n");
+    }
+    mb_netstack_start_timer(mb_netstack_default());
     mb_syscall_init(info);
 
     mb_sleepable_t can_sleep = {};

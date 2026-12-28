@@ -7,5 +7,6 @@ mb_c_module(drivers
     src/pci.c
     src/virtio_blk.c
     src/virtio_rng.c
+    src/virtio_net.c
   DEPS foundation core lib_core
 )

@@ -10,6 +10,10 @@ mb_c_module(services
     event/kqueue.c
     event/inotify.c
     event/devctl.c
+    net/packet.c
+    net/netstack.c
+    net/bpf.c
+    net/transport.c
     net/socket.c
     ipc/ipc.c
     vfs/vnode.c

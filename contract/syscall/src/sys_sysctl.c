@@ -15,13 +15,17 @@
 #include <arch/user.h>
 #include <core/mem.h>
 #include <core/vm.h>
+#include <drivers/net.h>
 #include <drivers/pci.h>
 #include <drivers/rng.h>
 #include <mb/log.h>
 #include <mb/mem.h>
+#include <netinet/in_pcb.h>
+#include <netinet/tcp_var.h>
 #include <services/event.h>
 #include <services/geom.h>
 #include <services/net.h>
+#include <services/netstack.h>
 
 /* ---------------- Output Helpers ---------------- */
 
@@ -288,6 +292,14 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP, "S,xunpcb", "AF_UNIX dgram sockets" },
     { "net.local.seqpacket.pcblist", { CTL_NET, 9084 }, 2U,
       MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP, "S,xunpcb", "AF_UNIX seqpacket sockets" },
+    { "net.inet.tcp.pcblist", { CTL_NET, 9085 }, 2U,
+      MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP, "S,xtcpcb", "TCP protocol control blocks" },
+    { "net.inet.udp.pcblist", { CTL_NET, 9086 }, 2U,
+      MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP, "S,xinpcb", "UDP protocol control blocks" },
+    { "net.inet.tcp.cc.algorithm", { CTL_NET, 9087 }, 2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "Default TCP congestion control algorithm" },
+    { "net.inet.tcp.cc.available", { CTL_NET, 9088 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Available TCP congestion control algorithms" },
     { "net.link.generic.system.ifcount", { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_SYSTEM,
       IFMIB_IFCOUNT }, 5U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I", "Number of network interfaces" },
     { "net.link.generic.ifdata", { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA }, 4U,
@@ -296,6 +308,8 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
     /* CTL_DEBUG (5) */
     { "debug.mb.force_unbind_blk", { CTL_DEBUG, 9007 }, 2U,
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced disk unbind test" },
+    { "debug.mb.force_unbind_net", { CTL_DEBUG, 9008 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced NIC unbind test" },
 
     /* CTL_HW (6) */
     { "hw.machine", { CTL_HW, HW_MACHINE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -632,6 +646,10 @@ static bool kp_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx) {
         case MB_FILE_INOTIFY:
             kf->kf_type = KF_TYPE_INOTIFY;
             break;
+        case MB_FILE_BPF:
+            kf->kf_type = KF_TYPE_VNODE;
+            memcpy(pathbuf, "/dev/bpf", 9U);
+            break;
         case MB_FILE_SOCKET:
             kf->kf_type = KF_TYPE_SOCKET;
             if (f->socket != nullptr) {
@@ -967,6 +985,9 @@ static bool xfile_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx)
         case MB_FILE_INOTIFY:
             xf->xf_type = DTYPE_INOTIFY;
             break;
+        case MB_FILE_BPF:
+            xf->xf_type = DTYPE_VNODE;
+            break;
         }
         mb_file_release(f);
     }
@@ -1048,6 +1069,12 @@ static void fill_udev(struct u_device *MB_NONNULL d, uintptr_t handle, uintptr_t
                   "vendor=0x1af4 device=0x1044", "slot=2 function=0");
         fill_udev(&devs[n++], 10U, 9U, "vtrng0", "VirtIO Entropy Source", "vtrng", "", "");
     }
+    mb_iface_info_t vt_inf = {};
+    if (mb_net_get_iface_by_name(mb_netstack_default(), "vtnet0", &vt_inf)) {
+        fill_udev(&devs[n++], 11U, 6U, "virtio_pci2", "VirtIO PCI Network", "virtio_pci",
+                  "vendor=0x1af4 device=0x1041", "slot=3 function=0");
+        fill_udev(&devs[n++], 12U, 11U, "vtnet0", "VirtIO Networking Adapter", "vtnet", "", "");
+    }
 
     mb_errno_t err = MB_ENOENT;
     if (oidlen >= 4U) {
@@ -1128,116 +1155,511 @@ static size_t rt_roundup(size_t l) {
     return (l == 0U) ? sizeof(long) : ((l + sizeof(long) - 1U) & ~(sizeof(long) - 1U));
 }
 
+static void fill_xinpcb(struct xinpcb *MB_NONNULL xi, const mb_inet_pcb_info_t *MB_NONNULL p) {
+    memset(xi, 0, sizeof(*xi));
+    xi->xi_len = sizeof(*xi);
+    xi->xi_socket.xso_len = sizeof(xi->xi_socket);
+    xi->xi_socket.xso_so = p->serial;
+    xi->xi_socket.so_pcb = p->serial;
+    xi->xi_socket.so_type = (p->proto == MB_IPPROTO_TCP) ? SOCK_STREAM : SOCK_DGRAM;
+    xi->xi_socket.xso_protocol = (short)p->proto;
+    xi->xi_socket.xso_family = (short)p->domain;
+    xi->xi_socket.so_rcv.sb_cc = (uint32_t)p->rcv_cc;
+    xi->xi_socket.so_snd.sb_cc = (uint32_t)p->snd_cc;
+    xi->inp_gencnt = 1U;
+    xi->inp_ip_p = (uint8_t)p->proto;
+    xi->inp_inc.inc_lport = (uint16_t)((p->lport >> 8) | (p->lport << 8));
+    xi->inp_inc.inc_fport = (uint16_t)((p->fport >> 8) | (p->fport << 8));
+    if (p->domain == MB_AF_INET6) {
+        xi->inp_vflag = INP_IPV6 | INP_IPV6PROTO;
+        xi->inp_inc.inc_flags = INC_ISIPV6;
+        memcpy(&xi->inp_inc.inc6_laddr, p->laddr6, 16U);
+        memcpy(&xi->inp_inc.inc6_faddr, p->faddr6, 16U);
+    } else {
+        xi->inp_vflag = INP_IPV4;
+        xi->inp_inc.inc_laddr.s_addr = p->laddr4;
+        xi->inp_inc.inc_faddr.s_addr = p->faddr4;
+    }
+}
+
+[[gnu::noinline]] static mb_errno_t sysctl_inet_pcblist(int proto, uint64_t oldp,
+                                                        uint64_t oldlenp) {
+    mb_inet_pcb_info_t *info =
+        (mb_inet_pcb_info_t *)mb_kmalloc(64U * sizeof(*info), alignof(mb_inet_pcb_info_t));
+    if (info == nullptr) {
+        return MB_ENOMEM;
+    }
+    size_t n = mb_inet_list_pcbs(proto, info, 64U);
+    size_t elem_sz = (proto == MB_IPPROTO_TCP) ? sizeof(struct xtcpcb) : sizeof(struct xinpcb);
+    size_t total = sizeof(struct xinpgen) + n * elem_sz + sizeof(struct xinpgen);
+    uint8_t *buf = (uint8_t *)mb_kmalloc(total, 16U);
+    if (buf == nullptr) {
+        mb_kfree(info, 64U * sizeof(*info), alignof(mb_inet_pcb_info_t));
+        return MB_ENOMEM;
+    }
+    memset(buf, 0, total);
+    struct xinpgen gen = {
+        .xig_len = sizeof(struct xinpgen),
+        .xig_count = (u_int)n,
+        .xig_gen = 1U,
+        .xig_sogen = 1U,
+    };
+    memcpy(buf, &gen, sizeof(gen));
+    size_t off = sizeof(gen);
+    for (size_t i = 0U; i < n; i++) {
+        if (proto == MB_IPPROTO_TCP) {
+            struct xtcpcb xt = {};
+            xt.xt_len = sizeof(xt);
+            fill_xinpcb(&xt.xt_inp, &info[i]);
+            memcpy(xt.xt_stack, "freebsd", 8U);
+            const char *cc = mb_net_get_default_tcp_cc(mb_netstack_default());
+            size_t cl = strnlen(cc, sizeof(xt.xt_cc) - 1U);
+            memcpy(xt.xt_cc, cc, cl + 1U);
+            xt.t_state = (int32_t)info[i].tcp_state;
+            xt.t_maxseg = 1460U;
+            memcpy(buf + off, &xt, sizeof(xt));
+            off += sizeof(xt);
+        } else {
+            struct xinpcb xi = {};
+            fill_xinpcb(&xi, &info[i]);
+            memcpy(buf + off, &xi, sizeof(xi));
+            off += sizeof(xi);
+        }
+    }
+    memcpy(buf + off, &gen, sizeof(gen));
+    mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, buf, total);
+    mb_kfree(buf, total, 16U);
+    mb_kfree(info, 64U * sizeof(*info), alignof(mb_inet_pcb_info_t));
+    return err;
+}
+
+static void fill_ipv6_mask(uint8_t plen, struct in6_addr *MB_NONNULL out) {
+    uint8_t b[16] = {};
+    if (plen > 128U) {
+        plen = 128U;
+    }
+    size_t fb = plen / 8U;
+    uint8_t rb = (uint8_t)(plen % 8U);
+    if (fb > 0U) {
+        memset(b, 0xff, fb);
+    }
+    if (rb > 0U && fb < 16U) {
+        b[fb] = (uint8_t)(0xffU << (8U - rb));
+    }
+    memcpy(out, b, 16U);
+}
+
 [[gnu::noinline]] static mb_errno_t sysctl_net_routetable(const int32_t *MB_NONNULL oid,
                                                           uint32_t oidlen, uint64_t oldp,
                                                           uint64_t oldlenp) {
     if (oidlen < 5U) {
         return MB_EINVAL;
     }
+    int32_t af = oid[3];
     int32_t op = oid[4];
-    if (op == NET_RT_DUMP || op == NET_RT_FLAGS || op == NET_RT_IFMALIST) {
-        return sysctl_out_bytes(oldp, oldlenp, nullptr, 0U);
-    }
-    if (op != NET_RT_IFLIST && op != NET_RT_IFLISTL) {
+    mb_netstack_t *ns = mb_netstack_default();
+
+    if (op == NET_RT_IFMALIST) {
         return sysctl_out_bytes(oldp, oldlenp, nullptr, 0U);
     }
 
-    mb_lo0_info_t lo = {};
-    mb_lo0_get_info(&lo);
-
-    uint8_t *buf = (uint8_t *)mb_kmalloc(1024U, 16U);
+    constexpr size_t RT_BUF_CAP = 8192U;
+    uint8_t *buf = (uint8_t *)mb_kmalloc(RT_BUF_CAP, 16U);
     if (buf == nullptr) {
         return MB_ENOMEM;
     }
-    memset(buf, 0, 1024U);
+    memset(buf, 0, RT_BUF_CAP);
     size_t off = 0U;
 
-    /* 1. RTM_IFINFO for lo0 + sockaddr_dl */
-    struct sockaddr_dl sdl = {};
-    sdl.sdl_family = AF_LINK;
-    sdl.sdl_index = (u_short)lo.index;
-    sdl.sdl_type = IFT_LOOP;
-    sdl.sdl_nlen = 3U;
-    memcpy(sdl.sdl_data, "lo0", 3U);
-    sdl.sdl_len = (u_char)(offsetof(struct sockaddr_dl, sdl_data) + 3U);
-    size_t sdl_sz = rt_roundup(sdl.sdl_len);
+    if (op == NET_RT_DUMP) {
+        if (af == 0 || af == AF_INET) {
+            mb_route4_entry_t *r4 =
+                (mb_route4_entry_t *)mb_kmalloc(MB_NET_MAX_ROUTES * sizeof(*r4),
+                                                alignof(mb_route4_entry_t));
+            if (r4 != nullptr) {
+                size_t n4 = mb_net_route4_list(ns, r4, MB_NET_MAX_ROUTES);
+                size_t sin_sz = rt_roundup(sizeof(struct sockaddr_in));
+                for (size_t i = 0U; i < n4; i++) {
+                    bool has_gw = (r4[i].gateway != 0U);
+                    struct sockaddr_dl sdl = {};
+                    mb_iface_info_t inf = {};
+                    (void)mb_net_get_iface_by_index(ns, r4[i].ifindex, &inf);
+                    size_t nlen = strnlen(inf.name, 15U);
+                    sdl.sdl_family = AF_LINK;
+                    sdl.sdl_index = (u_short)r4[i].ifindex;
+                    sdl.sdl_type = (inf.kind == MB_IF_LOOPBACK) ? IFT_LOOP : IFT_ETHER;
+                    sdl.sdl_nlen = (u_char)nlen;
+                    memcpy(sdl.sdl_data, inf.name, nlen);
+                    sdl.sdl_len = (u_char)(offsetof(struct sockaddr_dl, sdl_data) + nlen);
+                    size_t gw_sz = has_gw ? sin_sz : rt_roundup(sdl.sdl_len);
+                    size_t need = sizeof(struct rt_msghdr) + sin_sz + gw_sz + sin_sz;
+                    if (off + need > RT_BUF_CAP) {
+                        break;
+                    }
+                    struct rt_msghdr rtm = {};
+                    rtm.rtm_msglen = (u_short)need;
+                    rtm.rtm_version = RTM_VERSION;
+                    rtm.rtm_type = RTM_GET;
+                    rtm.rtm_index = (u_short)r4[i].ifindex;
+                    rtm.rtm_flags = (int)(r4[i].flags | RTF_UP);
+                    rtm.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+                    rtm.rtm_rmx.rmx_mtu = inf.mtu;
+                    memcpy(buf + off, &rtm, sizeof(rtm));
+                    off += sizeof(rtm);
 
-    if (op == NET_RT_IFLISTL) {
-        struct if_msghdrl ifml = {};
-        ifml.ifm_msglen = (u_short)(sizeof(ifml) + sdl_sz);
-        ifml.ifm_version = RTM_VERSION;
-        ifml.ifm_type = RTM_IFINFO;
-        ifml.ifm_addrs = RTA_IFP;
-        ifml.ifm_flags = (int)lo.flags;
-        ifml.ifm_index = (u_short)lo.index;
-        ifml.ifm_len = (u_short)sizeof(ifml);
-        ifml.ifm_data_off = (u_short)offsetof(struct if_msghdrl, ifm_data);
-        ifml.ifm_data.ifi_type = IFT_LOOP;
-        ifml.ifm_data.ifi_datalen = (u_char)sizeof(struct if_data);
-        ifml.ifm_data.ifi_mtu = lo.mtu;
-        ifml.ifm_data.ifi_link_state = LINK_STATE_UP;
-        memcpy(buf + off, &ifml, sizeof(ifml));
-        off += sizeof(ifml);
-    } else {
-        struct if_msghdr ifm = {};
-        ifm.ifm_msglen = (u_short)(sizeof(ifm) + sdl_sz);
-        ifm.ifm_version = RTM_VERSION;
-        ifm.ifm_type = RTM_IFINFO;
-        ifm.ifm_addrs = RTA_IFP;
-        ifm.ifm_flags = (int)lo.flags;
-        ifm.ifm_index = (u_short)lo.index;
-        ifm.ifm_data.ifi_type = IFT_LOOP;
-        ifm.ifm_data.ifi_mtu = lo.mtu;
-        ifm.ifm_data.ifi_link_state = LINK_STATE_UP;
-        memcpy(buf + off, &ifm, sizeof(ifm));
-        off += sizeof(ifm);
+                    struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET };
+                    dst.sin_addr.s_addr = r4[i].dst;
+                    memcpy(buf + off, &dst, sizeof(dst));
+                    off += sin_sz;
+
+                    if (has_gw) {
+                        struct sockaddr_in gw = { .sin_len = sizeof(gw), .sin_family = AF_INET };
+                        gw.sin_addr.s_addr = r4[i].gateway;
+                        memcpy(buf + off, &gw, sizeof(gw));
+                        off += sin_sz;
+                    } else {
+                        memcpy(buf + off, &sdl, sdl.sdl_len);
+                        off += gw_sz;
+                    }
+
+                    struct sockaddr_in mask = { .sin_len = sizeof(mask), .sin_family = AF_INET };
+                    mask.sin_addr.s_addr = r4[i].mask;
+                    memcpy(buf + off, &mask, sizeof(mask));
+                    off += sin_sz;
+                }
+                mb_kfree(r4, MB_NET_MAX_ROUTES * sizeof(*r4), alignof(mb_route4_entry_t));
+            }
+        }
+        if (af == 0 || af == AF_INET6) {
+            mb_route6_entry_t *r6 =
+                (mb_route6_entry_t *)mb_kmalloc(MB_NET_MAX_ROUTES * sizeof(*r6),
+                                                alignof(mb_route6_entry_t));
+            if (r6 != nullptr) {
+                size_t n6 = mb_net_route6_list(ns, r6, MB_NET_MAX_ROUTES);
+                size_t sin6_sz = rt_roundup(sizeof(struct sockaddr_in6));
+                for (size_t i = 0U; i < n6; i++) {
+                    struct sockaddr_dl sdl = {};
+                    mb_iface_info_t inf = {};
+                    (void)mb_net_get_iface_by_index(ns, r6[i].ifindex, &inf);
+                    size_t nlen = strnlen(inf.name, 15U);
+                    sdl.sdl_family = AF_LINK;
+                    sdl.sdl_index = (u_short)r6[i].ifindex;
+                    sdl.sdl_type = (inf.kind == MB_IF_LOOPBACK) ? IFT_LOOP : IFT_ETHER;
+                    sdl.sdl_nlen = (u_char)nlen;
+                    memcpy(sdl.sdl_data, inf.name, nlen);
+                    sdl.sdl_len = (u_char)(offsetof(struct sockaddr_dl, sdl_data) + nlen);
+                    size_t gw_sz = r6[i].has_gateway ? sin6_sz : rt_roundup(sdl.sdl_len);
+                    size_t need = sizeof(struct rt_msghdr) + sin6_sz + gw_sz + sin6_sz;
+                    if (off + need > RT_BUF_CAP) {
+                        break;
+                    }
+                    struct rt_msghdr rtm = {};
+                    rtm.rtm_msglen = (u_short)need;
+                    rtm.rtm_version = RTM_VERSION;
+                    rtm.rtm_type = RTM_GET;
+                    rtm.rtm_index = (u_short)r6[i].ifindex;
+                    rtm.rtm_flags = (int)(r6[i].flags | RTF_UP);
+                    rtm.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+                    rtm.rtm_rmx.rmx_mtu = inf.mtu;
+                    memcpy(buf + off, &rtm, sizeof(rtm));
+                    off += sizeof(rtm);
+
+                    struct sockaddr_in6 dst = { .sin6_len = sizeof(dst), .sin6_family = AF_INET6 };
+                    memcpy(&dst.sin6_addr, r6[i].dst, 16U);
+                    memcpy(buf + off, &dst, sizeof(dst));
+                    off += sin6_sz;
+
+                    if (r6[i].has_gateway) {
+                        struct sockaddr_in6 gw = { .sin6_len = sizeof(gw), .sin6_family = AF_INET6 };
+                        memcpy(&gw.sin6_addr, r6[i].gateway, 16U);
+                        memcpy(buf + off, &gw, sizeof(gw));
+                        off += sin6_sz;
+                    } else {
+                        memcpy(buf + off, &sdl, sdl.sdl_len);
+                        off += gw_sz;
+                    }
+
+                    struct sockaddr_in6 mask = { .sin6_len = sizeof(mask), .sin6_family = AF_INET6 };
+                    fill_ipv6_mask(r6[i].prefix_len, &mask.sin6_addr);
+                    memcpy(buf + off, &mask, sizeof(mask));
+                    off += sin6_sz;
+                }
+                mb_kfree(r6, MB_NET_MAX_ROUTES * sizeof(*r6), alignof(mb_route6_entry_t));
+            }
+        }
+        mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, buf, off);
+        mb_kfree(buf, RT_BUF_CAP, 16U);
+        return err;
     }
-    memcpy(buf + off, &sdl, sdl.sdl_len);
-    off += sdl_sz;
 
-    /* 2. RTM_NEWADDR for 127.0.0.1/8 */
-    struct sockaddr_in mask4 = {};
-    mask4.sin_len = sizeof(mask4);
-    mask4.sin_family = AF_INET;
-    mask4.sin_addr.s_addr = lo.mask4;
+    if (op == NET_RT_FLAGS) {
+        if (af == 0 || af == AF_INET) {
+            mb_neigh4_info_t *n4 =
+                (mb_neigh4_info_t *)mb_kmalloc(MB_NET_MAX_NEIGH * sizeof(*n4),
+                                               alignof(mb_neigh4_info_t));
+            if (n4 != nullptr) {
+                size_t cnt = mb_net_neigh4_list(ns, n4, MB_NET_MAX_NEIGH);
+                size_t sin_sz = rt_roundup(sizeof(struct sockaddr_in));
+                for (size_t i = 0U; i < cnt; i++) {
+                    struct sockaddr_dl sdl = {};
+                    sdl.sdl_family = AF_LINK;
+                    sdl.sdl_index = (u_short)n4[i].ifindex;
+                    sdl.sdl_type = IFT_ETHER;
+                    sdl.sdl_alen = 6U;
+                    memcpy(sdl.sdl_data, n4[i].mac, 6U);
+                    sdl.sdl_len = (u_char)(offsetof(struct sockaddr_dl, sdl_data) + 6U);
+                    size_t sdl_sz = rt_roundup(sdl.sdl_len);
+                    size_t need = sizeof(struct rt_msghdr) + sin_sz + sdl_sz;
+                    if (off + need > RT_BUF_CAP) {
+                        break;
+                    }
+                    struct rt_msghdr rtm = {};
+                    rtm.rtm_msglen = (u_short)need;
+                    rtm.rtm_version = RTM_VERSION;
+                    rtm.rtm_type = RTM_GET;
+                    rtm.rtm_index = (u_short)n4[i].ifindex;
+                    rtm.rtm_flags = RTF_UP | RTF_HOST | RTF_LLDATA;
+                    rtm.rtm_addrs = RTA_DST | RTA_GATEWAY;
+                    memcpy(buf + off, &rtm, sizeof(rtm));
+                    off += sizeof(rtm);
 
-    struct sockaddr_in addr4 = {};
-    addr4.sin_len = sizeof(addr4);
-    addr4.sin_family = AF_INET;
-    addr4.sin_addr.s_addr = lo.addr4;
+                    struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET };
+                    dst.sin_addr.s_addr = n4[i].ip;
+                    memcpy(buf + off, &dst, sizeof(dst));
+                    off += sin_sz;
 
+                    memcpy(buf + off, &sdl, sdl.sdl_len);
+                    off += sdl_sz;
+                }
+                mb_kfree(n4, MB_NET_MAX_NEIGH * sizeof(*n4), alignof(mb_neigh4_info_t));
+            }
+        }
+        if (af == 0 || af == AF_INET6) {
+            mb_neigh6_info_t *n6 =
+                (mb_neigh6_info_t *)mb_kmalloc(MB_NET_MAX_NEIGH * sizeof(*n6),
+                                               alignof(mb_neigh6_info_t));
+            if (n6 != nullptr) {
+                size_t cnt = mb_net_neigh6_list(ns, n6, MB_NET_MAX_NEIGH);
+                size_t sin6_sz = rt_roundup(sizeof(struct sockaddr_in6));
+                for (size_t i = 0U; i < cnt; i++) {
+                    struct sockaddr_dl sdl = {};
+                    sdl.sdl_family = AF_LINK;
+                    sdl.sdl_index = (u_short)n6[i].ifindex;
+                    sdl.sdl_type = IFT_ETHER;
+                    sdl.sdl_alen = 6U;
+                    memcpy(sdl.sdl_data, n6[i].mac, 6U);
+                    sdl.sdl_len = (u_char)(offsetof(struct sockaddr_dl, sdl_data) + 6U);
+                    size_t sdl_sz = rt_roundup(sdl.sdl_len);
+                    size_t need = sizeof(struct rt_msghdr) + sin6_sz + sdl_sz;
+                    if (off + need > RT_BUF_CAP) {
+                        break;
+                    }
+                    struct rt_msghdr rtm = {};
+                    rtm.rtm_msglen = (u_short)need;
+                    rtm.rtm_version = RTM_VERSION;
+                    rtm.rtm_type = RTM_GET;
+                    rtm.rtm_index = (u_short)n6[i].ifindex;
+                    rtm.rtm_flags = RTF_UP | RTF_HOST | RTF_LLDATA;
+                    rtm.rtm_addrs = RTA_DST | RTA_GATEWAY;
+                    memcpy(buf + off, &rtm, sizeof(rtm));
+                    off += sizeof(rtm);
+
+                    struct sockaddr_in6 dst = { .sin6_len = sizeof(dst), .sin6_family = AF_INET6 };
+                    memcpy(&dst.sin6_addr, n6[i].ip, 16U);
+                    memcpy(buf + off, &dst, sizeof(dst));
+                    off += sin6_sz;
+
+                    memcpy(buf + off, &sdl, sdl.sdl_len);
+                    off += sdl_sz;
+                }
+                mb_kfree(n6, MB_NET_MAX_NEIGH * sizeof(*n6), alignof(mb_neigh6_info_t));
+            }
+        }
+        mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, buf, off);
+        mb_kfree(buf, RT_BUF_CAP, 16U);
+        return err;
+    }
+
+    if (op != NET_RT_IFLIST && op != NET_RT_IFLISTL) {
+        mb_kfree(buf, RT_BUF_CAP, 16U);
+        return sysctl_out_bytes(oldp, oldlenp, nullptr, 0U);
+    }
+
+    mb_iface_info_t *ifs =
+        (mb_iface_info_t *)mb_kmalloc(MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+    if (ifs == nullptr) {
+        mb_kfree(buf, RT_BUF_CAP, 16U);
+        return MB_ENOMEM;
+    }
+    size_t nifs = mb_net_list_ifaces(ns, ifs, MB_NET_MAX_IFACES);
     size_t sin_sz = rt_roundup(sizeof(struct sockaddr_in));
-    if (op == NET_RT_IFLISTL) {
-        struct ifa_msghdrl ifaml = {};
-        ifaml.ifam_msglen = (u_short)(sizeof(ifaml) + 2U * sin_sz);
-        ifaml.ifam_version = RTM_VERSION;
-        ifaml.ifam_type = RTM_NEWADDR;
-        ifaml.ifam_addrs = RTA_NETMASK | RTA_IFA;
-        ifaml.ifam_flags = 0;
-        ifaml.ifam_index = (u_short)lo.index;
-        ifaml.ifam_len = (u_short)sizeof(ifaml);
-        ifaml.ifam_data_off = (u_short)offsetof(struct ifa_msghdrl, ifam_data);
-        ifaml.ifam_data.ifi_datalen = (u_char)sizeof(struct if_data);
-        memcpy(buf + off, &ifaml, sizeof(ifaml));
-        off += sizeof(ifaml);
-    } else {
-        struct ifa_msghdr ifam = {};
-        ifam.ifam_msglen = (u_short)(sizeof(ifam) + 2U * sin_sz);
-        ifam.ifam_version = RTM_VERSION;
-        ifam.ifam_type = RTM_NEWADDR;
-        ifam.ifam_addrs = RTA_NETMASK | RTA_IFA;
-        ifam.ifam_flags = 0;
-        ifam.ifam_index = (u_short)lo.index;
-        memcpy(buf + off, &ifam, sizeof(ifam));
-        off += sizeof(ifam);
-    }
-    memcpy(buf + off, &mask4, sizeof(mask4));
-    off += sin_sz;
-    memcpy(buf + off, &addr4, sizeof(addr4));
-    off += sin_sz;
+    size_t sin6_sz = rt_roundup(sizeof(struct sockaddr_in6));
 
+    for (size_t i = 0U; i < nifs; i++) {
+        const mb_iface_info_t *inf = &ifs[i];
+        size_t nlen = strnlen(inf->name, 15U);
+        size_t alen = (inf->kind == MB_IF_ETHERNET) ? 6U : 0U;
+        struct sockaddr_dl sdl = {};
+        sdl.sdl_family = AF_LINK;
+        sdl.sdl_index = (u_short)inf->index;
+        sdl.sdl_type = (inf->kind == MB_IF_LOOPBACK) ? IFT_LOOP : IFT_ETHER;
+        sdl.sdl_nlen = (u_char)nlen;
+        sdl.sdl_alen = (u_char)alen;
+        memcpy(sdl.sdl_data, inf->name, nlen);
+        if (alen > 0U) {
+            memcpy(sdl.sdl_data + nlen, inf->mac, alen);
+        }
+        sdl.sdl_len = (u_char)(offsetof(struct sockaddr_dl, sdl_data) + nlen + alen);
+        size_t sdl_sz = rt_roundup(sdl.sdl_len);
+
+        size_t ifm_hdr_sz = (op == NET_RT_IFLISTL) ? sizeof(struct if_msghdrl)
+                                                   : sizeof(struct if_msghdr);
+        if (off + ifm_hdr_sz + sdl_sz > RT_BUF_CAP) {
+            break;
+        }
+        if (op == NET_RT_IFLISTL) {
+            struct if_msghdrl ifml = {};
+            ifml.ifm_msglen = (u_short)(sizeof(ifml) + sdl_sz);
+            ifml.ifm_version = RTM_VERSION;
+            ifml.ifm_type = RTM_IFINFO;
+            ifml.ifm_addrs = RTA_IFP;
+            ifml.ifm_flags = (int)inf->flags;
+            ifml.ifm_index = (u_short)inf->index;
+            ifml.ifm_len = (u_short)sizeof(ifml);
+            ifml.ifm_data_off = (u_short)offsetof(struct if_msghdrl, ifm_data);
+            ifml.ifm_data.ifi_type = sdl.sdl_type;
+            ifml.ifm_data.ifi_datalen = (u_char)sizeof(struct if_data);
+            ifml.ifm_data.ifi_mtu = inf->mtu;
+            ifml.ifm_data.ifi_link_state = inf->link_up ? LINK_STATE_UP : LINK_STATE_DOWN;
+            ifml.ifm_data.ifi_ipackets = inf->ipackets;
+            ifml.ifm_data.ifi_opackets = inf->opackets;
+            ifml.ifm_data.ifi_ibytes = inf->ibytes;
+            ifml.ifm_data.ifi_obytes = inf->obytes;
+            memcpy(buf + off, &ifml, sizeof(ifml));
+            off += sizeof(ifml);
+        } else {
+            struct if_msghdr ifm = {};
+            ifm.ifm_msglen = (u_short)(sizeof(ifm) + sdl_sz);
+            ifm.ifm_version = RTM_VERSION;
+            ifm.ifm_type = RTM_IFINFO;
+            ifm.ifm_addrs = RTA_IFP;
+            ifm.ifm_flags = (int)inf->flags;
+            ifm.ifm_index = (u_short)inf->index;
+            ifm.ifm_data.ifi_type = sdl.sdl_type;
+            ifm.ifm_data.ifi_mtu = inf->mtu;
+            ifm.ifm_data.ifi_link_state = inf->link_up ? LINK_STATE_UP : LINK_STATE_DOWN;
+            ifm.ifm_data.ifi_ipackets = inf->ipackets;
+            ifm.ifm_data.ifi_opackets = inf->opackets;
+            ifm.ifm_data.ifi_ibytes = inf->ibytes;
+            ifm.ifm_data.ifi_obytes = inf->obytes;
+            memcpy(buf + off, &ifm, sizeof(ifm));
+            off += sizeof(ifm);
+        }
+        memcpy(buf + off, &sdl, sdl.sdl_len);
+        off += sdl_sz;
+
+        /* Emit IPv4 addresses. */
+        if (af == 0 || af == AF_INET) {
+            size_t ifa_hdr_sz = (op == NET_RT_IFLISTL) ? sizeof(struct ifa_msghdrl)
+                                                       : sizeof(struct ifa_msghdr);
+            for (size_t a = 0U; a < inf->n_addr4; a++) {
+                bool has_brd = (inf->kind == MB_IF_ETHERNET && inf->addr4[a].broadcast != 0U);
+                size_t addrs_sz = (has_brd ? 3U : 2U) * sin_sz;
+                if (off + ifa_hdr_sz + addrs_sz > RT_BUF_CAP) {
+                    break;
+                }
+                int addrs_mask = RTA_NETMASK | RTA_IFA | (has_brd ? RTA_BRD : 0);
+                if (op == NET_RT_IFLISTL) {
+                    struct ifa_msghdrl ifaml = {};
+                    ifaml.ifam_msglen = (u_short)(sizeof(ifaml) + addrs_sz);
+                    ifaml.ifam_version = RTM_VERSION;
+                    ifaml.ifam_type = RTM_NEWADDR;
+                    ifaml.ifam_addrs = addrs_mask;
+                    ifaml.ifam_index = (u_short)inf->index;
+                    ifaml.ifam_len = (u_short)sizeof(ifaml);
+                    ifaml.ifam_data_off = (u_short)offsetof(struct ifa_msghdrl, ifam_data);
+                    ifaml.ifam_data.ifi_datalen = (u_char)sizeof(struct if_data);
+                    memcpy(buf + off, &ifaml, sizeof(ifaml));
+                    off += sizeof(ifaml);
+                } else {
+                    struct ifa_msghdr ifam = {};
+                    ifam.ifam_msglen = (u_short)(sizeof(ifam) + addrs_sz);
+                    ifam.ifam_version = RTM_VERSION;
+                    ifam.ifam_type = RTM_NEWADDR;
+                    ifam.ifam_addrs = addrs_mask;
+                    ifam.ifam_index = (u_short)inf->index;
+                    memcpy(buf + off, &ifam, sizeof(ifam));
+                    off += sizeof(ifam);
+                }
+                struct sockaddr_in m4 = { .sin_len = sizeof(m4), .sin_family = AF_INET };
+                m4.sin_addr.s_addr = inf->addr4[a].mask;
+                memcpy(buf + off, &m4, sizeof(m4));
+                off += sin_sz;
+
+                struct sockaddr_in a4 = { .sin_len = sizeof(a4), .sin_family = AF_INET };
+                a4.sin_addr.s_addr = inf->addr4[a].addr;
+                memcpy(buf + off, &a4, sizeof(a4));
+                off += sin_sz;
+
+                if (has_brd) {
+                    struct sockaddr_in b4 = { .sin_len = sizeof(b4), .sin_family = AF_INET };
+                    b4.sin_addr.s_addr = inf->addr4[a].broadcast;
+                    memcpy(buf + off, &b4, sizeof(b4));
+                    off += sin_sz;
+                }
+            }
+        }
+
+        /* Emit IPv6 addresses. */
+        if (af == 0 || af == AF_INET6) {
+            size_t ifa_hdr_sz = (op == NET_RT_IFLISTL) ? sizeof(struct ifa_msghdrl)
+                                                       : sizeof(struct ifa_msghdr);
+            for (size_t a = 0U; a < inf->n_addr6; a++) {
+                if (off + ifa_hdr_sz + 2U * sin6_sz > RT_BUF_CAP) {
+                    break;
+                }
+                if (op == NET_RT_IFLISTL) {
+                    struct ifa_msghdrl ifaml = {};
+                    ifaml.ifam_msglen = (u_short)(sizeof(ifaml) + 2U * sin6_sz);
+                    ifaml.ifam_version = RTM_VERSION;
+                    ifaml.ifam_type = RTM_NEWADDR;
+                    ifaml.ifam_addrs = RTA_NETMASK | RTA_IFA;
+                    ifaml.ifam_index = (u_short)inf->index;
+                    ifaml.ifam_len = (u_short)sizeof(ifaml);
+                    ifaml.ifam_data_off = (u_short)offsetof(struct ifa_msghdrl, ifam_data);
+                    ifaml.ifam_data.ifi_datalen = (u_char)sizeof(struct if_data);
+                    memcpy(buf + off, &ifaml, sizeof(ifaml));
+                    off += sizeof(ifaml);
+                } else {
+                    struct ifa_msghdr ifam = {};
+                    ifam.ifam_msglen = (u_short)(sizeof(ifam) + 2U * sin6_sz);
+                    ifam.ifam_version = RTM_VERSION;
+                    ifam.ifam_type = RTM_NEWADDR;
+                    ifam.ifam_addrs = RTA_NETMASK | RTA_IFA;
+                    ifam.ifam_index = (u_short)inf->index;
+                    memcpy(buf + off, &ifam, sizeof(ifam));
+                    off += sizeof(ifam);
+                }
+                struct sockaddr_in6 m6 = { .sin6_len = sizeof(m6), .sin6_family = AF_INET6 };
+                fill_ipv6_mask(inf->addr6[a].prefix_len, &m6.sin6_addr);
+                memcpy(buf + off, &m6, sizeof(m6));
+                off += sin6_sz;
+
+                struct sockaddr_in6 a6 = { .sin6_len = sizeof(a6), .sin6_family = AF_INET6 };
+                memcpy(&a6.sin6_addr, inf->addr6[a].addr, 16U);
+                if (inf->addr6[a].addr[0] == 0xfeU && (inf->addr6[a].addr[1] & 0xc0U) == 0x80U) {
+                    a6.sin6_addr.s6_addr[2] = (uint8_t)((inf->index >> 8) & 0xffU);
+                    a6.sin6_addr.s6_addr[3] = (uint8_t)(inf->index & 0xffU);
+                }
+                memcpy(buf + off, &a6, sizeof(a6));
+                off += sin6_sz;
+            }
+        }
+    }
+
+    mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
     mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, buf, off);
-    mb_kfree(buf, 1024U, 16U);
+    mb_kfree(buf, RT_BUF_CAP, 16U);
     return err;
 }
 
@@ -1585,17 +2007,31 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         if (oid[1] == PF_LINK && oidlen >= 5U && oid[2] == NETLINK_GENERIC) {
             if (oid[3] == IFMIB_SYSTEM && oid[4] == IFMIB_IFCOUNT) {
-                return sysctl_out_i32(oldp, oldlenp, 1);
+                mb_iface_info_t *ifs =
+                    (mb_iface_info_t *)mb_kmalloc(MB_NET_MAX_IFACES * sizeof(*ifs),
+                                                  alignof(mb_iface_info_t));
+                if (ifs == nullptr) {
+                    return MB_ENOMEM;
+                }
+                size_t n = mb_net_list_ifaces(mb_netstack_default(), ifs, MB_NET_MAX_IFACES);
+                mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+                return sysctl_out_i32(oldp, oldlenp, (int32_t)n);
             }
-            if (oid[3] == IFMIB_IFDATA && oid[4] == 1) {
-                mb_lo0_info_t lo = {};
-                mb_lo0_get_info(&lo);
+            if (oid[3] == IFMIB_IFDATA && oid[4] >= 1) {
+                mb_iface_info_t inf = {};
+                if (!mb_net_get_iface_by_index(mb_netstack_default(), (uint32_t)oid[4], &inf)) {
+                    return MB_ENOENT;
+                }
                 struct ifmibdata imd = {};
-                memcpy(imd.ifmd_name, "lo0", 4U);
-                imd.ifmd_flags = (int)lo.flags;
-                imd.ifmd_data.ifi_type = IFT_LOOP;
-                imd.ifmd_data.ifi_mtu = lo.mtu;
-                imd.ifmd_data.ifi_link_state = LINK_STATE_UP;
+                memcpy(imd.ifmd_name, inf.name, sizeof(imd.ifmd_name));
+                imd.ifmd_flags = (int)inf.flags;
+                imd.ifmd_data.ifi_type = (inf.kind == MB_IF_LOOPBACK) ? IFT_LOOP : IFT_ETHER;
+                imd.ifmd_data.ifi_mtu = inf.mtu;
+                imd.ifmd_data.ifi_link_state = inf.link_up ? LINK_STATE_UP : LINK_STATE_DOWN;
+                imd.ifmd_data.ifi_ipackets = inf.ipackets;
+                imd.ifmd_data.ifi_opackets = inf.opackets;
+                imd.ifmd_data.ifi_ibytes = inf.ibytes;
+                imd.ifmd_data.ifi_obytes = inf.obytes;
                 return sysctl_out_bytes(oldp, oldlenp, &imd, sizeof(imd));
             }
             return MB_ENOENT;
@@ -1615,6 +2051,30 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         if (oid[1] == 9084) {
             return sysctl_unix_pcblist(MB_SOCK_SEQPACKET, oldp, oldlenp);
         }
+        if (oid[1] == 9085) {
+            return sysctl_inet_pcblist(MB_IPPROTO_TCP, oldp, oldlenp);
+        }
+        if (oid[1] == 9086) {
+            return sysctl_inet_pcblist(MB_IPPROTO_UDP, oldp, oldlenp);
+        }
+        if (oid[1] == 9087) {
+            mb_netstack_t *ns = mb_netstack_default();
+            const char *cur_cc = mb_net_get_default_tcp_cc(ns);
+            mb_errno_t oerr = sysctl_out_str(oldp, oldlenp, cur_cc);
+            if (newp != 0ULL && newlen > 0U && newlen < 16U) {
+                char alg[16] = {};
+                mb_errno_t err = arch_copyin(newp, alg, newlen);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                alg[newlen] = '\0';
+                return mb_net_set_default_tcp_cc(ns, alg);
+            }
+            return oerr;
+        }
+        if (oid[1] == 9088) {
+            return sysctl_out_str(oldp, oldlenp, "cubic newreno");
+        }
         return MB_ENOENT;
     }
 
@@ -1628,6 +2088,22 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             }
             uint32_t rem = 999U;
             err = mb_pci_force_unbind_blk((uint32_t)unit, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            return sysctl_out_i32(oldp, oldlenp, (int32_t)rem);
+        }
+        return sysctl_out_i32(oldp, oldlenp, 0);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9008) { /* debug.mb.force_unbind_net */
+        int32_t trigger = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &trigger, sizeof(trigger));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            uint32_t rem = 999U;
+            err = mb_net_force_unbind_nic(mb_netstack_default(), &rem);
             if (mb_is_err(err)) {
                 return err;
             }

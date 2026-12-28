@@ -285,7 +285,10 @@ static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len
         *out_total = 0U;
         return MB_OK;
     }
-    size_t bsz = (len < 4096U) ? len : 4096U;
+    size_t max_bsz =
+        (f->kind == MB_FILE_BPF || f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_PIPE) ? 65536U
+                                                                                         : 4096U;
+    size_t bsz = (len < max_bsz) ? len : max_bsz;
     uint8_t *kbuf = (uint8_t *)mb_kmalloc(bsz, 64U);
     if (kbuf == nullptr) {
         return MB_ENOMEM;
@@ -310,7 +313,8 @@ static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len
             break;
         }
         total += got;
-        if (f->kind == MB_FILE_TTY || f->kind == MB_FILE_PIPE || got < chunk) {
+        if (f->kind == MB_FILE_TTY || f->kind == MB_FILE_PIPE || f->kind == MB_FILE_SOCKET ||
+            f->kind == MB_FILE_BPF || got < chunk) {
             break;
         }
     }
@@ -326,7 +330,10 @@ static mb_errno_t do_write_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t le
         *out_total = 0U;
         return MB_OK;
     }
-    size_t bsz = (len < 4096U) ? len : 4096U;
+    size_t max_bsz =
+        (f->kind == MB_FILE_BPF || f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_PIPE) ? 65536U
+                                                                                         : 4096U;
+    size_t bsz = (len < max_bsz) ? len : max_bsz;
     uint8_t *kbuf = (uint8_t *)mb_kmalloc(bsz, 64U);
     if (kbuf == nullptr) {
         return MB_ENOMEM;
@@ -422,6 +429,14 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         mb_errno_t serr = MB_OK;
         if (mb_sys_socket_ioctl(f, req, arg_ua, &serr)) {
             return serr;
+        }
+        return MB_ENOTTY;
+    }
+
+    if (f->kind == MB_FILE_BPF) {
+        mb_errno_t berr = MB_OK;
+        if (mb_sys_bpf_ioctl(f, req, arg_ua, &berr)) {
+            return berr;
         }
         return MB_ENOTTY;
     }
@@ -725,20 +740,29 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
                 continue;
             }
             uint16_t ev = 0U;
-            if ((pfds[i].events & POLLIN) != 0) {
+            if ((pfds[i].events & (POLLIN | POLLRDNORM)) != 0) {
                 ev |= MB_POLLIN;
             }
-            if ((pfds[i].events & POLLOUT) != 0) {
+            if ((pfds[i].events & (POLLOUT | POLLWRNORM)) != 0) {
                 ev |= MB_POLLOUT;
+            }
+            if ((pfds[i].events & POLLRDHUP) != 0) {
+                ev |= MB_POLLRDHUP;
             }
             uint16_t rv = mb_file_poll(f, ev);
             mb_file_release(f);
             short frv = 0;
             if ((rv & MB_POLLIN) != 0U) {
-                frv |= POLLIN;
+                frv |= (short)(pfds[i].events & (POLLIN | POLLRDNORM));
+                if (frv == 0) {
+                    frv |= POLLIN;
+                }
             }
             if ((rv & MB_POLLOUT) != 0U) {
-                frv |= POLLOUT;
+                frv |= (short)(pfds[i].events & (POLLOUT | POLLWRNORM));
+            }
+            if ((rv & MB_POLLRDHUP) != 0U && (pfds[i].events & POLLRDHUP) != 0) {
+                frv |= POLLRDHUP;
             }
             if ((rv & MB_POLLERR) != 0U) {
                 frv |= POLLERR;
@@ -1023,6 +1047,53 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         size_t total = 0U;
+        if (num == SYS_writev && (f->kind == MB_FILE_BPF || f->kind == MB_FILE_SOCKET)) {
+            /* Packet-oriented descriptors (BPF, sockets) must write all iovecs as one frame! */
+            struct iovec *iovs =
+                (struct iovec *)mb_kmalloc((size_t)(iovcnt > 0 ? iovcnt : 1) * sizeof(struct iovec),
+                                           alignof(struct iovec));
+            if (iovs == nullptr) {
+                mb_file_release(f);
+                *out_err = MB_ENOMEM;
+                return true;
+            }
+            size_t sum = 0U;
+            if (iovcnt > 0) {
+                err = arch_copyin(iov_ua, iovs, (size_t)iovcnt * sizeof(struct iovec));
+                for (int i = 0; mb_is_ok(err) && i < iovcnt; i++) {
+                    sum += iovs[i].iov_len;
+                }
+            }
+            if (mb_is_ok(err) && sum > 0U) {
+                if (sum > 65536U) {
+                    err = MB_EMSGSIZE;
+                } else {
+                    uint8_t *gbuf = (uint8_t *)mb_kmalloc(sum, 64U);
+                    if (gbuf == nullptr) {
+                        err = MB_ENOMEM;
+                    } else {
+                        size_t pos = 0U;
+                        for (int i = 0; mb_is_ok(err) && i < iovcnt; i++) {
+                            if (iovs[i].iov_len > 0U) {
+                                err = arch_copyin((uint64_t)(uintptr_t)iovs[i].iov_base, gbuf + pos,
+                                                  iovs[i].iov_len);
+                                pos += iovs[i].iov_len;
+                            }
+                        }
+                        if (mb_is_ok(err)) {
+                            err = mb_file_write(f, gbuf, sum, &total, false, 0ULL, ctx);
+                        }
+                        mb_kfree(gbuf, sum, 64U);
+                    }
+                }
+            }
+            mb_kfree(iovs, (size_t)(iovcnt > 0 ? iovcnt : 1) * sizeof(struct iovec),
+                     alignof(struct iovec));
+            mb_file_release(f);
+            *out_err = err;
+            ret->r0 = total;
+            return true;
+        }
         for (int i = 0; i < iovcnt; i++) {
             struct iovec iov = {};
             err = arch_copyin(iov_ua + (uint64_t)i * sizeof(iov), &iov, sizeof(iov));

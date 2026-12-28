@@ -153,10 +153,14 @@ void mb_proc_on_user_exception(const mb_trap_info_t *MB_NONNULL info,
         sig = MB_SIGSEGV;
         break;
     }
-    mb_logf("user fault pid=%d (%s) kind=%u w=%u x=%u pc=0x%llx addr=0x%llx -> sig=%d\n",
+    uint64_t usp = arch_tf_sp(tf);
+    uint64_t uret = 0ULL;
+    (void)arch_copyin(usp, &uret, sizeof(uret));
+    mb_logf("user fault pid=%d (%s) kind=%u w=%u x=%u pc=0x%llx addr=0x%llx sp=0x%llx ret=0x%llx -> sig=%d\n",
             (int)p->pid, p->comm, (unsigned int)info->kind, info->is_write ? 1U : 0U,
             info->is_exec ? 1U : 0U, (unsigned long long)info->pc,
-            (unsigned long long)info->fault_addr, sig);
+            (unsigned long long)info->fault_addr, (unsigned long long)usp,
+            (unsigned long long)uret, sig);
     mb_proc_post_signal(p, sig);
 }
 

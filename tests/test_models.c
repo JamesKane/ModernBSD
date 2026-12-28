@@ -1823,6 +1823,296 @@ static bool run_unix_scm_gc_model(bool bug) {
     return ok;
 }
 
+/* =========================================================================
+ * Model 16: M5 Single-owner mb_packet_t handoff (MB_TAKE move discipline)
+ * ========================================================================= */
+
+static bool g_m16_bug = false;
+
+typedef struct {
+    uint32_t w_owner;    /* 0=freed, 1=rx_prod, 2=queue, 3=tx_cons */
+    uint32_t w_freed;    /* free count (must never exceed 1) */
+    uint32_t w_uaf;
+    uint32_t w_lock;
+} m16_pkt_t;
+
+static void m16_init(chk_engine_t *eng, void *raw) {
+    m16_pkt_t *c = (m16_pkt_t *)raw;
+    c->w_owner = chk_word_alloc(eng, 1ULL);
+    c->w_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+}
+
+static void m16_lock(chk_engine_t *eng, m16_pkt_t *c) {
+    uint64_t exp = 0ULL;
+    while (!chk_word_cas(eng, c->w_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+        exp = 0ULL;
+        chk_block(eng);
+    }
+}
+
+static void m16_unlock(chk_engine_t *eng, m16_pkt_t *c) {
+    chk_word_store(eng, c->w_lock, 0ULL, CHK_MO_RELEASE);
+    chk_unblock_all(eng);
+}
+
+static void m16_rx_prod(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m16_pkt_t *c = (m16_pkt_t *)raw;
+    bool local_owned = true;
+    /* Move packet to shared queue via MB_TAKE semantics. */
+    m16_lock(eng, c);
+    chk_word_store(eng, c->w_owner, 2ULL, CHK_MO_RELEASE);
+    if (!g_m16_bug) {
+        local_owned = false; /* MB_TAKE clears producer's handle */
+    }
+    m16_unlock(eng, c);
+    chk_yield(eng);
+    if (local_owned) {
+        /* Planted bug: producer forgot MB_TAKE and double-frees on error path. */
+        if (chk_word_load(eng, c->w_owner, CHK_MO_ACQUIRE) == 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+        (void)chk_word_fetch_add(eng, c->w_freed, 1ULL, CHK_MO_ACQ_REL);
+    }
+}
+
+static void m16_tx_cons(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m16_pkt_t *c = (m16_pkt_t *)raw;
+    for (;;) {
+        m16_lock(eng, c);
+        if (chk_word_load(eng, c->w_owner, CHK_MO_ACQUIRE) == 2ULL) {
+            chk_word_store(eng, c->w_owner, 3ULL, CHK_MO_RELEASE);
+            m16_unlock(eng, c);
+            chk_yield(eng);
+            chk_word_store(eng, c->w_owner, 0ULL, CHK_MO_RELEASE);
+            (void)chk_word_fetch_add(eng, c->w_freed, 1ULL, CHK_MO_ACQ_REL);
+            return;
+        }
+        m16_unlock(eng, c);
+        chk_block(eng);
+    }
+}
+
+static void m16_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m16_pkt_t *c = (m16_pkt_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_freed) <= 1ULL, "packet double-free detected");
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL, "packet use-after-handoff detected");
+    if (at_end) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_freed) == 1ULL, "packet leaked at end");
+    }
+}
+
+static bool run_net_packet_model(bool bug) {
+    g_m16_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "rx_prod", .fn = m16_rx_prod, .cpu = 0U, .is_irq = false },
+        { .name = "tx_cons", .fn = m16_tx_cons, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "net-packet-ownership",
+        .state_size = sizeof(m16_pkt_t),
+        .init_fn = m16_init,
+        .invariant_fn = m16_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 50U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "net-packet failure: %s\n", rep.failure_msg);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Model 17: M5 Epoch-protected route table replacement vs lock-free lookup
+ * ========================================================================= */
+
+static bool g_m17_bug = false;
+
+typedef struct {
+    uint32_t w_active_gen; /* 0 = table A, 1 = table B */
+    uint32_t w_in_epoch;   /* reader inside epoch */
+    uint32_t w_tblA_freed;
+    uint32_t w_uaf;
+} m17_route_t;
+
+static void m17_init(chk_engine_t *eng, void *raw) {
+    m17_route_t *c = (m17_route_t *)raw;
+    c->w_active_gen = chk_word_alloc(eng, 0ULL);
+    c->w_in_epoch = chk_word_alloc(eng, 0ULL);
+    c->w_tblA_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m17_reader(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m17_route_t *c = (m17_route_t *)raw;
+    chk_word_store(eng, c->w_in_epoch, 1ULL, CHK_MO_SEQ_CST);
+    uint64_t g = chk_word_load(eng, c->w_active_gen, CHK_MO_ACQUIRE);
+    chk_yield(eng);
+    if (g == 0ULL && chk_word_load(eng, c->w_tblA_freed, CHK_MO_ACQUIRE) != 0ULL) {
+        chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, c->w_in_epoch, 0ULL, CHK_MO_RELEASE);
+    chk_unblock_all(eng);
+}
+
+static void m17_updater(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m17_route_t *c = (m17_route_t *)raw;
+    /* Publish new route snapshot B, then wait for epoch quiescent state before freeing A. */
+    chk_word_store(eng, c->w_active_gen, 1ULL, CHK_MO_SEQ_CST);
+    if (!g_m17_bug) {
+        while (chk_word_load(eng, c->w_in_epoch, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, c->w_tblA_freed, 1ULL, CHK_MO_RELEASE);
+}
+
+static void m17_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m17_route_t *c = (m17_route_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "route table A freed while epoch reader still active");
+}
+
+static bool run_net_route_epoch_model(bool bug) {
+    g_m17_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "reader", .fn = m17_reader, .cpu = 0U, .is_irq = false },
+        { .name = "updater", .fn = m17_updater, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "net-route-epoch-replace",
+        .state_size = sizeof(m17_route_t),
+        .init_fn = m17_init,
+        .invariant_fn = m17_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "net-route failure: %s\n", rep.failure_msg);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Model 18: M5 TCP PCB gate-and-drain teardown vs concurrent RX & timer
+ * ========================================================================= */
+
+static bool g_m18_bug = false;
+
+typedef struct {
+    uint32_t w_closing;
+    uint32_t w_active_users;
+    uint32_t w_freed;
+    uint32_t w_uaf;
+    uint32_t w_lock;
+} m18_tcp_t;
+
+static void m18_init(chk_engine_t *eng, void *raw) {
+    m18_tcp_t *c = (m18_tcp_t *)raw;
+    c->w_closing = chk_word_alloc(eng, 0ULL);
+    c->w_active_users = chk_word_alloc(eng, 0ULL);
+    c->w_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+}
+
+static void m18_lock(chk_engine_t *eng, m18_tcp_t *c) {
+    uint64_t exp = 0ULL;
+    while (!chk_word_cas(eng, c->w_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+        exp = 0ULL;
+        chk_block(eng);
+    }
+}
+
+static void m18_unlock(chk_engine_t *eng, m18_tcp_t *c) {
+    chk_word_store(eng, c->w_lock, 0ULL, CHK_MO_RELEASE);
+    chk_unblock_all(eng);
+}
+
+static void m18_rx_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m18_tcp_t *c = (m18_tcp_t *)raw;
+    m18_lock(eng, c);
+    if (chk_word_load(eng, c->w_closing, CHK_MO_ACQUIRE) != 0ULL) {
+        m18_unlock(eng, c);
+        return;
+    }
+    (void)chk_word_fetch_add(eng, c->w_active_users, 1ULL, CHK_MO_ACQ_REL);
+    m18_unlock(eng, c);
+
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_freed, CHK_MO_ACQUIRE) != 0ULL) {
+        chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    (void)chk_word_fetch_add(eng, c->w_active_users, (uint64_t)-1LL, CHK_MO_ACQ_REL);
+    chk_unblock_all(eng);
+}
+
+static void m18_close_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m18_tcp_t *c = (m18_tcp_t *)raw;
+    m18_lock(eng, c);
+    chk_word_store(eng, c->w_closing, 1ULL, CHK_MO_RELEASE);
+    m18_unlock(eng, c);
+
+    if (!g_m18_bug) {
+        while (chk_word_load(eng, c->w_active_users, CHK_MO_ACQUIRE) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, c->w_freed, 1ULL, CHK_MO_RELEASE);
+}
+
+static void m18_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m18_tcp_t *c = (m18_tcp_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL, "TCP PCB freed while RX still active");
+}
+
+static bool run_net_tcp_teardown_model(bool bug) {
+    g_m18_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "rx_input", .fn = m18_rx_actor, .cpu = 0U, .is_irq = false },
+        { .name = "so_close", .fn = m18_close_actor, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "net-tcp-teardown-gate",
+        .state_size = sizeof(m18_tcp_t),
+        .init_fn = m18_init,
+        .invariant_fn = m18_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 50U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "net-tcp-teardown failure: %s\n", rep.failure_msg);
+    }
+    return ok;
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -1887,6 +2177,18 @@ int main(void) {
     must(run_unix_scm_gc_model(false), "clean SCM_RIGHTS GC must pass");
     must(!run_unix_scm_gc_model(true), "planted bug: missing transitive reachability mark must be caught");
 
-    printf("test_models: 15 kernel models passed, 18/18 planted bugs caught by check/\n");
+    /* 16. M5 Single-owner mb_packet_t MB_TAKE move discipline */
+    must(run_net_packet_model(false), "clean packet ownership must pass");
+    must(!run_net_packet_model(true), "planted bug: missing MB_TAKE double-free must be caught");
+
+    /* 17. M5 Epoch-protected route snapshot replacement vs lock-free lookup */
+    must(run_net_route_epoch_model(false), "clean route epoch replace must pass");
+    must(!run_net_route_epoch_model(true), "planted bug: premature route free must be caught");
+
+    /* 18. M5 TCP PCB gate-and-drain teardown vs concurrent RX */
+    must(run_net_tcp_teardown_model(false), "clean tcp teardown gate must pass");
+    must(!run_net_tcp_teardown_model(true), "planted bug: PCB free before RX drain must be caught");
+
+    printf("test_models: 18 kernel models passed, 21/21 planted bugs caught by check/\n");
     return 0;
 }

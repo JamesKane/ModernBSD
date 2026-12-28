@@ -15,7 +15,7 @@ NEEDS_BUILD=0
 if [ ! -x "$BIN" ]; then
     NEEDS_BUILD=1
 else
-    for f in tools/mb/*.c tools/mb/*.h; do
+    for f in tools/mb/*.c tools/mb/*.h lib/src/netparse.c lib/src/tcp.c lib/include/lib/*.h; do
         if [ "$f" -nt "$BIN" ]; then
             NEEDS_BUILD=1
             break
@@ -24,7 +24,8 @@ else
 fi
 
 if [ "$NEEDS_BUILD" -eq 1 ]; then
-    clang -std=c23 -O2 -Ifoundation/include -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef \
-        -Wstrict-prototypes -Wmissing-prototypes tools/mb/*.c -o "$BIN"
+    clang -std=c23 -O2 -Ifoundation/include -Ifoundation/generated -Ilib/include -Wall -Wextra -Werror \
+        -Wswitch-enum -Wshadow -Wundef -Wstrict-prototypes -Wmissing-prototypes \
+        tools/mb/*.c lib/src/netparse.c lib/src/tcp.c -o "$BIN"
 fi
 exec "$BIN" "$@"

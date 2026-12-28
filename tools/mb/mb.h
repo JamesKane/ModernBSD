@@ -64,6 +64,16 @@ bool freebsd_ensure_oracle(mb_isa_t isa, freebsd_paths_t *out);
 bool freebsd_check_source(char *rev_out, size_t rev_sz);
 
 /* qemu.c */
+bool prepare_edk2_flash(mb_isa_t isa, const char *work_dir, char *code_out, size_t code_sz,
+                        char *vars_out, size_t vars_sz);
+bool make_oracle_disk(mb_isa_t isa, const freebsd_paths_t *fb, const char *work_dir,
+                      const char *runner_path, const char *script_path,
+                      const char *extra_loader_conf, const char *free_space,
+                      const char *extra_manifest_lines, char *disk_out, size_t disk_sz);
+bool wait_for_substr(int fd, char *buf, size_t *len, size_t cap, const char *needle,
+                     size_t search_from, int timeout_sec);
+void write_all_fd(int fd, const char *s, size_t n);
+const char *freebsd_clang_target(mb_isa_t isa);
 int cmd_boot(int argc, char **argv);
 int cmd_oracle(int argc, char **argv);
 int cmd_compare(int argc, char **argv);
@@ -71,6 +81,9 @@ int cmd_interactive(int argc, char **argv);
 int cmd_disktest(int argc, char **argv);
 int cmd_multiuser(int argc, char **argv);
 int cmd_measure(int argc, char **argv);
+
+/* net_harness.c */
+int cmd_nettest(int argc, char **argv);
 
 /* abi.c */
 int cmd_abi(int argc, char **argv);

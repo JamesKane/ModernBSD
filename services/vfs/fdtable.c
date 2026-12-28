@@ -12,6 +12,7 @@
 #include <services/event.h>
 #include <services/ipc.h>
 #include <services/net.h>
+#include <services/netstack.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
@@ -113,6 +114,21 @@ mb_file_t *MB_NULLABLE mb_file_alloc_shm(mb_shm_obj_t *MB_NONNULL shm, uint32_t 
     return f;
 }
 
+mb_file_t *MB_NULLABLE mb_file_alloc_bpf(mb_bpf_desc_t *MB_NONNULL bpf, mb_vnode_t *MB_NULLABLE vp,
+                                         uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_BPF, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_bpf_retain(bpf);
+    f->bpf = bpf;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags) {
     mb_file_t *f = file_alloc_common(MB_FILE_PROCDESC, open_flags);
@@ -172,6 +188,12 @@ void mb_file_release(mb_file_t *MB_NONNULL f) {
             f->shm = nullptr;
         }
         break;
+    case MB_FILE_BPF:
+        if (f->bpf != nullptr) {
+            mb_bpf_release(f->bpf);
+            f->bpf = nullptr;
+        }
+        break;
     case MB_FILE_PROCDESC:
         if (!f->procdesc_daemon && f->procdesc_pid > 1 && g_procdesc_close_cb != nullptr) {
             g_procdesc_close_cb(f->procdesc_pid);
@@ -212,6 +234,9 @@ mb_errno_t mb_file_read(mb_file_t *MB_NONNULL f, void *MB_NONNULL buf, size_t le
     if (f->kind == MB_FILE_SOCKET && f->socket != nullptr) {
         return mb_sock_recv(f->socket, buf, len, nullptr, nullptr, 0U, nullptr, nullptr, 0U,
                             nonblock, out_read, ctx);
+    }
+    if (f->kind == MB_FILE_BPF && f->bpf != nullptr) {
+        return mb_bpf_read(f->bpf, buf, len, nonblock, out_read, ctx);
     }
     if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
         uint64_t pos = offset;
@@ -280,6 +305,9 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
         return mb_sock_send(f->socket, buf, len, nullptr, nullptr, 0U, &cr, 0U, nonblock,
                             out_written, ctx);
     }
+    if (f->kind == MB_FILE_BPF && f->bpf != nullptr) {
+        return mb_bpf_write(f->bpf, buf, len, out_written);
+    }
     if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
         uint64_t pos = offset;
         if (!use_offset) {
@@ -343,7 +371,7 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
                          uint64_t *MB_NONNULL out_pos) {
     if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY || f->kind == MB_FILE_PTY_MASTER ||
         f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY ||
-        f->kind == MB_FILE_PROCDESC) {
+        f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_BPF) {
         return MB_ESPIPE;
     }
     uint64_t base = 0ULL;
@@ -417,7 +445,8 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
         out->ino = (uint64_t)(uintptr_t)f->shm;
         return MB_OK;
     }
-    if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC) {
+    if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC ||
+        f->kind == MB_FILE_BPF) {
         out->vtype = MB_VCHR;
         out->mode = 0600U;
         out->nlink = 1U;
@@ -448,6 +477,8 @@ uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events) {
         return (f->pipe != nullptr) ? mb_pipe_poll(f->pipe, f->pipe_is_writer, events) : 0U;
     case MB_FILE_SOCKET:
         return (f->socket != nullptr) ? mb_sock_poll(f->socket, events) : 0U;
+    case MB_FILE_BPF:
+        return (f->bpf != nullptr) ? mb_bpf_poll(f->bpf, events) : 0U;
     case MB_FILE_INOTIFY:
         return (f->inotify != nullptr) ? mb_inotify_poll(f->inotify, events) : 0U;
     case MB_FILE_KQUEUE:

@@ -188,6 +188,21 @@ static mb_cap_rights_t freebsd_cap_to_mb(const cap_rights_t *MB_NONNULL cr) {
     if ((r0 & CAP_FLOCK) == CAP_FLOCK) {
         nr |= MB_CAP_FLOCK;
     }
+    if ((r0 & CAP_GETPEERNAME) == CAP_GETPEERNAME) {
+        nr |= MB_CAP_GETPEERNAME;
+    }
+    if ((r0 & CAP_GETSOCKNAME) == CAP_GETSOCKNAME) {
+        nr |= MB_CAP_GETSOCKNAME;
+    }
+    if ((r0 & CAP_GETSOCKOPT) == CAP_GETSOCKOPT) {
+        nr |= MB_CAP_GETSOCKOPT;
+    }
+    if ((r0 & CAP_SETSOCKOPT) == CAP_SETSOCKOPT) {
+        nr |= MB_CAP_SETSOCKOPT;
+    }
+    if ((r0 & CAP_SHUTDOWN) == CAP_SHUTDOWN) {
+        nr |= MB_CAP_SHUTDOWN;
+    }
     if ((r1 & CAP_IOCTL) == CAP_IOCTL) {
         nr |= MB_CAP_IOCTL;
     }
@@ -278,6 +293,21 @@ static void mb_cap_to_freebsd(mb_cap_rights_t r, cap_rights_t *MB_NONNULL cr) {
     }
     if ((r & MB_CAP_FLOCK) != 0ULL) {
         cr->cr_rights[0] |= CAP_FLOCK;
+    }
+    if ((r & MB_CAP_GETPEERNAME) != 0ULL) {
+        cr->cr_rights[0] |= CAP_GETPEERNAME;
+    }
+    if ((r & MB_CAP_GETSOCKNAME) != 0ULL) {
+        cr->cr_rights[0] |= CAP_GETSOCKNAME;
+    }
+    if ((r & MB_CAP_GETSOCKOPT) != 0ULL) {
+        cr->cr_rights[0] |= CAP_GETSOCKOPT;
+    }
+    if ((r & MB_CAP_SETSOCKOPT) != 0ULL) {
+        cr->cr_rights[0] |= CAP_SETSOCKOPT;
+    }
+    if ((r & MB_CAP_SHUTDOWN) != 0ULL) {
+        cr->cr_rights[0] |= CAP_SHUTDOWN;
     }
     if ((r & MB_CAP_IOCTL) != 0ULL) {
         cr->cr_rights[1] |= CAP_IOCTL;

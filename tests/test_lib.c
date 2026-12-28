@@ -13,7 +13,9 @@
 #include <lib/lease.h>
 #include <lib/maps.h>
 #include <lib/msdos.h>
+#include <lib/netparse.h>
 #include <lib/signals.h>
+#include <lib/tcp.h>
 #include <lib/ufs.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -521,6 +523,271 @@ static void test_msdos(void) {
           "8.3 format");
 }
 
+/* ---- 10. lib/netparse & BPF VM tests ---- */
+
+static void test_netparse(void) {
+    /* Ethernet + VLAN round-trip */
+    mb_eth_hdr_t eh = {
+        .dst = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
+        .src = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 },
+        .ethertype = MB_ETHERTYPE_IPV4,
+        .has_vlan = true,
+        .vlan_tci = 100U,
+    };
+    uint8_t buf[128] = {};
+    size_t elen = 0U;
+    check(mb_is_ok(mb_write_eth(buf, sizeof(buf), &eh, &elen)) && elen == 18U, "write eth+vlan");
+    mb_eth_hdr_t eh2 = {};
+    mb_span_t pay = {};
+    check(mb_is_ok(mb_parse_eth((mb_span_t){ buf, elen + 4U }, &eh2, &pay)) && eh2.has_vlan &&
+              eh2.vlan_tci == 100U && eh2.ethertype == MB_ETHERTYPE_IPV4 && pay.len == 4U,
+          "parse eth+vlan");
+
+    /* ARP round-trip */
+    mb_arp_pkt_t arp = {
+        .oper = MB_ARP_OP_REQUEST,
+        .sha = { 0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc },
+        .spa = 0x0f02000aU, /* 10.0.2.15 */
+        .tpa = 0x0202000aU, /* 10.0.2.2 */
+    };
+    size_t alen = 0U;
+    check(mb_is_ok(mb_write_arp(buf, sizeof(buf), &arp, &alen)) && alen == 28U, "write arp");
+    mb_arp_pkt_t arp2 = {};
+    check(mb_is_ok(mb_parse_arp((mb_span_t){ buf, alen }, &arp2)) && arp2.oper == MB_ARP_OP_REQUEST &&
+              arp2.spa == arp.spa && arp2.tpa == arp.tpa,
+          "parse arp");
+
+    /* IPv4 + UDP4 round-trip + checksum */
+    uint8_t ubuf[64] = {};
+    size_t ulen = 0U;
+    check(mb_is_ok(mb_write_udp4(ubuf, sizeof(ubuf), 0x0f02000aU, 0x0202000aU, 68U, 67U, "DHCP",
+                                 4U, &ulen)) &&
+              ulen == 12U,
+          "write udp4");
+    mb_ipv4_hdr_t ip4 = {
+        .total_len = (uint16_t)(20U + ulen),
+        .id = 0x1234U,
+        .ttl = 64U,
+        .proto = MB_IPPROTO_UDP,
+        .src = 0x0f02000aU,
+        .dst = 0x0202000aU,
+    };
+    size_t ilen = 0U;
+    check(mb_is_ok(mb_write_ipv4(buf, sizeof(buf), &ip4, &ilen)) && ilen == 20U, "write ipv4");
+    memcpy(buf + ilen, ubuf, ulen);
+    mb_ipv4_hdr_t ip4_out = {};
+    mb_span_t ip_pay = {};
+    check(mb_is_ok(mb_parse_ipv4((mb_span_t){ buf, ilen + ulen }, true, &ip4_out, &ip_pay)) &&
+              ip4_out.proto == MB_IPPROTO_UDP && ip_pay.len == ulen,
+          "parse ipv4 verified");
+    mb_udp_hdr_t uh = {};
+    mb_span_t u_pay = {};
+    check(mb_is_ok(mb_parse_udp(ip_pay, &uh, &u_pay)) && uh.src_port == 68U && uh.dst_port == 67U &&
+              u_pay.len == 4U && memcmp(u_pay.ptr, "DHCP", 4U) == 0,
+          "parse udp4");
+    check(mb_inet_pseudo4_cksum(ip4_out.src, ip4_out.dst, MB_IPPROTO_UDP, ip_pay.ptr, ip_pay.len) ==
+              0U,
+          "udp4 checksum valid");
+
+    /* IPv6 + TCP options round-trip */
+    mb_tcp_hdr_t th = {
+        .src_port = 50000U,
+        .dst_port = 80U,
+        .seq = 0x11223344U,
+        .ack = 0x55667788U,
+        .flags = MB_TCP_SYN | MB_TCP_ACK,
+        .window = 4096U,
+        .has_mss = true,
+        .mss = 1440U,
+        .has_wscale = true,
+        .wscale = 6U,
+        .sack_permitted = true,
+        .has_ts = true,
+        .ts_val = 1000U,
+        .ts_ecr = 900U,
+    };
+    size_t tlen = 0U;
+    check(mb_is_ok(mb_write_tcp_hdr(buf, sizeof(buf), &th, &tlen)) && tlen >= 40U, "write tcp opts");
+    mb_tcp_hdr_t th2 = {};
+    mb_span_t tpay = {};
+    check(mb_is_ok(mb_parse_tcp((mb_span_t){ buf, tlen }, &th2, &tpay)) && th2.has_mss &&
+              th2.mss == 1440U && th2.has_wscale && th2.wscale == 6U && th2.sack_permitted &&
+              th2.has_ts && th2.ts_val == 1000U && th2.ts_ecr == 900U,
+          "parse tcp opts");
+
+    /* Classic BPF filter: accept Ethernet IPv4 (ethertype 0x0800) only */
+    mb_bpf_insn_t prog[] = {
+        { .code = 0x28U, .jt = 0U, .jf = 0U, .k = 12U },      /* LDH [12] */
+        { .code = 0x15U, .jt = 0U, .jf = 1U, .k = 0x0800U },  /* JEQ #0x0800, +0, +1 */
+        { .code = 0x06U, .jt = 0U, .jf = 0U, .k = 65535U },   /* RET #65535 */
+        { .code = 0x06U, .jt = 0U, .jf = 0U, .k = 0U },       /* RET #0 */
+    };
+    check(mb_bpf_validate(prog, MB_ARRAY_LEN(prog)), "bpf validate good");
+    uint8_t ipv4_frame[20] = {};
+    ipv4_frame[12] = 0x08U;
+    ipv4_frame[13] = 0x00U;
+    uint8_t arp_frame[20] = {};
+    arp_frame[12] = 0x08U;
+    arp_frame[13] = 0x06U;
+    check(mb_bpf_eval(prog, MB_ARRAY_LEN(prog), (mb_span_t){ ipv4_frame, sizeof(ipv4_frame) },
+                      20U) == 65535U,
+          "bpf accepts ipv4");
+    check(mb_bpf_eval(prog, MB_ARRAY_LEN(prog), (mb_span_t){ arp_frame, sizeof(arp_frame) },
+                      20U) == 0U,
+          "bpf rejects arp");
+    /* Reject out-of-bounds jump & divide-by-zero */
+    mb_bpf_insn_t bad_bpf[] = { { .code = 0x34U, .k = 0U }, { .code = 0x06U, .k = 0U } };
+    check(!mb_bpf_validate(bad_bpf, MB_ARRAY_LEN(bad_bpf)), "bpf rejects div-by-zero");
+}
+
+/* ---- 11. lib/tcp RFC 9293 + NewReno & CUBIC under loss & reordering ---- */
+
+typedef struct {
+    bool used;
+    bool to_server;
+    uint64_t deliver_ms;
+    mb_tcp_hdr_t hdr;
+    uint16_t len;
+    uint8_t data[1500];
+} sim_pkt_t;
+
+typedef struct {
+    sim_pkt_t q[128];
+    uint64_t now_ms;
+    uint32_t rng;
+    uint32_t drop_pct;
+    uint32_t reorder_pct;
+    bool dir_to_server;
+    uint32_t dropped;
+    uint32_t reordered;
+} sim_wire_t;
+
+static uint32_t sim_rand(sim_wire_t *w) {
+    w->rng = w->rng * 1664525U + 1013904223U;
+    return (w->rng >> 16) & 0x7fffU;
+}
+
+static void sim_emit(void *ctx, const mb_tcp_hdr_t *hdr, const uint8_t *payload, size_t len) {
+    sim_wire_t *w = (sim_wire_t *)ctx;
+    if (w->drop_pct > 0U && (sim_rand(w) % 100U) < w->drop_pct) {
+        w->dropped++;
+        return;
+    }
+    uint64_t delay = 5ULL;
+    if (w->reorder_pct > 0U && (sim_rand(w) % 100U) < w->reorder_pct) {
+        delay = 35ULL;
+        w->reordered++;
+    }
+    for (size_t i = 0U; i < MB_ARRAY_LEN(w->q); i++) {
+        if (!w->q[i].used) {
+            w->q[i].used = true;
+            w->q[i].to_server = w->dir_to_server;
+            w->q[i].deliver_ms = w->now_ms + delay;
+            w->q[i].hdr = *hdr;
+            w->q[i].len = (uint16_t)len;
+            if (payload != nullptr && len > 0U) {
+                memcpy(w->q[i].data, payload, len);
+            }
+            return;
+        }
+    }
+}
+
+static void run_tcp_sim(const mb_tcp_cc_ops_t *cc_ops, uint32_t drop_pct, uint32_t reorder_pct,
+                        const char *label) {
+    mb_tcp_conn_t *cli = calloc(1U, sizeof(mb_tcp_conn_t));
+    mb_tcp_conn_t *srv = calloc(1U, sizeof(mb_tcp_conn_t));
+    sim_wire_t *w = calloc(1U, sizeof(sim_wire_t));
+    check(cli != nullptr && srv != nullptr && w != nullptr, "tcp sim alloc");
+
+    mb_tcp_init(cli, 40000U, 80U, 0x10000000U, 1460U, cc_ops);
+    mb_tcp_init(srv, 80U, 40000U, 0x20000000U, 1460U, cc_ops);
+    srv->state = MB_TCP_LISTEN;
+    w->rng = 0x12345678U ^ (drop_pct * 7919U);
+    w->drop_pct = drop_pct;
+    w->reorder_pct = reorder_pct;
+
+    w->dir_to_server = true;
+    mb_tcp_connect(cli, 10ULL, sim_emit, w);
+
+    const size_t total = 131072U;
+    uint8_t *tx_buf = malloc(total);
+    uint8_t *rx_buf = calloc(1U, total);
+    check(tx_buf != nullptr && rx_buf != nullptr, "tcp payload alloc");
+    for (size_t i = 0U; i < total; i++) {
+        tx_buf[i] = (uint8_t)((i * 31U + 17U) & 0xffU);
+    }
+
+    size_t sent = 0U;
+    size_t recvd = 0U;
+    bool cli_closed = false;
+    bool srv_closed = false;
+
+    for (uint64_t t = 10ULL; t < 180000ULL; t += 10ULL) {
+        w->now_ms = t;
+        /* Deliver ready packets */
+        for (size_t i = 0U; i < MB_ARRAY_LEN(w->q); i++) {
+            if (w->q[i].used && w->q[i].deliver_ms <= t) {
+                sim_pkt_t pkt = w->q[i];
+                w->q[i].used = false;
+                if (pkt.to_server) {
+                    w->dir_to_server = false;
+                    if (srv->state == MB_TCP_LISTEN && (pkt.hdr.flags & MB_TCP_SYN) != 0U) {
+                        mb_tcp_accept_syn(srv, &pkt.hdr, t, sim_emit, w);
+                    } else {
+                        mb_tcp_input(srv, &pkt.hdr, (mb_span_t){ pkt.data, pkt.len }, t, sim_emit,
+                                     w);
+                    }
+                } else {
+                    w->dir_to_server = true;
+                    mb_tcp_input(cli, &pkt.hdr, (mb_span_t){ pkt.data, pkt.len }, t, sim_emit, w);
+                }
+            }
+        }
+        /* Pump send/recv */
+        if (cli->state == MB_TCP_ESTABLISHED && sent < total) {
+            w->dir_to_server = true;
+            sent += mb_tcp_send(cli, tx_buf + sent, total - sent, t, sim_emit, w);
+        } else if (cli->state == MB_TCP_ESTABLISHED && sent == total && !cli_closed) {
+            w->dir_to_server = true;
+            mb_tcp_shutdown_wr(cli, t, sim_emit, w);
+            cli_closed = true;
+        }
+        if (recvd < total) {
+            w->dir_to_server = false;
+            recvd += mb_tcp_recv(srv, rx_buf + recvd, total - recvd, false, t, sim_emit, w);
+        }
+        if (mb_tcp_can_recv_eof(srv) && !srv_closed) {
+            w->dir_to_server = false;
+            mb_tcp_shutdown_wr(srv, t, sim_emit, w);
+            srv_closed = true;
+        }
+        w->dir_to_server = true;
+        mb_tcp_tick(cli, t, sim_emit, w);
+        w->dir_to_server = false;
+        mb_tcp_tick(srv, t, sim_emit, w);
+
+        if (recvd == total && mb_tcp_is_closed(cli) && mb_tcp_is_closed(srv)) {
+            break;
+        }
+    }
+
+    check(sent == total && recvd == total && memcmp(tx_buf, rx_buf, total) == 0, label);
+    check(mb_tcp_is_closed(cli) && mb_tcp_is_closed(srv), "tcp clean close");
+    free(tx_buf);
+    free(rx_buf);
+    free(cli);
+    free(srv);
+    free(w);
+}
+
+static void test_tcp(void) {
+    run_tcp_sim(&mb_tcp_cc_newreno, 0U, 0U, "tcp newreno lossless 128KiB");
+    run_tcp_sim(&mb_tcp_cc_cubic, 0U, 0U, "tcp cubic lossless 128KiB");
+    run_tcp_sim(&mb_tcp_cc_newreno, 5U, 5U, "tcp newreno 5% loss + 5% reorder");
+    run_tcp_sim(&mb_tcp_cc_cubic, 5U, 5U, "tcp cubic 5% loss + 5% reorder");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -531,6 +798,8 @@ int main(void) {
     test_geom();
     test_ufs();
     test_msdos();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos passed\n");
+    test_netparse();
+    test_tcp();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp passed\n");
     return 0;
 }

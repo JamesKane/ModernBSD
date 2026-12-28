@@ -152,6 +152,8 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/geom.c"
   "${PROJECT_SOURCE_DIR}/lib/src/ufs.c"
   "${PROJECT_SOURCE_DIR}/lib/src/msdos.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/netparse.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/tcp.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE

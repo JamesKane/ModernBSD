@@ -212,6 +212,9 @@ static mb_errno_t do_ppoll(mb_proc_t *MB_NONNULL p, uint64_t fds_ua, uint32_t nf
             if ((pfds[i].events & (POLLOUT | POLLWRNORM)) != 0) {
                 want |= MB_POLLOUT;
             }
+            if ((pfds[i].events & POLLRDHUP) != 0) {
+                want |= MB_POLLRDHUP;
+            }
             uint16_t rev = mb_file_poll(f, want);
             mb_file_release(f);
             short out_ev = 0;
@@ -223,6 +226,9 @@ static mb_errno_t do_ppoll(mb_proc_t *MB_NONNULL p, uint64_t fds_ua, uint32_t nf
             }
             if ((rev & MB_POLLOUT) != 0U) {
                 out_ev |= (short)(pfds[i].events & (POLLOUT | POLLWRNORM));
+            }
+            if ((rev & MB_POLLRDHUP) != 0U && (pfds[i].events & POLLRDHUP) != 0) {
+                out_ev |= POLLRDHUP;
             }
             if ((rev & MB_POLLHUP) != 0U) {
                 out_ev |= POLLHUP;

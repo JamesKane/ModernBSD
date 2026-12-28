@@ -9,6 +9,7 @@
 
 #include <core/lease.h>
 #include <drivers/block.h>
+#include <drivers/net.h>
 #include <drivers/pci.h>
 #include <mb/log.h>
 #include <mb/mem.h>
@@ -263,6 +264,8 @@ mb_errno_t mb_pci_init(mb_paddr_t ecam_pa, uint64_t ecam_size) {
                 (void)mb_virtio_blk_attach(pd);
             } else if (vid == 0x1af4U && (did == 0x1005U || did == 0x1044U)) {
                 (void)mb_virtio_rng_attach(pd);
+            } else if (vid == 0x1af4U && (did == 0x1000U || did == 0x1041U)) {
+                (void)mb_virtio_net_attach(pd);
             }
 
             if (func == 0U && (hdr & 0x80U) == 0U) {

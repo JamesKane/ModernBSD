@@ -8,6 +8,7 @@
 #include <core/epoch.h>
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/netstack.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
@@ -541,7 +542,16 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
     }
 
     mb_file_t *f = nullptr;
-    if (vp->vtype == MB_VCHR && vp->ops->get_tty != nullptr) {
+    if (vp->vtype == MB_VCHR && vp->ops->is_bpf != nullptr && vp->ops->is_bpf(vp)) {
+        mb_bpf_desc_t *bpf = nullptr;
+        mb_errno_t berr = mb_bpf_open(mb_netstack_default(), &bpf);
+        if (mb_is_err(berr) || bpf == nullptr) {
+            mb_vnode_release(vp);
+            return mb_is_err(berr) ? berr : MB_ENOMEM;
+        }
+        f = mb_file_alloc_bpf(bpf, vp, flags);
+        mb_bpf_release(bpf);
+    } else if (vp->vtype == MB_VCHR && vp->ops->get_tty != nullptr) {
         mb_tty_t *tty = vp->ops->get_tty(vp);
         if (tty != nullptr) {
             f = mb_file_alloc_tty(tty, vp, flags);

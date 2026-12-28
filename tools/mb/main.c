@@ -85,6 +85,7 @@ static void print_help(void) {
            "  ./mb interactive [isa...]        Run interactive typed session over QEMU serial\n"
            "  ./mb disktest [isa...]           Run M3 UFS2/msdosfs/fsck_ffs/power-cut/unbind/fuzz suite\n"
            "  ./mb multiuser [isa...]          Boot stock FreeBSD to login:, inspect, run tests & fsck\n"
+           "  ./mb nettest [isa...]            Run M5 dhclient/pkg mirror, dual-VM loss/reorder TCP & net tests\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
            "  ./mb abi [--check]               Import verbatim FreeBSD ABI headers & generate C23 files\n"
            "  ./mb dump <file>                 Decode a ModernBSD structured crash dump (charter D8)\n"
@@ -125,6 +126,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "multiuser") == 0) {
         return cmd_multiuser(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "nettest") == 0) {
+        return cmd_nettest(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "measure") == 0) {
         return cmd_measure(argc - 2, argv + 2);
