@@ -76,6 +76,39 @@ typedef struct {
     uint32_t id;
 } mb_lease_id_t;
 
+/* CPU set supporting up to 256 CPUs. */
+constexpr uint32_t MB_MAX_CPUS = 256U;
+constexpr uint32_t MB_CPU_NONE = UINT32_MAX;
+
+typedef struct {
+    uint64_t words[4];
+} mb_cpu_set_t;
+
+static inline void mb_cpuset_zero(mb_cpu_set_t *MB_NONNULL s) {
+    for (size_t i = 0; i < 4U; i++) {
+        s->words[i] = 0ULL;
+    }
+}
+
+static inline void mb_cpuset_set(mb_cpu_set_t *MB_NONNULL s, uint32_t cpu) {
+    if (cpu < MB_MAX_CPUS) {
+        s->words[cpu / 64U] |= 1ULL << (cpu % 64U);
+    }
+}
+
+static inline void mb_cpuset_clear(mb_cpu_set_t *MB_NONNULL s, uint32_t cpu) {
+    if (cpu < MB_MAX_CPUS) {
+        s->words[cpu / 64U] &= ~(1ULL << (cpu % 64U));
+    }
+}
+
+static inline bool mb_cpuset_has(const mb_cpu_set_t *MB_NONNULL s, uint32_t cpu) {
+    if (cpu >= MB_MAX_CPUS) {
+        return false;
+    }
+    return (s->words[cpu / 64U] & (1ULL << (cpu % 64U))) != 0ULL;
+}
+
 /* Type-safe 32-bit flag wrapper generator (prevents mixing unrelated flag words). */
 #define MB_DEFINE_FLAGS32(name)                                                                    \
     typedef struct {                                                                               \
@@ -99,6 +132,16 @@ typedef struct {
 typedef struct MB_CAPABILITY("sleepable_context") {
     uint8_t _opaque;
 } mb_sleepable_t;
+
+static inline void mb_sleepable_acquire(mb_sleepable_t *MB_NONNULL ctx)
+    MB_ACQUIRE(ctx) MB_NO_THREAD_SAFETY_ANALYSIS {
+    (void)ctx;
+}
+
+static inline void mb_sleepable_release(mb_sleepable_t *MB_NONNULL ctx)
+    MB_RELEASE(ctx) MB_NO_THREAD_SAFETY_ANALYSIS {
+    (void)ctx;
+}
 
 typedef struct MB_CAPABILITY("irq_context") {
     uint8_t _opaque;

@@ -105,7 +105,9 @@ stop:
 
 .section .bss.boot, "aw", @nobits
 .balign 4096
+.globl riscv_boot_tables
 boot_tables:
+riscv_boot_tables:
     .skip TABLES_SIZE
 
 .balign 32768

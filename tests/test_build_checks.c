@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <mb/dump_format.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,6 +147,62 @@ static void test_link_check_rejects_softfloat_and_libc(const char *repo, const c
     assert(run_expect_fail(cmd));
 }
 
+static void test_crash_dump_reader(const char *repo, const char *tmp) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/dump-test", tmp);
+    char cmd[PATH_MAX * 3];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s'", dir, dir);
+    assert(run_expect_ok(cmd));
+
+    char good_path[PATH_MAX], bad_path[PATH_MAX];
+    snprintf(good_path, sizeof(good_path), "%s/good.dmp", dir);
+    snprintf(bad_path, sizeof(bad_path), "%s/bad.dmp", dir);
+
+    mb_dump_hdr_t hdr = {};
+    memcpy(hdr.magic, MB_DUMP_MAGIC, 8U);
+    hdr.version = MB_DUMP_VERSION;
+    memcpy(hdr.isa, "amd64", 6U);
+    hdr.panic_cpu = 2U;
+    hdr.online_cpus = 4U;
+    hdr.ticks = 12345678ULL;
+    hdr.pc = 0xffffffff80201234ULL;
+    hdr.sp = 0xfffff00000017ff0ULL;
+    hdr.fp = 0xfffff00000017fd0ULL;
+    memcpy(hdr.reason, "unit-test crash dump", 21U);
+    hdr.bt_count = 2U;
+    hdr.bt[0] = 0xffffffff80201234ULL;
+    hdr.bt[1] = 0xffffffff80201000ULL;
+    hdr.thread_count = 1U;
+    hdr.threads[0].tid = 100001U;
+    hdr.threads[0].cpu_id = 2U;
+    hdr.threads[0].state = 2U;
+    hdr.threads[0].priority = 128U;
+    hdr.threads[0].base_priority = 128U;
+    memcpy(hdr.threads[0].name, "worker0", 8U);
+    const char *log = "ModernBSD test log tail\n";
+    hdr.log_offset = (uint32_t)sizeof(hdr);
+    hdr.log_len = (uint32_t)strlen(log);
+    hdr.total_size = hdr.log_offset + hdr.log_len;
+
+    FILE *f = fopen(good_path, "wb");
+    assert(f != nullptr);
+    assert(fwrite(&hdr, 1U, sizeof(hdr), f) == sizeof(hdr));
+    assert(fwrite(log, 1U, strlen(log), f) == strlen(log));
+    assert(fclose(f) == 0);
+
+    snprintf(cmd, sizeof(cmd), "'%s/build/tools/mb' dump '%s' >/dev/null 2>&1", repo, good_path);
+    assert(run_expect_ok(cmd));
+
+    /* Corrupt magic must be rejected cleanly */
+    hdr.magic[0] = 'X';
+    f = fopen(bad_path, "wb");
+    assert(f != nullptr);
+    assert(fwrite(&hdr, 1U, sizeof(hdr), f) == sizeof(hdr));
+    assert(fclose(f) == 0);
+    snprintf(cmd, sizeof(cmd), "'%s/build/tools/mb' dump '%s' >/dev/null 2>&1", repo, bad_path);
+    assert(run_expect_fail(cmd));
+}
+
 int main(void) {
     const char *repo = MB_REPO_ROOT;
     char tmp[PATH_MAX];
@@ -154,7 +211,8 @@ int main(void) {
     test_upward_layer_dep_rejected(repo, tmp);
     test_source_checks_reject_violations(repo, tmp);
     test_link_check_rejects_softfloat_and_libc(repo, tmp);
+    test_crash_dump_reader(repo, tmp);
 
-    printf("test_build_checks: ALL NEGATIVE VIOLATIONS REJECTED OK\n");
+    printf("test_build_checks: ALL NEGATIVE VIOLATIONS REJECTED & DUMP READER OK\n");
     return 0;
 }

@@ -84,6 +84,7 @@ static void print_help(void) {
            "  ./mb compare [script] [isa]      Compare script output against stock FreeBSD oracle\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
            "  ./mb abi [--check]               Import verbatim FreeBSD ABI headers & generate C23 files\n"
+           "  ./mb dump <file>                 Decode a ModernBSD structured crash dump (charter D8)\n"
            "  ./mb test                        Run checks, probes, and host ASan/UBSan tests\n"
            "  ./mb clean                       Remove build directory\n"
            "  ./mb help                        Show this help\n");
@@ -118,6 +119,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "abi") == 0) {
         return cmd_abi(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "dump") == 0) {
+        return cmd_dump(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "test") == 0) {
         return cmd_test();

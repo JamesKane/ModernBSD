@@ -46,6 +46,17 @@ void mb_platform_log_write(const char *MB_NONNULL buf, size_t len) {
     abort();
 }
 
+void mb_platform_lock_check_acquire(uint8_t rank) {
+    (void)rank;
+}
+
+void mb_platform_lock_check_release(uint8_t rank) {
+    (void)rank;
+}
+
+void mb_platform_post_irq_enable(void) {
+}
+
 MB_DEFINE_FLAGS32(test_prot)
 constexpr test_prot_t TEST_PROT_R = { .bits = 1U << 0 };
 constexpr test_prot_t TEST_PROT_W = { .bits = 1U << 1 };

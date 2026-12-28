@@ -21,7 +21,7 @@ void mb_platform_cpu_relax(void) {
     arch_cpu_relax();
 }
 
-void mb_platform_log_write(const char *MB_NONNULL buf, size_t len) {
+__attribute__((weak)) void mb_platform_log_write(const char *MB_NONNULL buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
         if (buf[i] == '\n') {
             arch_early_putc('\r');
@@ -30,11 +30,42 @@ void mb_platform_log_write(const char *MB_NONNULL buf, size_t len) {
     }
 }
 
-[[noreturn]] void mb_platform_panic(const char *MB_NONNULL msg) {
+__attribute__((weak)) [[noreturn]] void mb_platform_panic(const char *MB_NONNULL msg) {
     arch_early_puts("PANIC: ");
     arch_early_puts(msg);
     arch_early_puts("\nMB_BOOT_FAIL\n");
     arch_halt_forever();
+}
+
+__attribute__((weak)) void mb_platform_lock_check_acquire(uint8_t rank) {
+    (void)rank;
+}
+
+__attribute__((weak)) void mb_platform_lock_check_release(uint8_t rank) {
+    (void)rank;
+}
+
+__attribute__((weak)) void mb_platform_post_irq_enable(void) {
+}
+
+#if defined(__aarch64__)
+static uint64_t g_arm64_early_uart_va = 0x09000000ULL;
+#endif
+
+void arch_early_console_set_va(uint64_t mmio_va) {
+#if defined(__aarch64__)
+    g_arm64_early_uart_va = mmio_va;
+#else
+    (void)mmio_va;
+#endif
+}
+
+uint64_t arch_early_console_phys(void) {
+#if defined(__aarch64__)
+    return 0x09000000ULL;
+#else
+    return 0ULL;
+#endif
 }
 
 void arch_early_putc(uint8_t byte) {
@@ -47,8 +78,8 @@ void arch_early_putc(uint8_t byte) {
     /* Sound: COM1 THR port 0x3f8 transmits one byte once LSR bit 5 (THRE) is set. */
     __asm__ volatile("outb %0, %1" : : "a"(byte), "Nd"((uint16_t)0x3f8));
 #elif defined(__aarch64__)
-    /* Sound: QEMU virt PL011 UART MMIO base 0x09000000 is identity-mapped in start.S. */
-    volatile uint32_t *uart = MB_RAW_PTR_FROM_ADDR(volatile uint32_t *, 0x09000000ULL);
+    /* Sound: QEMU virt PL011 UART MMIO base (identity-mapped early, remapped after table switch). */
+    volatile uint32_t *uart = MB_RAW_PTR_FROM_ADDR(volatile uint32_t *, g_arm64_early_uart_va);
     while ((uart[0x18U / 4U] & 0x20U) != 0U) {
     }
     uart[0] = byte;

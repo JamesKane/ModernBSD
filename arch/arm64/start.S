@@ -13,7 +13,8 @@
 #define HCR_VHE        ((1 << 40) | (1 << 41) | (1 << 34) | (1 << 31) | (1 << 27))
 #define MAIR_NORMAL    0
 #define MAIR_DEVICE    1
-#define MAIR_VALUE     ((0xffUL << (MAIR_NORMAL * 8)) | (0x00UL << (MAIR_DEVICE * 8)))
+#define MAIR_WC        2
+#define MAIR_VALUE     ((0xffUL << (MAIR_NORMAL * 8)) | (0x00UL << (MAIR_DEVICE * 8)) | (0x44UL << (MAIR_WC * 8)))
 #define TCR_VALUE      (16 | (1 << 8) | (1 << 10) | (3 << 12) | (16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30))
 
 #define PTE_TABLE      3
@@ -92,6 +93,12 @@ _start:
     str x8, [x7, x9, lsl #3]
     add x7, x6, #USER_L2
     mov x11, #PTE_NORMAL_BLK
+    ubfx x9, x4, #21, #9
+    and x8, x4, #~0x1fffff
+    orr x8, x8, x11
+    str x8, [x7, x9, lsl #3]
+    /* Also identity-map the 2 MiB block containing arm64_start_page for arch_table_switch. */
+    adrp x4, arm64_start_page
     ubfx x9, x4, #21, #9
     and x8, x4, #~0x1fffff
     orr x8, x8, x11
@@ -178,7 +185,9 @@ arm64_early_vectors:
 
 .section .bss.boot, "aw", %nobits
 .balign 4096
+.globl arm64_boot_tables
 boot_tables:
+arm64_boot_tables:
     .skip TABLES_SIZE
 
 .balign 32768

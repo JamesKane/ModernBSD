@@ -16,3 +16,7 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 |---|---|---|
 | M0 | [`abi-import`](abi-import.md) | Accepted & implemented (2026-12-27) |
 | M0 | [`foundation`](foundation.md) | Accepted & implemented (2026-12-27) |
+| M1 | [`kernel-layout`](kernel-layout.md) | Accepted & implemented (2026-12-27) |
+| M1 | [`kernel-memory`](kernel-memory.md) | Accepted & implemented (2026-12-27) |
+| M1 | [`threads`](threads.md) | Accepted & implemented (2026-12-27) |
+| M1 | [`machine-graph`](machine-graph.md) | Accepted & implemented (2026-12-27) |

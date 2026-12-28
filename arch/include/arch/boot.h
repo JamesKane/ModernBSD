@@ -20,6 +20,8 @@ void arch_early_putc(uint8_t byte);
 void arch_early_puts(const char *MB_NONNULL s);
 void arch_early_put_hex(uint64_t val);
 void arch_early_put_dec(uint64_t val);
+void arch_early_console_set_va(uint64_t mmio_va);
+uint64_t arch_early_console_phys(void);
 
 /* Architecture name string ("amd64", "arm64", "riscv64"). */
 const char *MB_NONNULL arch_isa_name(void);

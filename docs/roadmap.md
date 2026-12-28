@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-27.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M1 (Core kernel). M0 (Foundations) completed on 2026-12-27: all exit tests pass on `amd64`, `arm64`, and `riscv64` in QEMU (`loader.efi` boots ModernBSD, prints parsed `mb_boot_info_t`, and passes in-kernel foundation & ABI padding self-tests; stock FreeBSD oracle passes `tests/oracle/shell.sh` on all 3 ISAs; 387 FreeBSD ABI files and 17,800+ layout `static_assert`s verify cleanly; all positive/negative compiler probes and build checks pass).**
+**Now: M2 (First program). M1 (Core kernel) completed on 2026-12-27: 4-CPU SMP self-tests for memory (W^X kernel tables, direct map, 48-byte frame records, Bonwick-Adams zones, guarded stacks, cross-CPU TLB shootdowns), threads, priority-inheriting sleep locks, shared locks, WITNESS lock ranks, and tickless timers pass on all three ISAs (`amd64`, `arm64`, `riscv64`) under normal scheduling, random preemption, and deterministic allocation-failure injection; `check/` stateless model checker verifies 6 kernel concurrency models and catches 9/9 planted bugs; structured crash dumps + `./mb dump` reader verified.**
 
 ## How to read this
 
@@ -104,17 +104,17 @@ D1–D5, D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
 
 **Goal.** L1 and L3 without devices or userland: memory, threads, timers, SMP, debugging, and the C23 model checker.
 
-| Work | LLD first? |
-|---|---|
-| Entry, traps, per-CPU layout, kernel virtual memory map per ISA | ✎ **`kernel-layout`** (I) |
-| Frame allocator, generic page-table walker over `arch/mmu.h`, TLB shootdown, UMA-style zones | ✎ **`kernel-memory`** (I, C) |
-| Threads, context switch, preemption, wait queues, priority inheritance, lock-rank checker, AP startup | ✎ **`threads`** (I, C) |
-| Static machine graph from ACPI fixed tables and FDT (no AML yet) | ✎ **`machine-graph`** (I) |
-| Early console, panic, serial kernel debugger, crash dump + host dump reader | — |
-| Interrupt controllers (x2APIC, GICv3, PLIC) and timers | — Public specs & FreeBSD source |
-| Stateless C23 model checker (`check/`) covering `threads` and `kernel-memory` with planted bugs | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Entry, traps, per-CPU layout, kernel virtual memory map per ISA | ✎ [**`kernel-layout`**](lld/kernel-layout.md) (I) | **Done (2026-12-27)** |
+| Frame allocator, generic page-table walker over `arch/mmu.h`, TLB shootdown, UMA-style zones | ✎ [**`kernel-memory`**](lld/kernel-memory.md) (I, C) | **Done (2026-12-27)** |
+| Threads, context switch, preemption, wait queues, priority inheritance, lock-rank checker, AP startup | ✎ [**`threads`**](lld/threads.md) (I, C) | **Done (2026-12-27)** |
+| Static machine graph from ACPI fixed tables and FDT (no AML yet) | ✎ [**`machine-graph`**](lld/machine-graph.md) (I) | **Done (2026-12-27)** |
+| Early console, panic, serial kernel debugger, crash dump + host dump reader (`./mb dump`) | — | **Done (2026-12-27)** |
+| Interrupt controllers (LAPIC, GICv3, PLIC/SBI) and timers (HPET/LAPIC, ARM Generic, RV64 SBI) | — Public specs & FreeBSD source | **Done (2026-12-27)** |
+| Stateless C23 model checker (`check/`) covering `threads` and `kernel-memory` with 9 planted bugs | — | **Done (2026-12-27)** |
 
-**Exit test.** 4-CPU SMP self-tests for memory, threads, locks, and timers pass on all three ISAs under random preemption and deterministic allocation-failure injection; `check/` catches every planted bug.
+**Exit test.** *Passed on 2026-12-27:* `./mb test` (7/7 host suites including 6 `check/` kernel concurrency models catching 9/9 planted bugs + `./mb dump` round-trip), `./mb build`, `./mb boot` (4/4 CPUs online on `amd64`, `arm64`, and `riscv64`, passing `normal` and `random-preempt+fail-inject` SMP passes with `MB_M1_OK` and `MB_BOOT_OK`).
 
 ## M2: First program
 

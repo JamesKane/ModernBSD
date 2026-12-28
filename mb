@@ -24,7 +24,7 @@ else
 fi
 
 if [ "$NEEDS_BUILD" -eq 1 ]; then
-    clang -std=c23 -O2 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef \
+    clang -std=c23 -O2 -Ifoundation/include -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef \
         -Wstrict-prototypes -Wmissing-prototypes tools/mb/*.c -o "$BIN"
 fi
 exec "$BIN" "$@"

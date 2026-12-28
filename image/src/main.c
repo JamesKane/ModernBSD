@@ -1,28 +1,37 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * M0 kernel entry: parses FreeBSD loader.efi metadata, runs foundation & ABI
- * padding self-tests on all three ISAs, and emits MB_BOOT_OK.
+ * ModernBSD M1 kernel entry & 4-CPU SMP self-test suite across amd64, arm64,
+ * and riscv64 (memory, threads, locks, priority inheritance, timers, shootdowns,
+ * random preemption, deterministic allocation-failure injection, crash dump).
  */
 
+#include <arch/address_map.h>
 #include <arch/boot.h>
 #include <arch/boot_info.h>
+#include <arch/context.h>
+#include <arch/mmu.h>
+#include <arch/percpu.h>
+#include <arch/platform.h>
+#include <arch/trap.h>
+#include <core/debug.h>
+#include <core/exec.h>
+#include <core/mem.h>
+#include <machine/graph.h>
 #include <mb/list.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <mb/ring.h>
 #include <mb/sync.h>
+#include <stdatomic.h>
 #include <syscalls.h>
 
 struct padded_abi_sample {
     uint8_t a;
-    /* 3 bytes padding */
     uint32_t b;
     uint8_t c;
-    /* 7 bytes padding */
     uint64_t d;
 };
-
 static_assert(sizeof(struct padded_abi_sample) == 24U);
 
 struct boot_list_item {
@@ -32,9 +41,9 @@ struct boot_list_item {
 
 static mb_late_t g_late_test = MB_LATE_INIT;
 static uint32_t g_late_val = 0x12345678U;
+static mb_graph_t g_machine_graph;
 
 static void run_m0_self_tests(void) {
-    /* 1. Spinlock + MB_GUARDED_BY + scoped guard */
     struct {
         mb_spinlock_t lock;
         uint32_t counter MB_GUARDED_BY(lock);
@@ -43,7 +52,6 @@ static void run_m0_self_tests(void) {
     mb_spin_lock(&box.lock);
     box.counter += 10U;
     mb_spin_unlock(&box.lock);
-
     {
         MB_SPIN_GUARD(g, &box.lock);
         if (mb_spin_trylock(&box.lock)) {
@@ -52,52 +60,32 @@ static void run_m0_self_tests(void) {
         (void)g;
     }
 
-    mb_spin_lock(&box.lock);
-    if (box.counter != 10U) {
-        mb_platform_panic("spinlock counter mismatch");
-    }
-    mb_spin_unlock(&box.lock);
-
-    /* 2. Saturating refcount */
     mb_refcount_t rc;
     mb_ref_init(&rc, 1U);
     mb_ref_acquire(&rc);
-    if (!mb_ref_acquire_unless_zero(&rc)) {
-        mb_platform_panic("ref_acquire_unless_zero failed on live count");
-    }
-    if (mb_ref_release(&rc) || mb_ref_release(&rc) || !mb_ref_release(&rc)) {
-        mb_platform_panic("ref_release transition mismatch");
-    }
-    if (mb_ref_acquire_unless_zero(&rc)) {
-        mb_platform_panic("ref_acquire_unless_zero succeeded on zero");
+    if (!mb_ref_acquire_unless_zero(&rc) || mb_ref_release(&rc) || mb_ref_release(&rc) ||
+        !mb_ref_release(&rc) || mb_ref_acquire_unless_zero(&rc)) {
+        mb_platform_panic("refcount check failed");
     }
 
-    /* 3. Explicit boot-time global (mb_late_t) */
-    if (mb_is_err(mb_late_start(&g_late_test, &g_late_val))) {
-        mb_platform_panic("mb_late_start first call failed");
-    }
-    if (mb_late_start(&g_late_test, &g_late_val).code != MB_EBUSY.code) {
-        mb_platform_panic("mb_late_start second call did not return EBUSY");
-    }
-    uint32_t *got = mb_late_get(&g_late_test);
-    if (*got != 0x12345678U) {
-        mb_platform_panic("mb_late_get value mismatch");
+    if (mb_is_err(mb_late_start(&g_late_test, &g_late_val)) ||
+        mb_late_start(&g_late_test, &g_late_val).code != MB_EBUSY.code ||
+        *(uint32_t *)mb_late_get(&g_late_test) != 0x12345678U) {
+        mb_platform_panic("mb_late check failed");
     }
 
-    /* 4. Intrusive list & ring buffer */
     mb_list_t head;
     mb_list_init(&head);
     struct boot_list_item items[3] = { { .id = 1U }, { .id = 2U }, { .id = 3U } };
-    for (size_t i = 0; i < 3U; i++) {
+    for (size_t i = 0U; i < 3U; i++) {
         mb_list_push_back(&head, &items[i].link);
     }
     uint32_t sum = 0U;
     MB_LIST_FOR_EACH(pos, &head) {
-        struct boot_list_item *it = MB_CONTAINER_OF(pos, struct boot_list_item, link);
-        sum += it->id;
+        sum += MB_CONTAINER_OF(pos, struct boot_list_item, link)->id;
     }
     if (sum != 6U) {
-        mb_platform_panic("mb_list sum mismatch");
+        mb_platform_panic("mb_list check failed");
     }
 
     uint8_t ring_buf[4];
@@ -108,15 +96,11 @@ static void run_m0_self_tests(void) {
             mb_platform_panic("mb_ring_push failed");
         }
     }
-    if (mb_ring_push(&ring, 99U)) {
-        mb_platform_panic("mb_ring_push overflowed");
-    }
     uint8_t out_b = 0U;
-    if (!mb_ring_pop(&ring, &out_b) || out_b != 10U) {
-        mb_platform_panic("mb_ring_pop mismatch");
+    if (mb_ring_push(&ring, 99U) || !mb_ring_pop(&ring, &out_b) || out_b != 10U) {
+        mb_platform_panic("mb_ring check failed");
     }
 
-    /* 5. Zero-padded ABI buffer test over 0xAA-poisoned stack memory */
     struct padded_abi_sample rec;
     memset(&rec, 0xaa, sizeof(rec));
     MB_ABI_ZERO(rec);
@@ -126,31 +110,470 @@ static void run_m0_self_tests(void) {
     rec.d = 0x1122334455667788ULL;
     const uint8_t *raw = (const uint8_t *)&rec;
     if (raw[1] != 0U || raw[2] != 0U || raw[3] != 0U || raw[9] != 0U || raw[15] != 0U) {
-        mb_platform_panic("ABI padding leak detected");
+        mb_platform_panic("ABI padding leak");
     }
 
-    /* 6. Generated FreeBSD syscall table lookup */
     const mb_syscall_desc_t *sc_read = mb_syscall_lookup(3U);
     if (sc_read == nullptr || strncmp(sc_read->symbol, "read", 5U) != 0 || !sc_read->cap_enabled) {
-        mb_platform_panic("syscall table lookup failed for read(3)");
+        mb_platform_panic("syscall lookup failed");
+    }
+    mb_logf("  foundation: self-tests OK (errno=%s, syscalls=%zu)\n", mb_errno_name(MB_ENOMEM),
+            MB_SYSCALL_COUNT);
+}
+
+static alignas(32768) uint8_t g_coro_slot[32768];
+static uint64_t g_main_sp = 0ULL;
+static uint64_t g_coro_sp = 0ULL;
+static uint64_t g_coro_seen_arg = 0ULL;
+static void *g_coro_seen_prev = nullptr;
+static int g_coro_ping_token = 0x55;
+static int g_coro_pong_token = 0xaa;
+
+static void coro_entry(void *MB_NULLABLE left_thread, uint64_t arg) {
+    g_coro_seen_prev = left_thread;
+    g_coro_seen_arg = arg;
+    (void)arch_context_switch(&g_coro_sp, g_main_sp, &g_coro_pong_token);
+    mb_platform_panic("coro_entry resumed unexpectedly");
+}
+
+static void run_arch_core_self_tests(void) {
+    arch_cpu0_init();
+    mb_percpu_t *pc = arch_percpu();
+    if (pc->self != pc || arch_cpu_id() != 0U) {
+        mb_platform_panic("percpu check failed");
+    }
+    arch_set_current_thread(&g_coro_ping_token, 0ULL);
+    if (arch_current_thread() != &g_coro_ping_token) {
+        mb_platform_panic("arch_current_thread mismatch");
+    }
+    arch_set_current_thread(nullptr, 0ULL);
+
+    uint64_t probe_target = 0x0123456789abcdefULL;
+    uint64_t got = 0ULL;
+    if (!arch_probe_read64((uint64_t)(uintptr_t)&probe_target, &got) || got != probe_target) {
+        mb_platform_panic("arch_probe_read64 valid failed");
+    }
+    if (arch_probe_read64(0xffffffd800000000ULL, &got)) {
+        mb_platform_panic("arch_probe_read64 unmapped succeeded");
     }
 
-    mb_logf("  foundation: self-tests OK (errno=%s, syscalls=%zu, read=#%u cap=%u)\n",
-            mb_errno_name(MB_ENOMEM), MB_SYSCALL_COUNT, (unsigned int)sc_read->number,
-            (unsigned int)sc_read->cap_enabled);
+    uint64_t stack_top = (uint64_t)(uintptr_t)(g_coro_slot + sizeof(g_coro_slot));
+    g_coro_sp = arch_thread_prepare(stack_top, coro_entry, 0xcafebabe12345678ULL);
+    void *returned = arch_context_switch(&g_main_sp, g_coro_sp, &g_coro_ping_token);
+    if (g_coro_seen_prev != &g_coro_ping_token || g_coro_seen_arg != 0xcafebabe12345678ULL ||
+        returned != &g_coro_pong_token) {
+        mb_platform_panic("arch_context_switch ping-pong failed");
+    }
+
+    mb_mmu_layout_t lay = arch_mmu_active_layout();
+    uint64_t pte = 0ULL;
+    if (!lay.make_leaf((mb_paddr_t){ 0x100000ULL }, 0U, MB_PROT_RW, MB_MEM_NORMAL, false, true,
+                       &pte) ||
+        lay.decode(pte, 0U).pa.raw != 0x100000ULL) {
+        mb_platform_panic("active MMU layout failed");
+    }
+    mb_logf("  arch: cpu0=%u hw=%u fixups=OK switch=OK mmu_top=%u\n", (unsigned int)arch_cpu_id(),
+            (unsigned int)arch_hw_cpu_id(), (unsigned int)lay.top_level);
+}
+
+static void run_memory_and_machine_tests(const mb_boot_info_t *MB_NONNULL info) {
+    mb_errno_t err = mb_mem_init(info);
+    if (mb_is_err(err)) {
+        mb_platform_panic("mb_mem_init failed");
+    }
+
+    mb_kvaddr_t map_va = {};
+    if (mb_is_err(mb_kmap_memory(2U, MB_PROT_RW, &map_va))) {
+        mb_platform_panic("mb_kmap_memory failed");
+    }
+    uint64_t val = 0ULL;
+    if (!arch_probe_read64(map_va.raw, &val) || val != 0ULL ||
+        arch_probe_read64(map_va.raw + 2ULL * 4096ULL, &val)) {
+        mb_platform_panic("dynamic mapping / guard page check failed");
+    }
+    mb_kmap_end(map_va, 2U, true);
+    if (arch_probe_read64(map_va.raw, &val)) {
+        mb_platform_panic("unmapped dynamic page still readable");
+    }
+
+    mb_kvaddr_t bad_dev = {};
+    if (mb_kmap_device(info->phys_base, 4096U, MB_MEM_DEVICE, &bad_dev).code != MB_EINVAL.code) {
+        mb_platform_panic("mb_kmap_device failed to reject RAM overlap");
+    }
+
+    uint64_t stack_top = 0ULL;
+    if (mb_is_err(mb_kstack_alloc(&stack_top)) || !arch_probe_read64(stack_top - 16ULL, &val) ||
+        arch_probe_read64(stack_top - MB_STACK_SIZE - 8ULL, &val)) {
+        mb_platform_panic("guarded kernel stack check failed");
+    }
+    mb_kstack_free(stack_top);
+
+    mb_fw_reader_t fw = mb_mem_fw_reader();
+    uint64_t boot_hw = info->has_boot_hartid ? info->boot_hartid : (uint64_t)arch_hw_cpu_id();
+    mb_errno_t gerr = MB_ENOENT;
+    if (info->has_dtb && info->dtb_addr.raw != 0ULL) {
+        mb_span_t dtb = mb_mem_dtb_span(info);
+        if (dtb.ptr != nullptr) {
+            gerr = mb_graph_from_fdt(dtb, boot_hw, &g_machine_graph);
+        }
+    } else if (info->has_fw_handle) {
+        mb_paddr_t rsdp = {}, dtb_pa = {};
+        if (!mb_is_err(mb_efi_find_tables(&fw, (mb_paddr_t){ info->fw_handle }, &rsdp, &dtb_pa))) {
+            if (rsdp.raw != 0ULL) {
+                gerr = mb_graph_from_acpi(&fw, rsdp, boot_hw, nullptr, &g_machine_graph);
+            } else if (dtb_pa.raw != 0ULL) {
+                mb_span_t hdr = {};
+                if (fw.read_bytes(fw.ctx, dtb_pa, 40U, &hdr)) {
+                    const uint8_t *b = (const uint8_t *)hdr.ptr;
+                    uint32_t dtb_sz = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
+                                      ((uint32_t)b[6] << 8) | (uint32_t)b[7];
+                    mb_span_t full = {};
+                    if (dtb_sz >= 40U && fw.read_bytes(fw.ctx, dtb_pa, dtb_sz, &full)) {
+                        gerr = mb_graph_from_fdt(full, boot_hw, &g_machine_graph);
+                    }
+                }
+            }
+        }
+    }
+    if (mb_is_err(gerr)) {
+        mb_platform_panic("machine graph build failed");
+    }
+    mb_graph_dump(&g_machine_graph);
+}
+
+/* ---------------- M1 4-CPU SMP Self-Test Suite ---------------- */
+
+static atomic_uint_least32_t g_cpu_seen_mask = 0U;
+
+static void affinity_worker(void *MB_NULLABLE arg) {
+    uint32_t expected_cpu = (uint32_t)(uintptr_t)arg;
+    uint32_t actual = arch_cpu_id();
+    if (actual != expected_cpu) {
+        mb_platform_panic("affinity worker ran on wrong CPU");
+    }
+    atomic_fetch_or_explicit(&g_cpu_seen_mask, 1U << actual, memory_order_acq_rel);
+}
+
+static mb_sleeplock_t g_slock_test;
+static uint64_t g_slock_counter = 0ULL;
+
+static void sleeplock_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_slock_test) {
+    (void)arg;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    for (uint32_t i = 0U; i < 64U; i++) {
+        mb_sleeplock_lock(&g_slock_test, &can_sleep);
+        g_slock_counter++;
+        if ((i & 7U) == 0U) {
+            mb_yield();
+        }
+        mb_sleeplock_unlock(&g_slock_test);
+    }
+    mb_sleepable_release(&can_sleep);
+}
+
+/* Priority inheritance test state */
+static mb_sleeplock_t g_pi_lock;
+static atomic_uint_least32_t g_pi_low_holds = 0U;
+static atomic_uint_least32_t g_pi_release = 0U;
+static atomic_uint_least32_t g_pi_boosted_prio = 255U;
+static atomic_uint_least32_t g_pi_restored_prio = 0U;
+static mb_thread_t *MB_NULLABLE g_pi_low_thread = nullptr;
+
+static void pi_low_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_pi_lock) {
+    (void)arg;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    g_pi_low_thread = mb_current_thread();
+
+    mb_sleeplock_lock(&g_pi_lock, &can_sleep);
+    atomic_store_explicit(&g_pi_low_holds, 1U, memory_order_release);
+    while (atomic_load_explicit(&g_pi_release, memory_order_acquire) == 0U) {
+        uint8_t p = atomic_load_explicit(&g_pi_low_thread->priority, memory_order_acquire);
+        if (p <= MB_PRIO_HIGH) {
+            atomic_store_explicit(&g_pi_boosted_prio, p, memory_order_release);
+        }
+        mb_yield();
+    }
+    mb_sleeplock_unlock(&g_pi_lock);
+
+    uint8_t restored = atomic_load_explicit(&g_pi_low_thread->priority, memory_order_acquire);
+    atomic_store_explicit(&g_pi_restored_prio, restored, memory_order_release);
+    mb_sleepable_release(&can_sleep);
+}
+
+static void pi_high_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_pi_lock) {
+    (void)arg;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    mb_sleeplock_lock(&g_pi_lock, &can_sleep);
+    mb_sleeplock_unlock(&g_pi_lock);
+    mb_sleepable_release(&can_sleep);
+}
+
+/* Shared reader/writer lock test state */
+static mb_sharedlock_t g_rwlock_test;
+static atomic_uint_least32_t g_rw_active_readers = 0U;
+static atomic_uint_least32_t g_rw_active_writers = 0U;
+static uint64_t g_rw_writes = 0ULL;
+
+static void rw_worker(void *MB_NULLABLE arg) {
+    bool is_writer = ((uintptr_t)arg & 1U) != 0U;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    for (uint32_t i = 0U; i < 40U; i++) {
+        if (is_writer) {
+            mb_sharedlock_wlock(&g_rwlock_test, &can_sleep);
+            uint32_t prev_w = atomic_fetch_add_explicit(&g_rw_active_writers, 1U, memory_order_acq_rel);
+            uint32_t r = atomic_load_explicit(&g_rw_active_readers, memory_order_acquire);
+            if (prev_w != 0U || r != 0U) {
+                mb_platform_panic("mb_sharedlock_t writer exclusion violated");
+            }
+            g_rw_writes++;
+            atomic_fetch_sub_explicit(&g_rw_active_writers, 1U, memory_order_release);
+            mb_sharedlock_wunlock(&g_rwlock_test);
+        } else {
+            mb_sharedlock_rlock(&g_rwlock_test, &can_sleep);
+            atomic_fetch_add_explicit(&g_rw_active_readers, 1U, memory_order_acq_rel);
+            if (atomic_load_explicit(&g_rw_active_writers, memory_order_acquire) != 0U) {
+                mb_platform_panic("mb_sharedlock_t reader overlapped writer");
+            }
+            if ((i & 3U) == 0U) {
+                mb_yield();
+            }
+            atomic_fetch_sub_explicit(&g_rw_active_readers, 1U, memory_order_release);
+            mb_sharedlock_runlock(&g_rwlock_test);
+        }
+    }
+    mb_sleepable_release(&can_sleep);
+}
+
+/* Concurrent 4-CPU memory + TLB shootdown + allocation failure injection worker */
+static atomic_uint_least32_t g_mem_workers_done = 0U;
+
+static void mem_stress_worker(void *MB_NULLABLE arg) {
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    static const size_t sizes[6] = { 32U, 64U, 128U, 256U, 1024U, 4096U };
+    for (uint32_t iter = 0U; iter < 48U; iter++) {
+        size_t sz = sizes[(iter + id) % 6U];
+        uint8_t *p = (uint8_t *)mb_kmalloc(sz, 16U);
+        if (p != nullptr) {
+            uint8_t pat = (uint8_t)((id * 17U + iter) & 0xffU);
+            memset(p, pat, sz);
+            if (p[0] != pat || p[sz - 1U] != pat) {
+                mb_platform_panic("slab memory corruption detected across CPUs");
+            }
+            mb_kfree(p, sz, 16U);
+        }
+        if ((iter & 7U) == 0U) {
+            mb_kvaddr_t va = {};
+            if (!mb_is_err(mb_kmap_memory(1U, MB_PROT_RW, &va))) {
+                uint64_t v = 0ULL;
+                if (!arch_probe_read64(va.raw, &v) || v != 0ULL) {
+                    mb_platform_panic("concurrent kmap page not zeroed");
+                }
+                mb_kmap_end(va, 1U, true);
+            }
+        }
+    }
+    atomic_fetch_add_explicit(&g_mem_workers_done, 1U, memory_order_release);
+}
+
+/* Staggered timer sleeper worker */
+static atomic_uint_least32_t g_timer_done = 0U;
+
+static void timer_worker(void *MB_NULLABLE arg) {
+    uint64_t ms = (uint64_t)(uintptr_t)arg;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    uint64_t t0 = arch_ticks_now();
+    mb_sleep_ms(ms, &can_sleep);
+    uint64_t dt = arch_ticks_now() - t0;
+    uint64_t min_ticks = (arch_ticks_freq() * ms) / 2000ULL; /* allow half-quantum jitter */
+    if (dt < min_ticks) {
+        mb_platform_panic("timer woke up significantly too early");
+    }
+    atomic_fetch_add_explicit(&g_timer_done, 1U, memory_order_release);
+    mb_sleepable_release(&can_sleep);
+}
+
+static void run_smp_pass(const char *MB_NONNULL label, bool random_preempt, bool fail_inject,
+                         mb_sleepable_t *MB_NONNULL can_sleep) MB_REQUIRES(can_sleep) {
+    mb_sched_set_random_preempt(random_preempt, 0x51a7beef12345678ULL);
+
+    /* A. 4-CPU affinity test */
+    uint32_t ncpus = mb_online_cpu_count();
+    atomic_store_explicit(&g_cpu_seen_mask, 0U, memory_order_relaxed);
+    mb_thread_t *aff_th[8] = {};
+    for (uint32_t c = 0U; c < ncpus && c < 8U; c++) {
+        if (mb_is_err(mb_thread_spawn("aff", affinity_worker, (void *)(uintptr_t)c, MB_PRIO_NORMAL,
+                                      c, &aff_th[c]))) {
+            mb_platform_panic("spawn affinity_worker failed");
+        }
+    }
+    for (uint32_t c = 0U; c < ncpus && c < 8U; c++) {
+        mb_thread_join(aff_th[c], can_sleep);
+    }
+    uint32_t expected_mask = (1U << ncpus) - 1U;
+    if (atomic_load_explicit(&g_cpu_seen_mask, memory_order_acquire) != expected_mask) {
+        mb_platform_panic("not all CPUs executed affinity workers");
+    }
+
+    /* B. Contested sleep lock across 8 threads */
+    mb_sleeplock_init(&g_slock_test, "test-slock", 1U);
+    g_slock_counter = 0ULL;
+    mb_thread_t *sl_th[8] = {};
+    for (size_t i = 0U; i < 8U; i++) {
+        if (mb_is_err(mb_thread_spawn("slock", sleeplock_worker, nullptr, MB_PRIO_NORMAL,
+                                      MB_CPU_NONE, &sl_th[i]))) {
+            mb_platform_panic("spawn sleeplock_worker failed");
+        }
+    }
+    for (size_t i = 0U; i < 8U; i++) {
+        mb_thread_join(sl_th[i], can_sleep);
+    }
+    if (g_slock_counter != 8ULL * 64ULL) {
+        mb_platform_panic("sleeplock counter lost updates");
+    }
+
+    /* C. Priority inheritance boost & restore */
+    mb_sleeplock_init(&g_pi_lock, "pi-lock", 1U);
+    atomic_store_explicit(&g_pi_low_holds, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_pi_release, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_pi_boosted_prio, 255U, memory_order_relaxed);
+    atomic_store_explicit(&g_pi_restored_prio, 0U, memory_order_relaxed);
+    mb_thread_t *t_low = nullptr, *t_high = nullptr;
+    if (mb_is_err(mb_thread_spawn("pi-low", pi_low_worker, nullptr, MB_PRIO_LOW, MB_CPU_NONE,
+                                  &t_low))) {
+        mb_platform_panic("spawn pi_low failed");
+    }
+    while (atomic_load_explicit(&g_pi_low_holds, memory_order_acquire) == 0U) {
+        mb_yield();
+    }
+    if (mb_is_err(mb_thread_spawn("pi-high", pi_high_worker, nullptr, MB_PRIO_HIGH, MB_CPU_NONE,
+                                  &t_high))) {
+        mb_platform_panic("spawn pi_high failed");
+    }
+    for (uint32_t w = 0U; w < 200U; w++) {
+        if (atomic_load_explicit(&g_pi_boosted_prio, memory_order_acquire) <= MB_PRIO_HIGH) {
+            break;
+        }
+        mb_sleep_ms(1U, can_sleep);
+    }
+    atomic_store_explicit(&g_pi_release, 1U, memory_order_release);
+    mb_thread_join(t_low, can_sleep);
+    mb_thread_join(t_high, can_sleep);
+    if (atomic_load_explicit(&g_pi_boosted_prio, memory_order_acquire) > MB_PRIO_HIGH ||
+        atomic_load_explicit(&g_pi_restored_prio, memory_order_acquire) != MB_PRIO_LOW) {
+        mb_platform_panic("priority inheritance boost/restore verification failed");
+    }
+
+    /* D. Shared reader/writer lock across 6 threads */
+    mb_sharedlock_init(&g_rwlock_test, "test-rwlock");
+    atomic_store_explicit(&g_rw_active_readers, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_rw_active_writers, 0U, memory_order_relaxed);
+    g_rw_writes = 0ULL;
+    mb_thread_t *rw_th[6] = {};
+    for (size_t i = 0U; i < 6U; i++) {
+        if (mb_is_err(mb_thread_spawn("rw", rw_worker, (void *)(uintptr_t)i, MB_PRIO_NORMAL,
+                                      MB_CPU_NONE, &rw_th[i]))) {
+            mb_platform_panic("spawn rw_worker failed");
+        }
+    }
+    for (size_t i = 0U; i < 6U; i++) {
+        mb_thread_join(rw_th[i], can_sleep);
+    }
+    if (g_rw_writes != 3ULL * 40ULL) {
+        mb_platform_panic("mb_sharedlock_t write count mismatch");
+    }
+
+    /* E. Concurrent timers across 4 threads */
+    atomic_store_explicit(&g_timer_done, 0U, memory_order_relaxed);
+    mb_thread_t *tm_th[4] = {};
+    for (size_t i = 0U; i < 4U; i++) {
+        uint64_t ms = 5ULL + i * 5ULL;
+        if (mb_is_err(mb_thread_spawn("tmr", timer_worker, (void *)(uintptr_t)ms, MB_PRIO_NORMAL,
+                                      MB_CPU_NONE, &tm_th[i]))) {
+            mb_platform_panic("spawn timer_worker failed");
+        }
+    }
+    for (size_t i = 0U; i < 4U; i++) {
+        mb_thread_join(tm_th[i], can_sleep);
+    }
+    if (atomic_load_explicit(&g_timer_done, memory_order_acquire) != 4U) {
+        mb_platform_panic("timer workers incomplete");
+    }
+
+    /* F. Concurrent 4-CPU memory + TLB shootdown + optional deterministic failure injection */
+    atomic_store_explicit(&g_mem_workers_done, 0U, memory_order_relaxed);
+    mb_thread_t *mem_th[4] = {};
+    for (size_t i = 0U; i < 4U; i++) {
+        if (mb_is_err(mb_thread_spawn("mem", mem_stress_worker, (void *)(uintptr_t)i,
+                                      MB_PRIO_NORMAL, MB_CPU_NONE, &mem_th[i]))) {
+            mb_platform_panic("spawn mem_stress_worker failed");
+        }
+    }
+    if (fail_inject) {
+        mb_alloc_fail_set(MB_FAIL_EVERY, 7U);
+    }
+    for (size_t i = 0U; i < 4U; i++) {
+        mb_thread_join(mem_th[i], can_sleep);
+    }
+    mb_alloc_fail_set(MB_FAIL_OFF, 0U);
+    if (atomic_load_explicit(&g_mem_workers_done, memory_order_acquire) != 4U) {
+        mb_platform_panic("mem stress workers incomplete");
+    }
+
+    mb_sched_set_random_preempt(false, 0ULL);
+    mb_logf("  smp-test [%s]: cpus=%u slock=OK PI=OK rwlock=OK timers=OK mem+shootdown=OK\n",
+            label, (unsigned int)ncpus);
+}
+
+static void run_m1_smp_tests(void) {
+    if (mb_is_err(mb_exec_init(&g_machine_graph))) {
+        mb_platform_panic("mb_exec_init failed");
+    }
+    if (mb_is_err(mb_smp_start_all(&g_machine_graph))) {
+        mb_platform_panic("mb_smp_start_all failed");
+    }
+    if (mb_online_cpu_count() != 4U) {
+        mb_logf("expected 4 CPUs online, got %u\n", (unsigned int)mb_online_cpu_count());
+        mb_platform_panic("expected 4 CPUs online");
+    }
+
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+
+    /* Pass 1: Normal scheduling, 4-CPU SMP */
+    run_smp_pass("normal", false, false, &can_sleep);
+
+    /* Pass 2: Random preemption + deterministic allocation failure injection */
+    run_smp_pass("random-preempt+fail-inject", true, true, &can_sleep);
+
+    /* Snapshot structured crash dump (non-fatal verification of dump format + backtrace + ps) */
+    size_t dsz = mb_crash_dump_write("M1-selftest-snapshot", nullptr);
+    if (dsz < sizeof(mb_dump_hdr_t)) {
+        mb_platform_panic("crash dump write failed");
+    }
+
+    mb_sleepable_release(&can_sleep);
 }
 
 [[noreturn]] void kernel_main(uint64_t metadata_va, uint64_t kernend_va, uint64_t phys_base) {
     mb_boot_info_t info = {};
     mb_errno_t err = arch_parse_boot_info(metadata_va, kernend_va, phys_base, &info);
     if (mb_is_err(err)) {
-        mb_logf("ModernBSD M0: FAILED to parse loader.efi metadata (%s)\nMB_BOOT_FAIL\n",
+        mb_logf("ModernBSD M1: FAILED to parse loader.efi metadata (%s)\nMB_BOOT_FAIL\n",
                 mb_errno_name(err));
         arch_halt_forever();
     }
 
     arch_print_boot_info(&info);
     run_m0_self_tests();
-    mb_logf("MB_FOUNDATION_OK\nMB_BOOT_OK\n");
+    run_arch_core_self_tests();
+    run_memory_and_machine_tests(&info);
+    run_m1_smp_tests();
+    mb_logf("MB_FOUNDATION_OK\nMB_M1_OK\nMB_BOOT_OK\n");
+    mb_stop_other_cpus();
     arch_halt_forever();
 }

@@ -73,6 +73,14 @@ size_t strnlen(const char *MB_NONNULL s, size_t max_len) {
     return n;
 }
 
+int strcmp(const char *MB_NONNULL a, const char *MB_NONNULL b) {
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
 int strncmp(const char *MB_NONNULL a, const char *MB_NONNULL b, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char ca = (unsigned char)a[i];

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+mb_c_module(core
+  LAYER 3
+  PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  SOURCES
+    debug/debug.c
+    exec/platform.c
+    exec/rank.c
+    exec/sched.c
+    exec/sleeplock.c
+    exec/wait.c
+    mem/boot_memory.c
+    mem/buddy.c
+    mem/walker.c
+    mem/frames.c
+    mem/shootdown.c
+    mem/zone.c
+    mem/kspace.c
+  DEPS foundation arch machine
+)

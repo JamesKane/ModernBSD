@@ -16,6 +16,7 @@ void *MB_NONNULL memset(void *MB_NONNULL dst, int c, size_t n);
 int memcmp(const void *MB_NONNULL a, const void *MB_NONNULL b, size_t n);
 size_t strlen(const char *MB_NONNULL s);
 size_t strnlen(const char *MB_NONNULL s, size_t max_len);
+int strcmp(const char *MB_NONNULL a, const char *MB_NONNULL b);
 int strncmp(const char *MB_NONNULL a, const char *MB_NONNULL b, size_t n);
 
 /*

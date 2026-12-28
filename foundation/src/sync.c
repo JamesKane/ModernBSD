@@ -8,6 +8,7 @@
 
 void mb_spin_lock(mb_spinlock_t *MB_NONNULL lock) MB_NO_THREAD_SAFETY_ANALYSIS {
     uint64_t saved = mb_platform_irq_save();
+    mb_platform_lock_check_acquire(lock->rank);
     for (;;) {
         uint32_t expected = 0U;
         if (atomic_compare_exchange_weak_explicit(&lock->locked, &expected, 1U,
@@ -26,6 +27,7 @@ bool mb_spin_trylock(mb_spinlock_t *MB_NONNULL lock) MB_NO_THREAD_SAFETY_ANALYSI
     uint32_t expected = 0U;
     if (atomic_compare_exchange_strong_explicit(&lock->locked, &expected, 1U, memory_order_acquire,
                                                 memory_order_relaxed)) {
+        mb_platform_lock_check_acquire(lock->rank);
         lock->saved_irq = saved;
         return true;
     }
@@ -35,9 +37,21 @@ bool mb_spin_trylock(mb_spinlock_t *MB_NONNULL lock) MB_NO_THREAD_SAFETY_ANALYSI
 
 void mb_spin_unlock(mb_spinlock_t *MB_NONNULL lock) MB_NO_THREAD_SAFETY_ANALYSIS {
     uint64_t saved = lock->saved_irq;
+    uint8_t rank = lock->rank;
     lock->saved_irq = 0ULL;
     atomic_store_explicit(&lock->locked, 0U, memory_order_release);
+    mb_platform_lock_check_release(rank);
     mb_platform_irq_restore(saved);
+    mb_platform_post_irq_enable();
+}
+
+void mb_spin_unlock_keep_irq(mb_spinlock_t *MB_NONNULL lock,
+                             uint64_t *MB_NONNULL out_saved_irq) MB_NO_THREAD_SAFETY_ANALYSIS {
+    *out_saved_irq = lock->saved_irq;
+    uint8_t rank = lock->rank;
+    lock->saved_irq = 0ULL;
+    atomic_store_explicit(&lock->locked, 0U, memory_order_release);
+    mb_platform_lock_check_release(rank);
 }
 
 void mb_ref_acquire(mb_refcount_t *MB_NONNULL rc) {

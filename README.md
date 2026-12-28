@@ -2,7 +2,7 @@
 
 A FreeBSD-compatible kernel in standard modern C23, BSD-2-Clause, for 64-bit UEFI machines. FreeBSD's userland gets what a stock FreeBSD kernel gives it. The inside is redesigned around KaneBSD's architecture: explicit state types, compiler-enforced locking and execution contexts, power-gated hardware access, unified device lifetimes, and first-class heterogeneous compute — written cleanly in ISO C23 without experimental language runtimes.
 
-**Status: M0 (Foundations) complete (2026-12-27).** On `amd64`, `arm64`, and `riscv64` in QEMU, FreeBSD's unmodified `loader.efi` boots our C23 kernel, prints parsed `mb_boot_info_t`, and passes in-kernel foundation & ABI padding self-tests. The stock FreeBSD oracle runs under the same harness (`./mb oracle`), 377 verbatim FreeBSD headers + 17,800+ layout `static_assert`s are verified by `./mb abi --check`, and all positive/negative compiler probes and layer/raw-boundary checks pass. Next is **M1 (Core kernel)**.
+**Status: M1 (Core kernel) complete (2026-12-27).** Across `amd64`, `arm64`, and `riscv64` in QEMU, FreeBSD's unmodified `loader.efi` boots ModernBSD onto final W^X kernel page tables, direct-mapped RAM, 48-byte frame records, Bonwick-Adams slab zones, Layer 2 ACPI/FDT machine graphs, and 4/4 online CPUs passing SMP self-tests for memory, threads, priority-inheriting sleep locks, shared locks, WITNESS lock ranks, timers, and cross-CPU TLB shootdowns under both random preemption and deterministic allocation-failure injection. The C23 stateless model checker (`check/`) verifies 6 kernel concurrency models and catches 9/9 planted bugs, and structured crash dumps decode via `./mb dump`. Next is **M2 (First program)**.
 
 ## Read in this order
 
@@ -36,6 +36,7 @@ Requires Clang 23 (`clang`, `ld.lld`, `llvm-ar`, `llvm-ranlib`, `llvm-nm`), CMak
 ```sh
 ./mb check                        # verify SPDX, layer includes, .S rules, raw-boundary.tsv
 ./mb abi [--check]                # import verbatim FreeBSD ABI headers & generate C23 files
+./mb dump <file>                  # decode a ModernBSD structured crash dump (charter D8)
 ./mb probe                        # run C23 positive & negative compiler probes (3 ISAs)
 ./mb build [isa...]               # build the kernel for amd64, arm64, riscv64
 ./mb boot [isa...]                # build and boot ModernBSD in QEMU via stock loader.efi

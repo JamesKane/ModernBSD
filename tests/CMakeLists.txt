@@ -26,9 +26,114 @@ target_link_options(test_foundation PRIVATE -fsanitize=address,undefined -pthrea
 add_test(NAME foundation_unit COMMAND test_foundation)
 
 add_executable(test_build_checks test_build_checks.c)
+target_include_directories(test_build_checks PRIVATE "${PROJECT_SOURCE_DIR}/foundation/include")
 target_compile_definitions(test_build_checks PRIVATE MB_REPO_ROOT="${PROJECT_SOURCE_DIR}")
 target_compile_options(test_build_checks PRIVATE
   -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
   -Wstrict-prototypes -Wmissing-prototypes
 )
 add_test(NAME negative_build_checks COMMAND test_build_checks)
+
+add_library(mb_check STATIC "${PROJECT_SOURCE_DIR}/check/src/checker.c")
+target_include_directories(mb_check PUBLIC "${PROJECT_SOURCE_DIR}/check/include")
+target_compile_options(mb_check PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wstrict-prototypes -Wmissing-prototypes
+)
+
+add_executable(test_checker test_checker.c)
+target_link_libraries(test_checker PRIVATE mb_check)
+target_compile_options(test_checker PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wstrict-prototypes -Wmissing-prototypes
+)
+add_test(NAME model_checker_self_test COMMAND test_checker)
+
+add_executable(test_mmu
+  test_mmu.c
+  "${PROJECT_SOURCE_DIR}/arch/src/mmu_layouts.c"
+)
+target_include_directories(test_mmu PRIVATE
+  "${PROJECT_SOURCE_DIR}/foundation/include"
+  "${PROJECT_SOURCE_DIR}/foundation/generated"
+  "${PROJECT_SOURCE_DIR}/arch/include"
+)
+target_compile_options(test_mmu PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes
+  -Wnullability-completeness -fsanitize=address,undefined
+)
+target_link_options(test_mmu PRIVATE -fsanitize=address,undefined)
+add_test(NAME mmu_layouts_unit COMMAND test_mmu)
+
+add_executable(test_machine
+  test_machine.c
+  "${PROJECT_SOURCE_DIR}/machine/src/fdt.c"
+  "${PROJECT_SOURCE_DIR}/machine/src/acpi.c"
+  "${PROJECT_SOURCE_DIR}/machine/src/corrections.c"
+  "${PROJECT_SOURCE_DIR}/machine/src/resolve.c"
+  "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
+)
+target_include_directories(test_machine PRIVATE
+  "${PROJECT_SOURCE_DIR}/foundation/include"
+  "${PROJECT_SOURCE_DIR}/foundation/generated"
+  "${PROJECT_SOURCE_DIR}/machine/include"
+)
+target_compile_options(test_machine PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes
+  -Wnullability-completeness -fsanitize=address,undefined
+)
+target_link_options(test_machine PRIVATE -fsanitize=address,undefined)
+add_test(NAME machine_graph_unit COMMAND test_machine)
+
+add_executable(test_memory
+  test_memory.c
+  "${PROJECT_SOURCE_DIR}/arch/src/mmu_layouts.c"
+  "${PROJECT_SOURCE_DIR}/core/mem/boot_memory.c"
+  "${PROJECT_SOURCE_DIR}/core/mem/buddy.c"
+  "${PROJECT_SOURCE_DIR}/core/mem/walker.c"
+  "${PROJECT_SOURCE_DIR}/core/mem/zone.c"
+  "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
+  "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
+)
+target_include_directories(test_memory PRIVATE
+  "${PROJECT_SOURCE_DIR}/foundation/include"
+  "${PROJECT_SOURCE_DIR}/foundation/generated"
+  "${PROJECT_SOURCE_DIR}/arch/include"
+  "${PROJECT_SOURCE_DIR}/machine/include"
+  "${PROJECT_SOURCE_DIR}/core/include"
+)
+target_compile_definitions(test_memory PRIVATE MB_DEBUG=1)
+target_compile_options(test_memory PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes
+  -Wthread-safety -Wthread-safety-negative -Wnullability-completeness
+  -fsanitize=address,undefined
+)
+target_link_options(test_memory PRIVATE -fsanitize=address,undefined)
+add_test(NAME kernel_memory_unit COMMAND test_memory)
+
+add_executable(test_models
+  test_models.c
+  "${PROJECT_SOURCE_DIR}/core/mem/shootdown.c"
+  "${PROJECT_SOURCE_DIR}/core/mem/zone.c"
+  "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
+  "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
+)
+target_link_libraries(test_models PRIVATE mb_check)
+target_include_directories(test_models PRIVATE
+  "${PROJECT_SOURCE_DIR}/foundation/include"
+  "${PROJECT_SOURCE_DIR}/foundation/generated"
+  "${PROJECT_SOURCE_DIR}/arch/include"
+  "${PROJECT_SOURCE_DIR}/machine/include"
+  "${PROJECT_SOURCE_DIR}/core/include"
+  "${PROJECT_SOURCE_DIR}/check/include"
+)
+target_compile_definitions(test_models PRIVATE MB_DEBUG=1)
+target_compile_options(test_models PRIVATE
+  -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
+  -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes
+  -Wthread-safety -Wthread-safety-negative -Wnullability-completeness
+)
+add_test(NAME kernel_concurrency_models COMMAND test_models)

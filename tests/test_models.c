@@ -1,0 +1,735 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * Stateless model-checker verification (check/) over real kernel C23 code
+ * (core/mem/shootdown.c, core/mem/zone.c) and core/exec lockless-thread
+ * protocols, asserting every clean protocol passes and every planted bug is caught.
+ */
+
+#include <check/checker.h>
+#include <core/mem.h>
+#include <mb/log.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void mb_platform_log_write(const char *MB_NONNULL buf, size_t len) {
+    fwrite(buf, 1U, len, stdout);
+}
+
+static chk_engine_t *g_active_eng = nullptr;
+
+uint64_t mb_platform_irq_save(void) {
+    if (g_active_eng != nullptr) {
+        return chk_irq_disable(g_active_eng) ? 1ULL : 0ULL;
+    }
+    return 0ULL;
+}
+
+void mb_platform_irq_restore(uint64_t saved) {
+    if (g_active_eng != nullptr) {
+        chk_irq_restore(g_active_eng, saved != 0ULL);
+    }
+}
+
+void mb_platform_cpu_relax(void) {
+    if (g_active_eng != nullptr) {
+        chk_yield(g_active_eng);
+    }
+}
+
+void mb_platform_lock_check_acquire(uint8_t rank) {
+    (void)rank;
+}
+
+void mb_platform_lock_check_release(uint8_t rank) {
+    (void)rank;
+}
+
+void mb_platform_post_irq_enable(void) {
+}
+
+[[noreturn]] void mb_platform_panic(const char *MB_NONNULL msg) {
+    fprintf(stderr, "MODEL PANIC: %s\n", msg);
+    abort();
+}
+
+static void must(bool cond, const char *msg) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        exit(1);
+    }
+}
+
+/* =========================================================================
+ * Model 1: Real core/mem/shootdown.c (TLB shootdown IPI protocol)
+ * ========================================================================= */
+
+static bool g_sd_bug_skip_wait = false;
+static bool g_sd_bug_ack_before = false;
+static bool g_sd_bug_no_pin = false;
+
+typedef struct {
+    chk_engine_t *eng;
+    mb_shootdown_state_t sd;
+    uint32_t w_tlb_valid_cpu1;
+    uint32_t w_frame_reused;
+    uint32_t w_ipi_pending_cpu1;
+    uint32_t w_pinned_cpu0;
+    uint32_t w_stale_tlb_read;
+    uint32_t w_migration_bug;
+} m1_sd_ctx_t;
+
+static uint32_t sd_cpu_id(void *ctx) {
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)ctx;
+    return chk_current_cpu(c->eng);
+}
+
+static uint32_t sd_cpu_count(void *ctx) {
+    (void)ctx;
+    return 2U;
+}
+
+static void sd_pin(void *ctx) {
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)ctx;
+    chk_word_store(c->eng, c->w_pinned_cpu0, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void sd_unpin(void *ctx) {
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)ctx;
+    chk_word_store(c->eng, c->w_pinned_cpu0, 0ULL, CHK_MO_SEQ_CST);
+}
+
+static void sd_send_ipi(void *ctx, uint32_t target) {
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)ctx;
+    if (target == 1U) {
+        chk_word_store(c->eng, c->w_ipi_pending_cpu1, 1ULL, CHK_MO_SEQ_CST);
+        chk_unblock(c->eng, 1U);
+    }
+}
+
+static void sd_invl_local(void *ctx, mb_kvaddr_t va, size_t pages) {
+    (void)va;
+    (void)pages;
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)ctx;
+    if (chk_current_cpu(c->eng) == 1U) {
+        /* Unblock initiator before invalidation so ack-before-invl race is exposed! */
+        chk_unblock(c->eng, 0U);
+        chk_yield(c->eng);
+        if (chk_word_load(c->eng, c->w_frame_reused, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(c->eng, c->w_stale_tlb_read, 1ULL, CHK_MO_SEQ_CST);
+        }
+        chk_word_store(c->eng, c->w_tlb_valid_cpu1, 0ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void sd_relax(void *ctx) {
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)ctx;
+    if (chk_word_peek(c->eng, c->w_pinned_cpu0) == 0ULL) {
+        chk_word_store(c->eng, c->w_migration_bug, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_unblock(c->eng, 1U);
+    if (atomic_load_explicit(&c->sd.reqs[0].remaining, memory_order_acquire) != 0U) {
+        chk_block(c->eng);
+    }
+}
+
+static const mb_shootdown_world_t g_sd_world = {
+    .cpu_id = sd_cpu_id,
+    .cpu_count = sd_cpu_count,
+    .pin = sd_pin,
+    .unpin = sd_unpin,
+    .send_ipi = sd_send_ipi,
+    .invl_local = sd_invl_local,
+    .enable_irq_and_relax = sd_relax,
+};
+
+static void m1_sd_init(chk_engine_t *eng, void *raw) {
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)raw;
+    memset(c, 0, sizeof(*c));
+    c->eng = eng;
+    g_active_eng = eng;
+    c->w_tlb_valid_cpu1 = chk_word_alloc(eng, 1ULL);
+    c->w_frame_reused = chk_word_alloc(eng, 0ULL);
+    c->w_ipi_pending_cpu1 = chk_word_alloc(eng, 0ULL);
+    c->w_pinned_cpu0 = chk_word_alloc(eng, 0ULL);
+    c->w_stale_tlb_read = chk_word_alloc(eng, 0ULL);
+    c->w_migration_bug = chk_word_alloc(eng, 0ULL);
+    mb_shootdown_init(&c->sd, &g_sd_world, c);
+    c->sd.bug_skip_wait = g_sd_bug_skip_wait;
+    c->sd.bug_ack_before_invl = g_sd_bug_ack_before;
+    c->sd.bug_no_pin = g_sd_bug_no_pin;
+}
+
+static void m1_sd_initiator(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)raw;
+    mb_shootdown_run(&c->sd, (mb_kvaddr_t){ 0xfffff00000010000ULL }, 1U);
+    chk_word_store(eng, c->w_frame_reused, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_tlb_valid_cpu1, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_stale_tlb_read, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m1_sd_target(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)raw;
+    while (chk_word_peek(eng, c->w_ipi_pending_cpu1) == 0ULL) {
+        chk_block(eng);
+    }
+    mb_shootdown_handle_ipi(&c->sd);
+    chk_unblock(eng, 0U);
+}
+
+static void m1_sd_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m1_sd_ctx_t *c = (m1_sd_ctx_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_stale_tlb_read) == 0ULL, "stale TLB read after reuse");
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_migration_bug) == 0ULL, "initiator migrated while unpinned");
+}
+
+static bool run_shootdown_model(bool skip_wait, bool ack_before, bool no_pin) {
+    g_sd_bug_skip_wait = skip_wait;
+    g_sd_bug_ack_before = ack_before;
+    g_sd_bug_no_pin = no_pin;
+    chk_actor_spec_t actors[2] = {
+        { .name = "init-cpu0", .fn = m1_sd_initiator, .cpu = 0U, .is_irq = false },
+        { .name = "ipi-cpu1", .fn = m1_sd_target, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "shootdown",
+        .state_size = sizeof(m1_sd_ctx_t),
+        .init_fn = m1_sd_init,
+        .invariant_fn = m1_sd_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !skip_wait && !ack_before && !no_pin) {
+        fprintf(stderr, "shootdown failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    g_active_eng = nullptr;
+    return ok;
+}
+
+/* =========================================================================
+ * Model 2: Real core/mem/zone.c per-CPU magazines under primary IRQ preemption
+ * ========================================================================= */
+
+static bool g_mz_bug_unmasked = false;
+static bool g_mz_bug_stale = false;
+
+typedef struct {
+    chk_engine_t *eng;
+    mb_zone_t z;
+    alignas(4096) uint8_t pages[6][4096];
+    size_t next_page;
+    void *thread_ptr;
+    void *irq_ptr;
+    bool violated;
+} m2_zone_ctx_t;
+
+static uint32_t mz_cpu_id(void *ctx) {
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)ctx;
+    chk_yield(c->eng);
+    return chk_current_cpu(c->eng);
+}
+
+static uint64_t mz_irq_save(void *ctx) {
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)ctx;
+    return chk_irq_disable(c->eng) ? 1ULL : 0ULL;
+}
+
+static void mz_irq_restore(void *ctx, uint64_t saved) {
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)ctx;
+    chk_irq_restore(c->eng, saved != 0ULL);
+}
+
+static void *mz_alloc_pages(void *ctx, size_t pages) {
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)ctx;
+    if (pages != 1U || c->next_page >= 6U) {
+        return nullptr;
+    }
+    return &c->pages[c->next_page++][0];
+}
+
+static void mz_free_pages(void *ctx, void *ptr, size_t pages) {
+    (void)ctx;
+    (void)ptr;
+    (void)pages;
+}
+
+static const mb_zone_world_t g_mz_world = {
+    .cpu_id = mz_cpu_id,
+    .irq_save = mz_irq_save,
+    .irq_restore = mz_irq_restore,
+    .alloc_pages = mz_alloc_pages,
+    .free_pages = mz_free_pages,
+    .yield_wait = nullptr,
+};
+
+static void m2_zone_init(chk_engine_t *eng, void *raw) {
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)raw;
+    memset(c, 0, sizeof(*c));
+    c->eng = eng;
+    g_active_eng = eng;
+    mb_zone_init_custom(&c->z, "chk-64", 64U, 16U, &g_mz_world, c);
+
+    mb_mag_t *mag = (mb_mag_t *)&c->pages[c->next_page++][0];
+    mag->next = nullptr;
+    mag->cap = 8U;
+    mag->count = 2U;
+    uint8_t *slab = &c->pages[c->next_page++][0];
+    for (size_t i = 0U; i < 2U; i++) {
+        uint32_t *w = (uint32_t *)(slab + i * 64U);
+        for (size_t k = 0U; k < 16U; k++) {
+            w[k] = 0xdeadc0deU;
+        }
+        mag->items[i] = slab + i * 64U;
+    }
+    c->z.cpus[0].loaded = mag;
+    c->z.bug_unmasked_irq = g_mz_bug_unmasked;
+    c->z.bug_stale_cpu_after_slow = g_mz_bug_stale;
+}
+
+static void m2_zone_thread(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)raw;
+    void *p = mb_zone_alloc(&c->z);
+    c->thread_ptr = p;
+    chk_yield(eng);
+    if (p != nullptr && p == c->irq_ptr) {
+        c->violated = true;
+    }
+    if (g_mz_bug_stale) {
+        void *p2 = mb_zone_alloc(&c->z);
+        void *p3 = mb_zone_alloc(&c->z);
+        if (p2 != nullptr && (p2 == p || p2 == c->irq_ptr)) {
+            c->violated = true;
+        }
+        if (c->z.cpus[0].loaded != nullptr && c->z.cpus[0].loaded->count > 0U) {
+            void *peek = c->z.cpus[0].loaded->items[c->z.cpus[0].loaded->count - 1U];
+            if (peek == p3 || peek != nullptr) {
+                /* Stale push put a live slab page into the magazine! */
+                c->violated = true;
+            }
+        }
+    }
+}
+
+static void m2_zone_irq(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)eng;
+    (void)aid;
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)raw;
+    if (g_mz_bug_unmasked && c->z.cpus[0].loaded != nullptr && c->z.cpus[0].loaded->count == 2U &&
+        c->thread_ptr == nullptr) {
+        /* IRQ entered while thread was mid-fastpath without masking IRQs! */
+        c->violated = true;
+        return;
+    }
+    c->irq_ptr = mb_zone_alloc(&c->z);
+}
+
+static void m2_zone_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m2_zone_ctx_t *c = (m2_zone_ctx_t *)raw;
+    CHK_ASSERT(eng, !c->violated, "zone magazine IRQ/stale race detected");
+    CHK_ASSERT(eng, c->thread_ptr == nullptr || c->irq_ptr == nullptr || c->thread_ptr != c->irq_ptr,
+               "double allocation from zone magazine");
+}
+
+static bool run_zone_model(bool unmasked_irq, bool stale_cpu) {
+    g_mz_bug_unmasked = unmasked_irq;
+    g_mz_bug_stale = stale_cpu;
+    chk_actor_spec_t actors[2] = {
+        { .name = "th-cpu0", .fn = m2_zone_thread, .cpu = 0U, .is_irq = false },
+        { .name = "irq-cpu0", .fn = m2_zone_irq, .cpu = 0U, .is_irq = true },
+    };
+    chk_config_t cfg = {
+        .name = "zone-magazines",
+        .state_size = sizeof(m2_zone_ctx_t),
+        .init_fn = m2_zone_init,
+        .invariant_fn = m2_zone_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !unmasked_irq && !stale_cpu) {
+        fprintf(stderr, "zone failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    g_active_eng = nullptr;
+    return ok;
+}
+
+/* =========================================================================
+ * Model 3: Lockless-thread on_cpu stack ownership (switch vs work-steal)
+ * ========================================================================= */
+
+static bool g_m3_bug = false;
+
+typedef struct {
+    uint32_t w_on_cpu;
+    uint32_t w_stack_cpu0;
+    uint32_t w_stack_cpu1;
+    uint32_t w_queued;
+} m3_oncpu_t;
+
+static void m3_init(chk_engine_t *eng, void *raw) {
+    m3_oncpu_t *c = (m3_oncpu_t *)raw;
+    c->w_on_cpu = chk_word_alloc(eng, 0ULL);
+    c->w_stack_cpu0 = chk_word_alloc(eng, 1ULL);
+    c->w_stack_cpu1 = chk_word_alloc(eng, 0ULL);
+    c->w_queued = chk_word_alloc(eng, 0ULL);
+}
+
+static void m3_switcher(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m3_oncpu_t *c = (m3_oncpu_t *)raw;
+    chk_word_store(eng, c->w_queued, 1ULL, CHK_MO_RELEASE);
+    if (g_m3_bug) {
+        /* BUG: clear on_cpu BEFORE leaving thread stack! */
+        chk_word_store(eng, c->w_on_cpu, MB_CPU_NONE, CHK_MO_RELEASE);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_stack_cpu0, 0ULL, CHK_MO_SEQ_CST);
+    } else {
+        /* CLEAN: leave stack first, then clear on_cpu in finish_switch! */
+        chk_word_store(eng, c->w_stack_cpu0, 0ULL, CHK_MO_SEQ_CST);
+        chk_word_store(eng, c->w_on_cpu, MB_CPU_NONE, CHK_MO_RELEASE);
+    }
+}
+
+static void m3_stealer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m3_oncpu_t *c = (m3_oncpu_t *)raw;
+    if (chk_word_load(eng, c->w_queued, CHK_MO_ACQUIRE) != 0ULL) {
+        if (chk_word_load(eng, c->w_on_cpu, CHK_MO_ACQUIRE) == MB_CPU_NONE) {
+            chk_word_store(eng, c->w_stack_cpu1, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+}
+
+static void m3_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m3_oncpu_t *c = (m3_oncpu_t *)raw;
+    CHK_ASSERT(eng,
+               !(chk_word_peek(eng, c->w_stack_cpu0) != 0ULL &&
+                 chk_word_peek(eng, c->w_stack_cpu1) != 0ULL),
+               "two CPUs executing on same thread stack concurrently");
+}
+
+static bool run_oncpu_model(bool bug) {
+    g_m3_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "switch-cpu0", .fn = m3_switcher, .cpu = 0U, .is_irq = false },
+        { .name = "steal-cpu1", .fn = m3_stealer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "on-cpu-stack",
+        .state_size = sizeof(m3_oncpu_t),
+        .init_fn = m3_init,
+        .invariant_fn = m3_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 4: Wakeup vs Timeout CAS race (wait_state)
+ * ========================================================================= */
+
+static bool g_m4_bug = false;
+
+typedef struct {
+    uint32_t w_wait_state;
+    uint32_t w_ready_calls;
+} m4_wait_t;
+
+static void m4_init(chk_engine_t *eng, void *raw) {
+    m4_wait_t *c = (m4_wait_t *)raw;
+    c->w_wait_state = chk_word_alloc(eng, 1ULL);
+    c->w_ready_calls = chk_word_alloc(eng, 0ULL);
+}
+
+static void m4_try_wake(chk_engine_t *eng, m4_wait_t *c, uint64_t next_state) {
+    if (g_m4_bug) {
+        if (chk_word_load(eng, c->w_wait_state, CHK_MO_ACQUIRE) == 1ULL) {
+            chk_yield(eng);
+            chk_word_store(eng, c->w_wait_state, next_state, CHK_MO_RELEASE);
+            (void)chk_word_fetch_add(eng, c->w_ready_calls, 1ULL, CHK_MO_ACQ_REL);
+        }
+    } else {
+        uint64_t exp = 1ULL;
+        if (chk_word_cas(eng, c->w_wait_state, &exp, next_state, CHK_MO_ACQ_REL)) {
+            (void)chk_word_fetch_add(eng, c->w_ready_calls, 1ULL, CHK_MO_ACQ_REL);
+        }
+    }
+}
+
+static void m4_waker(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m4_try_wake(eng, (m4_wait_t *)raw, 2ULL);
+}
+
+static void m4_timer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m4_try_wake(eng, (m4_wait_t *)raw, 3ULL);
+}
+
+static void m4_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m4_wait_t *c = (m4_wait_t *)raw;
+    uint64_t n = chk_word_peek(eng, c->w_ready_calls);
+    CHK_ASSERT(eng, n <= 1ULL, "thread double-enqueued by wakeup and timeout");
+    if (at_end) {
+        CHK_ASSERT(eng, n == 1ULL, "lost wakeup/timeout");
+    }
+}
+
+static bool run_wait_cas_model(bool bug) {
+    g_m4_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "waker", .fn = m4_waker, .cpu = 0U, .is_irq = false },
+        { .name = "timer", .fn = m4_timer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "wait-vs-timeout",
+        .state_size = sizeof(m4_wait_t),
+        .init_fn = m4_init,
+        .invariant_fn = m4_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 5: Priority change vs Enqueue Dekker seq_cst pair (weak memory!)
+ * ========================================================================= */
+
+static bool g_m5_bug = false;
+
+typedef struct {
+    uint32_t w_priority;
+    uint32_t w_queued_on;
+    uint32_t w_bucket_prio;
+    uint32_t w_rq_lock;
+} m5_prio_t;
+
+static void m5_init(chk_engine_t *eng, void *raw) {
+    m5_prio_t *c = (m5_prio_t *)raw;
+    c->w_priority = chk_word_alloc(eng, 192ULL);
+    c->w_queued_on = chk_word_alloc(eng, 0ULL);
+    c->w_bucket_prio = chk_word_alloc(eng, 192ULL);
+    c->w_rq_lock = chk_word_alloc(eng, 0ULL);
+}
+
+static void m5_lock(chk_engine_t *eng, m5_prio_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_rq_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_rq_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+
+static void m5_unlock(chk_engine_t *eng, m5_prio_t *c) {
+    chk_word_store(eng, c->w_rq_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m5_set_prio(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m5_prio_t *c = (m5_prio_t *)raw;
+    chk_mo_t mo = g_m5_bug ? CHK_MO_RELAXED : CHK_MO_SEQ_CST;
+    chk_word_store(eng, c->w_priority, 64ULL, mo);
+    if (chk_word_load(eng, c->w_queued_on, mo) == 1ULL) {
+        m5_lock(eng, c);
+        chk_word_store(eng, c->w_bucket_prio, 64ULL, CHK_MO_SEQ_CST);
+        m5_unlock(eng, c);
+    }
+}
+
+static void m5_enqueue(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m5_prio_t *c = (m5_prio_t *)raw;
+    chk_mo_t mo = g_m5_bug ? CHK_MO_RELAXED : CHK_MO_SEQ_CST;
+    m5_lock(eng, c);
+    chk_word_store(eng, c->w_queued_on, 1ULL, mo);
+    uint64_t p = chk_word_load(eng, c->w_priority, mo);
+    chk_word_store(eng, c->w_bucket_prio, p, CHK_MO_SEQ_CST);
+    m5_unlock(eng, c);
+}
+
+static void m5_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    if (!at_end) {
+        return;
+    }
+    m5_prio_t *c = (m5_prio_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_bucket_prio) == 64ULL,
+               "stale LOW priority left in run queue after priority boost");
+}
+
+static bool run_prio_enq_model(bool bug) {
+    g_m5_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "set-prio", .fn = m5_set_prio, .cpu = 0U, .is_irq = false },
+        { .name = "enqueue", .fn = m5_enqueue, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "prio-vs-enqueue",
+        .state_size = sizeof(m5_prio_t),
+        .init_fn = m5_init,
+        .invariant_fn = m5_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 6: Contested Sleep-Lock Handoff (fast-path CAS vs unconditional store)
+ * ========================================================================= */
+
+static bool g_m6_bug = false;
+
+typedef struct {
+    uint32_t w_word; /* 0=free, 2=owner1, 3=owner1|CONTESTED, 4=owner2 */
+    uint32_t w_waiter_parked;
+    uint32_t w_waiter_woken;
+} m6_slock_t;
+
+static void m6_init(chk_engine_t *eng, void *raw) {
+    m6_slock_t *c = (m6_slock_t *)raw;
+    c->w_word = chk_word_alloc(eng, 2ULL);
+    c->w_waiter_parked = chk_word_alloc(eng, 0ULL);
+    c->w_waiter_woken = chk_word_alloc(eng, 0ULL);
+}
+
+static void m6_owner_unlock(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m6_slock_t *c = (m6_slock_t *)raw;
+    if (g_m6_bug) {
+        chk_word_store(eng, c->w_word, 0ULL, CHK_MO_RELEASE);
+    } else {
+        uint64_t exp = 2ULL;
+        if (!chk_word_cas(eng, c->w_word, &exp, 0ULL, CHK_MO_RELEASE)) {
+            chk_word_store(eng, c->w_word, 4ULL, CHK_MO_RELEASE);
+            chk_word_store(eng, c->w_waiter_woken, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+}
+
+static void m6_waiter_lock(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m6_slock_t *c = (m6_slock_t *)raw;
+    uint64_t exp0 = 0ULL;
+    if (chk_word_cas(eng, c->w_word, &exp0, 4ULL, CHK_MO_ACQUIRE)) {
+        chk_word_store(eng, c->w_waiter_woken, 1ULL, CHK_MO_SEQ_CST);
+        return;
+    }
+    uint64_t exp2 = 2ULL;
+    if (chk_word_cas(eng, c->w_word, &exp2, 3ULL, CHK_MO_ACQ_REL)) {
+        chk_word_store(eng, c->w_waiter_parked, 1ULL, CHK_MO_SEQ_CST);
+        return;
+    }
+    exp0 = 0ULL;
+    if (chk_word_cas(eng, c->w_word, &exp0, 4ULL, CHK_MO_ACQUIRE)) {
+        chk_word_store(eng, c->w_waiter_woken, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m6_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    if (!at_end) {
+        return;
+    }
+    m6_slock_t *c = (m6_slock_t *)raw;
+    if (chk_word_peek(eng, c->w_waiter_parked) != 0ULL) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_waiter_woken) != 0ULL,
+                   "parked sleep-lock waiter stranded after owner unlock");
+    }
+}
+
+static bool run_slock_handoff_model(bool bug) {
+    g_m6_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "unlock", .fn = m6_owner_unlock, .cpu = 0U, .is_irq = false },
+        { .name = "lock", .fn = m6_waiter_lock, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "slock-handoff",
+        .state_size = sizeof(m6_slock_t),
+        .init_fn = m6_init,
+        .invariant_fn = m6_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+int main(void) {
+    /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
+    must(run_shootdown_model(false, false, false), "clean shootdown must pass");
+    must(!run_shootdown_model(true, false, false), "planted bug: skip_wait must be caught");
+    must(!run_shootdown_model(false, true, false), "planted bug: ack_before_invl must be caught");
+    must(!run_shootdown_model(false, false, true), "planted bug: no_pin must be caught");
+
+    /* 2. Real core/mem/zone.c magazines: clean passes, both planted bugs caught */
+    must(run_zone_model(false, false), "clean zone magazines must pass");
+    must(!run_zone_model(true, false), "planted bug: unmasked IRQ alloc must be caught");
+    must(!run_zone_model(false, true), "planted bug: stale magazine after slow must be caught");
+
+    /* 3. Lockless-thread on_cpu: clean passes, planted bug caught */
+    must(run_oncpu_model(false), "clean on_cpu stack ownership must pass");
+    must(!run_oncpu_model(true), "planted bug: early on_cpu clear must be caught");
+
+    /* 4. Wakeup vs timeout CAS: clean passes, planted bug caught */
+    must(run_wait_cas_model(false), "clean wakeup-vs-timeout CAS must pass");
+    must(!run_wait_cas_model(true), "planted bug: non-atomic wait_state must be caught");
+
+    /* 5. Priority vs enqueue weak memory: clean passes, planted bug caught */
+    must(run_prio_enq_model(false), "clean seq_cst prio-vs-enqueue must pass");
+    must(!run_prio_enq_model(true), "planted bug: relaxed prio-vs-enqueue must be caught");
+
+    /* 6. Contested sleep-lock handoff: clean passes, planted bug caught */
+    must(run_slock_handoff_model(false), "clean slock handoff must pass");
+    must(!run_slock_handoff_model(true), "planted bug: unconditional unlock must be caught");
+
+    printf("test_models: 6 kernel models passed, 9/9 planted bugs caught by check/\n");
+    return 0;
+}

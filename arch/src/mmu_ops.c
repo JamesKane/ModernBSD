@@ -1,0 +1,119 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * Active ISA MMU layout selection and hardware TLB invalidation primitives.
+ */
+
+#include <arch/mmu.h>
+
+mb_mmu_layout_t arch_mmu_active_layout(void) {
+#if defined(__x86_64__)
+    uint32_t eax = 0x80000001U, ebx = 0U, ecx = 0U, edx = 0U;
+    /* Sound: CPUID extended leaf 0x80000001 bit 26 reports 1 GiB page support. */
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    return arch_mmu_layout_amd64((edx & (1U << 26)) != 0U);
+#elif defined(__aarch64__)
+    return arch_mmu_layout_arm64();
+#elif defined(__riscv)
+    return arch_mmu_layout_riscv64(false);
+#endif
+}
+
+bool arch_mmu_uses_ipi_shootdown(void) {
+#if defined(__x86_64__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void arch_tlb_invl_local(mb_kvaddr_t va, size_t pages) {
+    if (pages > 32U) {
+        arch_tlb_invl_all_local();
+        return;
+    }
+    for (size_t i = 0; i < pages; i++) {
+        uint64_t addr = va.raw + i * 4096ULL;
+#if defined(__x86_64__)
+        /* Sound: invlpg invalidates one 4 KiB translation on the current CPU. */
+        __asm__ volatile("invlpg (%0)" : : "r"(addr) : "memory");
+#elif defined(__aarch64__)
+        uint64_t page_arg = (addr >> 12) & 0x00000fffffffffffULL;
+        /* Sound: TLBI VAAE1 invalidates one VA page on the current CPU. */
+        __asm__ volatile("dsb nshst; tlbi vaae1, %0; dsb nsh; isb" : : "r"(page_arg) : "memory");
+#elif defined(__riscv)
+        /* Sound: sfence.vma invalidates one VA page on the current hart. */
+        __asm__ volatile("sfence.vma %0, zero" : : "r"(addr) : "memory");
+#endif
+    }
+}
+
+void arch_tlb_invl_all_local(void) {
+#if defined(__x86_64__)
+    uint64_t cr3 = 0;
+    /* Sound: CR3 reload flushes non-global TLB entries on the current CPU. */
+    __asm__ volatile("movq %%cr3, %0; movq %0, %%cr3" : "=r"(cr3) : : "memory");
+#elif defined(__aarch64__)
+    /* Sound: TLBI VMALLE1 flushes all EL1 translations on the current CPU. */
+    __asm__ volatile("dsb nshst; tlbi vmalle1; dsb nsh; isb" : : : "memory");
+#elif defined(__riscv)
+    /* Sound: sfence.vma flushes all translations on the current hart. */
+    __asm__ volatile("sfence.vma" : : : "memory");
+#endif
+}
+
+void arch_mmu_publish(mb_kvaddr_t va, size_t pages) {
+#if defined(__x86_64__)
+    (void)va;
+    (void)pages;
+#elif defined(__aarch64__)
+    (void)va;
+    (void)pages;
+    /* Sound: ensures new page-table stores are visible to inner-shareable walkers. */
+    __asm__ volatile("dsb ishst; isb" : : : "memory");
+#elif defined(__riscv)
+    arch_tlb_invl_local(va, pages);
+#endif
+}
+
+void arch_tlb_invl_remote(mb_kvaddr_t va, size_t pages, const mb_cpu_set_t *MB_NONNULL cpus) {
+    (void)cpus;
+#if defined(__x86_64__)
+    arch_tlb_invl_local(va, pages);
+#elif defined(__aarch64__)
+    if (pages > 32U) {
+        /* Sound: broadcast inner-shareable TLB flush across all CPUs. */
+        __asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" : : : "memory");
+    } else {
+        /* Sound: broadcast inner-shareable per-page TLB flush across all CPUs. */
+        __asm__ volatile("dsb ishst" : : : "memory");
+        for (size_t i = 0; i < pages; i++) {
+            uint64_t page_arg = ((va.raw + i * 4096ULL) >> 12) & 0x00000fffffffffffULL;
+            /* Sound: TLBI VAAE1IS broadcasts page invalidation across the inner-shareable domain. */
+            __asm__ volatile("tlbi vaae1is, %0" : : "r"(page_arg) : "memory");
+        }
+        /* Sound: wait for inner-shareable TLB invalidations to complete before reusing memory. */
+        __asm__ volatile("dsb ish; isb" : : : "memory");
+    }
+#elif defined(__riscv)
+    arch_tlb_invl_local(va, pages);
+    /* SBI RFNC extension (EID 0x52464e43, FID 1 = remote_sfence_vma) across target harts. */
+    /* Sound: SBI RFNC calling convention uses a0..a7 registers. */
+    register unsigned long a0 __asm__("a0") = (unsigned long)cpus->words[0];
+    /* Sound: hart_mask_base = 0 in a1. */
+    register unsigned long a1 __asm__("a1") = 0UL;
+    /* Sound: start_addr in a2. */
+    register unsigned long a2 __asm__("a2") = (unsigned long)va.raw;
+    /* Sound: size in bytes in a3. */
+    register unsigned long a3 __asm__("a3") = (unsigned long)(pages * 4096ULL);
+    /* Sound: FID 1 = sbi_remote_sfence_vma in a6. */
+    register unsigned long a6 __asm__("a6") = 1UL;
+    /* Sound: EID 0x52464e43 (RFNC) in a7. */
+    register unsigned long a7 __asm__("a7") = 0x52464e43UL;
+    /* Sound: SBI remote_sfence_vma flushes target harts synchronously. */
+    __asm__ volatile("ecall"
+                     : "+r"(a0), "+r"(a1)
+                     : "r"(a2), "r"(a3), "r"(a6), "r"(a7)
+                     : "memory");
+#endif
+}

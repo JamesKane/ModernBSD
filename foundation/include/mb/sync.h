@@ -17,27 +17,58 @@ void mb_platform_irq_restore(uint64_t saved);
 void mb_platform_cpu_relax(void);
 [[noreturn]] void mb_platform_panic(const char *MB_NONNULL msg);
 
+/* Optional WITNESS-style runtime lock-rank verification hooks (enabled in MB_DEBUG). */
+void mb_platform_lock_check_acquire(uint8_t rank);
+void mb_platform_lock_check_release(uint8_t rank);
+void mb_platform_post_irq_enable(void);
+
+/* Global spinlock rank hierarchy (docs/lld/threads.md#lock-order-rank-table). */
+enum mb_lock_rank : uint8_t {
+    MB_RANK_NONE = 0,
+    MB_RANK_KSPACE = 10,
+    MB_RANK_KPT = 20,
+    MB_RANK_OBJECT = 30,
+    MB_RANK_ZONE = 40,
+    MB_RANK_MAGAZINE = 46,
+    MB_RANK_FRAMES = 50,
+    MB_RANK_LENDING = 60,
+    MB_RANK_TIMERS = 70,
+    MB_RANK_RUNQ = 80,
+    MB_RANK_THREADS = 90,
+    MB_RANK_CONSOLE = 100,
+};
+
 /*
- * Test-and-test-and-set spinlock with local IRQ save/restore.
+ * Test-and-test-and-set spinlock with local IRQ save/restore and rank tracking.
  * Annotated with Clang capability("spinlock") so MB_GUARDED_BY fields are
  * checked at compile time (-Wthread-safety -Werror).
  */
 typedef struct MB_CAPABILITY("spinlock") {
     atomic_uint_least32_t locked;
     uint64_t saved_irq;
+    uint8_t rank;
 } mb_spinlock_t;
 
-#define MB_SPINLOCK_INIT                                                                           \
-    { .locked = 0U, .saved_irq = 0ULL }
+#define MB_SPINLOCK_INIT_RANK(r)                                                                   \
+    { .locked = 0U, .saved_irq = 0ULL, .rank = (uint8_t)(r) }
 
-static inline void mb_spin_init(mb_spinlock_t *MB_NONNULL lock) {
+#define MB_SPINLOCK_INIT MB_SPINLOCK_INIT_RANK(MB_RANK_OBJECT)
+
+static inline void mb_spin_init_rank(mb_spinlock_t *MB_NONNULL lock, enum mb_lock_rank rank) {
     atomic_init(&lock->locked, 0U);
     lock->saved_irq = 0ULL;
+    lock->rank = (uint8_t)rank;
+}
+
+static inline void mb_spin_init(mb_spinlock_t *MB_NONNULL lock) {
+    mb_spin_init_rank(lock, MB_RANK_OBJECT);
 }
 
 void mb_spin_lock(mb_spinlock_t *MB_NONNULL lock) MB_ACQUIRE(lock);
 [[nodiscard]] bool mb_spin_trylock(mb_spinlock_t *MB_NONNULL lock) MB_TRY_ACQUIRE(true, lock);
 void mb_spin_unlock(mb_spinlock_t *MB_NONNULL lock) MB_RELEASE(lock);
+void mb_spin_unlock_keep_irq(mb_spinlock_t *MB_NONNULL lock, uint64_t *MB_NONNULL out_saved_irq)
+    MB_RELEASE(lock);
 
 /* Optional RAII-style scoped spinlock guard using MB_CLEANUP. */
 typedef struct {

@@ -1,0 +1,813 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * L1 Hardware Platform Drivers: Local APIC + HPET + SIPI (amd64),
+ * GICv3 + Generic Timer + PSCI (arm64), S-mode Timer + PLIC + SBI HSM/IPI (riscv64).
+ * Raw hardware access is isolated to Layer 1 and tracked in raw-boundary.tsv.
+ */
+
+#include <arch/address_map.h>
+#include <arch/boot.h>
+#include <arch/percpu.h>
+#include <arch/platform.h>
+#include <mb/mem.h>
+#include <stdatomic.h>
+
+static uint64_t g_img_va_base = 0ULL;
+static uint64_t g_img_pa_base = 0ULL;
+[[maybe_unused]] static uint64_t g_console_mmio_va = 0ULL;
+[[maybe_unused]] static uint8_t g_console_model = 0U;
+
+void arch_set_image_bases(uint64_t va_base, uint64_t pa_base) {
+    g_img_va_base = va_base;
+    g_img_pa_base = pa_base;
+}
+
+static inline uint64_t img_va_to_pa(const void *MB_NONNULL ptr) {
+    return g_img_pa_base + ((uint64_t)(uintptr_t)ptr - g_img_va_base);
+}
+
+static inline void *MB_NONNULL raw_va_ptr(uint64_t va) {
+    /* Sound: caller passes a validated MMIO or direct-map kernel virtual address. */
+    return MB_RAW_PTR_FROM_ADDR(void *, va);
+}
+
+[[maybe_unused]] static inline uint8_t mb_mmio_read8(const void *MB_NONNULL p) {
+    /* Sound: L1 MMIO 8-bit register read from mapped hardware window. */
+    return *(const volatile uint8_t *)p;
+}
+
+[[maybe_unused]] static inline uint32_t mb_mmio_read32(const void *MB_NONNULL p) {
+    /* Sound: L1 MMIO 32-bit register read from mapped hardware window. */
+    return *(const volatile uint32_t *)p;
+}
+
+[[maybe_unused]] static inline void mb_mmio_write32(void *MB_NONNULL p, uint32_t v) {
+    /* Sound: L1 MMIO 32-bit register write to mapped hardware window. */
+    *(volatile uint32_t *)p = v;
+}
+
+[[maybe_unused]] static inline uint64_t mb_mmio_read64(const void *MB_NONNULL p) {
+    /* Sound: L1 MMIO 64-bit register read from mapped hardware window. */
+    return *(const volatile uint64_t *)p;
+}
+
+[[maybe_unused]] static inline void mb_mmio_write64(void *MB_NONNULL p, uint64_t v) {
+    /* Sound: L1 MMIO 64-bit register write to mapped hardware window. */
+    *(volatile uint64_t *)p = v;
+}
+
+void arch_console_set_mmio(uint64_t va, uint8_t uart_model) {
+    g_console_mmio_va = va;
+    g_console_model = uart_model;
+}
+
+void arch_irq_enable(void) {
+#if defined(__x86_64__)
+    /* Sound: enables maskable interrupts on the current x86-64 CPU. */
+    __asm__ volatile("sti" : : : "memory");
+#elif defined(__aarch64__)
+    /* Sound: unmasks IRQ (bit 1 of DAIF) on the current ARM64 CPU. */
+    __asm__ volatile("msr daifclr, #2" : : : "memory");
+#elif defined(__riscv)
+    /* Sound: sets SSTATUS.SIE on the current RISC-V hart. */
+    __asm__ volatile("csrsi sstatus, 2" : : : "memory");
+#endif
+}
+
+void arch_irq_disable(void) {
+#if defined(__x86_64__)
+    /* Sound: masks interrupts on the current x86-64 CPU. */
+    __asm__ volatile("cli" : : : "memory");
+#elif defined(__aarch64__)
+    /* Sound: masks IRQ/FIQ on the current ARM64 CPU. */
+    __asm__ volatile("msr daifset, #3" : : : "memory");
+#elif defined(__riscv)
+    /* Sound: clears SSTATUS.SIE on the current RISC-V hart. */
+    __asm__ volatile("csrci sstatus, 2" : : : "memory");
+#endif
+}
+
+bool arch_irq_is_enabled(void) {
+    uint64_t v = 0ULL;
+#if defined(__x86_64__)
+    /* Sound: read RFLAGS.IF (bit 9) on the current CPU. */
+    __asm__ volatile("pushfq; popq %0" : "=r"(v));
+    return (v & (1ULL << 9)) != 0ULL;
+#elif defined(__aarch64__)
+    /* Sound: read DAIF.I (bit 7; 0 = unmasked) on the current CPU. */
+    __asm__ volatile("mrs %0, daif" : "=r"(v));
+    return (v & (1ULL << 7)) == 0ULL;
+#elif defined(__riscv)
+    /* Sound: read SSTATUS.SIE (bit 1) on the current hart. */
+    __asm__ volatile("csrr %0, sstatus" : "=r"(v));
+    return (v & 2ULL) != 0ULL;
+#endif
+}
+
+void arch_idle_wait(void) {
+#if defined(__x86_64__)
+    /* Sound: STI;HLT atomically enables interrupts and halts until next IRQ/IPI. */
+    __asm__ volatile("sti; hlt" : : : "memory");
+#elif defined(__aarch64__)
+    /* Sound: ARM64 WFI wakes on pending IRQ even while masked; unmask right after. */
+    __asm__ volatile("dsb sy; wfi; msr daifclr, #2; isb" : : : "memory");
+#elif defined(__riscv)
+    /* Sound: RISC-V WFI wakes on pending SIP even while masked; unmask right after. */
+    __asm__ volatile("wfi; csrsi sstatus, 2" : : : "memory");
+#endif
+}
+
+void arch_fence_after_seq_cst(void) {
+#if defined(__aarch64__)
+    /* Sound: explicit inner-shareable barrier after seq_cst store (QEMU ARM64 TCG). */
+    __asm__ volatile("dmb ish" : : : "memory");
+#else
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+}
+
+/* =========================================================================
+ * amd64: Local APIC, HPET counter, LAPIC one-shot timer, SIPI AP bringup
+ * ========================================================================= */
+#if defined(__x86_64__)
+
+constexpr uint32_t LAPIC_VEC_TIMER = 0x20U;
+constexpr uint32_t LAPIC_VEC_RESCHED = 0xf0U;
+constexpr uint32_t LAPIC_VEC_SHOOTDOWN = 0xf1U;
+constexpr uint32_t LAPIC_VEC_STOP = 0xf2U;
+constexpr uint32_t LAPIC_VEC_SPURIOUS = 0xffU;
+
+static uint64_t g_lapic_va = 0ULL;
+static uint64_t g_hpet_va = 0ULL;
+static uint64_t g_ticks_freq = 10000000ULL;
+static uint64_t g_lapic_timer_hz = 100000000ULL;
+
+static alignas(4096) uint64_t g_ap_pml4[512];
+static alignas(4096) uint64_t g_ap_pdpt[512];
+static alignas(4096) uint64_t g_ap_pd[512];
+
+extern const uint8_t amd64_ap_trampoline_start[];
+extern const uint8_t amd64_ap_trampoline_end[];
+extern void amd64_ap_high(void);
+
+static inline void outb(uint16_t port, uint8_t val) {
+    /* Sound: x86 legacy I/O port write (PIC mask / COM1). */
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint8_t inb(uint16_t port) {
+    uint8_t v = 0U;
+    /* Sound: x86 legacy I/O port read (COM1 / PM timer). */
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static inline uint32_t lapic_read(uint32_t off) {
+    return mb_mmio_read32(raw_va_ptr(g_lapic_va + off));
+}
+
+static inline void lapic_write(uint32_t off, uint32_t val) {
+    mb_mmio_write32(raw_va_ptr(g_lapic_va + off), val);
+}
+
+void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
+    g_lapic_va = cfg->lapic_va;
+    if (cfg->has_legacy_8259) {
+        outb(0xa1U, 0xffU);
+        outb(0x21U, 0xffU);
+    }
+    arch_intc_init_ap(0U);
+}
+
+void arch_intc_init_ap(uint32_t cpu_id) {
+    (void)cpu_id;
+    if (g_lapic_va == 0ULL) {
+        return;
+    }
+    lapic_write(0x080U, 0U);                    /* TPR = 0 */
+    lapic_write(0x0f0U, 0x100U | LAPIC_VEC_SPURIOUS); /* SVR: enable + spurious vector */
+    lapic_write(0x320U, (1U << 16) | LAPIC_VEC_TIMER); /* Mask timer LVT initially */
+    lapic_write(0x3e0U, 0x3U);                  /* Divide by 16 */
+}
+
+uint32_t arch_intc_ack(uint32_t trap_vector) {
+    if (trap_vector == LAPIC_VEC_TIMER) {
+        return MB_IRQ_TIMER;
+    }
+    if (trap_vector == LAPIC_VEC_RESCHED) {
+        return MB_IRQ_IPI_RESCHED;
+    }
+    if (trap_vector == LAPIC_VEC_SHOOTDOWN) {
+        return MB_IRQ_IPI_SHOOTDOWN;
+    }
+    if (trap_vector == LAPIC_VEC_STOP) {
+        return MB_IRQ_IPI_STOP;
+    }
+    if (trap_vector == LAPIC_VEC_SPURIOUS) {
+        return MB_IRQ_SPURIOUS;
+    }
+    return trap_vector;
+}
+
+void arch_intc_eoi(uint32_t irq_token) {
+    if (irq_token == MB_IRQ_SPURIOUS || g_lapic_va == 0ULL) {
+        return;
+    }
+    lapic_write(0x0b0U, 0U);
+}
+
+static void lapic_wait_icr(void) {
+    while ((lapic_read(0x300U) & (1U << 12)) != 0U) {
+        arch_cpu_relax();
+    }
+}
+
+void arch_ipi_send(uint32_t target_cpu, uint32_t target_hw_id, enum mb_ipi_kind kind) {
+    (void)target_cpu;
+    if (g_lapic_va == 0ULL) {
+        return;
+    }
+    uint32_t vec = LAPIC_VEC_RESCHED;
+    if (kind == MB_IPI_SHOOTDOWN) {
+        vec = LAPIC_VEC_SHOOTDOWN;
+    } else if (kind == MB_IPI_STOP) {
+        vec = LAPIC_VEC_STOP;
+    }
+    uint64_t irq = arch_irq_save_disable();
+    lapic_wait_icr();
+    lapic_write(0x310U, target_hw_id << 24);
+    lapic_write(0x300U, vec | (1U << 14)); /* Fixed, Assert */
+    lapic_wait_icr();
+    arch_irq_restore(irq);
+}
+
+uint32_t arch_ipi_take_pending(uint32_t cpu_id) {
+    (void)cpu_id;
+    return 0U;
+}
+
+void arch_timer_init_bsp(const mb_timer_cfg_t *MB_NONNULL cfg) {
+    g_hpet_va = cfg->hpet_va;
+    if (g_hpet_va != 0ULL) {
+        uint64_t cap = mb_mmio_read64(raw_va_ptr(g_hpet_va + 0x00U));
+        uint64_t period_fs = cap >> 32;
+        if (period_fs > 0ULL) {
+            g_ticks_freq = 1000000000000000ULL / period_fs;
+        }
+        /* Enable HPET main counter (GEN_CONF bit 0). */
+        uint64_t conf = mb_mmio_read64(raw_va_ptr(g_hpet_va + 0x10U));
+        mb_mmio_write64(raw_va_ptr(g_hpet_va + 0x10U), conf | 1ULL);
+
+        /* Calibrate LAPIC timer over a 5 ms HPET window. */
+        if (g_lapic_va != 0ULL) {
+            lapic_write(0x3e0U, 0x3U);                  /* divide by 16 */
+            lapic_write(0x320U, (1U << 16) | LAPIC_VEC_TIMER); /* masked one-shot */
+            uint64_t wait_ticks = g_ticks_freq / 200ULL; /* 5 ms */
+            uint64_t t0 = arch_ticks_now();
+            lapic_write(0x380U, 0xffffffffU);
+            while (arch_ticks_now() - t0 < wait_ticks) {
+                arch_cpu_relax();
+            }
+            uint32_t rem = lapic_read(0x390U);
+            lapic_write(0x380U, 0U);
+            uint64_t elapsed = (uint64_t)(0xffffffffU - rem);
+            if (elapsed > 100ULL) {
+                g_lapic_timer_hz = elapsed * 200ULL;
+            }
+        }
+    }
+}
+
+void arch_timer_init_ap(void) {
+    if (g_lapic_va != 0ULL) {
+        lapic_write(0x3e0U, 0x3U);
+        lapic_write(0x320U, (1U << 16) | LAPIC_VEC_TIMER);
+        lapic_write(0x380U, 0U);
+    }
+}
+
+uint64_t arch_ticks_now(void) {
+    if (g_hpet_va != 0ULL) {
+        return mb_mmio_read64(raw_va_ptr(g_hpet_va + 0xf0U));
+    }
+    uint32_t lo = 0U, hi = 0U;
+    /* Sound: RDTSC fallback when HPET is unavailable. */
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+uint64_t arch_ticks_freq(void) {
+    return g_ticks_freq;
+}
+
+void arch_timer_arm_oneshot(uint64_t delta_ticks) {
+    if (g_lapic_va == 0ULL) {
+        return;
+    }
+    if (delta_ticks == 0ULL) {
+        lapic_write(0x320U, (1U << 16) | LAPIC_VEC_TIMER);
+        lapic_write(0x380U, 0U);
+        return;
+    }
+    /* Convert HPET ticks to LAPIC timer ticks cleanly without overflow. */
+    uint64_t count = (delta_ticks * (g_lapic_timer_hz / 1000ULL)) / (g_ticks_freq / 1000ULL);
+    if (count == 0ULL) {
+        count = 1ULL;
+    }
+    if (count > 0xffffffffULL) {
+        count = 0xffffffffULL;
+    }
+    lapic_write(0x3e0U, 0x3U);
+    lapic_write(0x320U, LAPIC_VEC_TIMER); /* unmasked one-shot */
+    lapic_write(0x380U, (uint32_t)count);
+}
+
+void arch_timer_ack(void) {
+    /* LAPIC one-shot auto-stops at 0; EOI is issued by arch_intc_eoi. */
+}
+
+mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
+                              uint64_t kernel_root_pa, mb_ap_entry_fn_t MB_NONNULL entry,
+                              uint8_t peer_model) {
+    (void)peer_model;
+    if (g_lapic_va == 0ULL || cpu_id >= MB_MAX_CPUS) {
+        return MB_EINVAL;
+    }
+
+    /* Prepare 32-bit-reachable boot PML4 with identity 0..2 MiB + full high-half kernel. */
+    const uint64_t *kroot =
+        (const uint64_t *)raw_va_ptr(arch_phys_to_direct((mb_paddr_t){ kernel_root_pa }).raw);
+    memset(g_ap_pml4, 0, sizeof(g_ap_pml4));
+    memset(g_ap_pdpt, 0, sizeof(g_ap_pdpt));
+    memset(g_ap_pd, 0, sizeof(g_ap_pd));
+    for (size_t i = 256U; i < 512U; i++) {
+        g_ap_pml4[i] = kroot[i];
+    }
+    g_ap_pml4[0] = img_va_to_pa(g_ap_pdpt) | 3ULL;
+    g_ap_pdpt[0] = img_va_to_pa(g_ap_pd) | 3ULL;
+    g_ap_pd[0] = 0x0000000000000083ULL; /* 2 MiB identity page covering 0x8000 */
+
+    /* Copy real-mode trampoline to phys 0x8000 and populate mailbox at phys 0x8100. */
+    size_t tlen = (size_t)(amd64_ap_trampoline_end - amd64_ap_trampoline_start);
+    uint8_t *tramp_dst =
+        (uint8_t *)raw_va_ptr(arch_phys_to_direct((mb_paddr_t){ 0x8000ULL }).raw);
+    memcpy(tramp_dst, amd64_ap_trampoline_start, tlen);
+
+    struct {
+        uint32_t boot_pml4_pa;
+        uint32_t cpu_id;
+        uint64_t final_cr3;
+        uint64_t stack_top;
+        uint64_t entry_va;
+        uint64_t high_va;
+    } mbox = {
+        .boot_pml4_pa = (uint32_t)img_va_to_pa(g_ap_pml4),
+        .cpu_id = cpu_id,
+        .final_cr3 = kernel_root_pa,
+        .stack_top = stack_top,
+        .entry_va = (uint64_t)(uintptr_t)entry,
+        .high_va = (uint64_t)(uintptr_t)amd64_ap_high,
+    };
+    memcpy(tramp_dst + 0x100U, &mbox, sizeof(mbox));
+    atomic_thread_fence(memory_order_seq_cst);
+
+    /* Send INIT IPI */
+    lapic_wait_icr();
+    lapic_write(0x310U, (uint32_t)hw_id << 24);
+    lapic_write(0x300U, 0x00004500U); /* INIT, Assert */
+    lapic_wait_icr();
+
+    /* Brief 2 ms delay before SIPI */
+    uint64_t t0 = arch_ticks_now();
+    uint64_t wait2ms = g_ticks_freq / 500ULL;
+    while (arch_ticks_now() - t0 < wait2ms) {
+        arch_cpu_relax();
+    }
+
+    /* Send STARTUP IPI (vector 0x08 -> phys 0x8000) */
+    lapic_wait_icr();
+    lapic_write(0x310U, (uint32_t)hw_id << 24);
+    lapic_write(0x300U, 0x00004608U); /* SIPI, vector 0x08 */
+    lapic_wait_icr();
+    return MB_OK;
+}
+
+int arch_console_getc_nonblock(void) {
+    if ((inb(0x3fdU) & 0x01U) == 0U) {
+        return -1;
+    }
+    return (int)inb(0x3f8U);
+}
+
+/* =========================================================================
+ * arm64: GICv3 Distributor/Redistributor/CPU-IF, Generic Timer, PSCI CPU_ON
+ * ========================================================================= */
+#elif defined(__aarch64__)
+
+constexpr uint32_t ARM64_SGI_RESCHED = 0U;
+constexpr uint32_t ARM64_SGI_SHOOTDOWN = 1U;
+constexpr uint32_t ARM64_SGI_STOP = 2U;
+
+static uint64_t g_gicd_va = 0ULL;
+static uint64_t g_gicr_va = 0ULL;
+static uint64_t g_gicr_size = 0ULL;
+static uint32_t g_arm_timer_ppi = 27U; /* EL1/EL2-VHE virtual timer PPI */
+static uint64_t g_arm_cntfrq = 62500000ULL;
+
+extern char arm64_boot_tables[];
+extern char arm64_empty_table[];
+extern void arm64_ap_entry(void);
+
+typedef struct {
+    uint64_t boot_ttbr0_pa;
+    uint64_t final_ttbr1_pa;
+    uint64_t empty_ttbr0_pa;
+    uint64_t stack_top;
+    uint64_t entry_va;
+    uint64_t cpu_id;
+} arm64_ap_mailbox_t;
+
+static alignas(64) arm64_ap_mailbox_t g_arm64_mailbox;
+
+static uint64_t find_my_gicr_va(void) {
+    uint64_t mpidr = 0ULL;
+    /* Sound: read MPIDR_EL1 to match this CPU's GICv3 redistributor frame. */
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    uint32_t my_aff = (uint32_t)((mpidr & 0xffffffULL) | ((mpidr >> 8) & 0xff000000ULL));
+
+    for (uint64_t off = 0ULL; off + 0x20000ULL <= g_gicr_size; off += 0x20000ULL) {
+        uint64_t base = g_gicr_va + off;
+        uint64_t typer = mb_mmio_read64(raw_va_ptr(base + 0x08U));
+        if ((uint32_t)(typer >> 32) == my_aff) {
+            return base;
+        }
+        if ((typer & (1ULL << 4)) != 0ULL) {
+            break;
+        }
+    }
+    return 0ULL;
+}
+
+void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
+    g_gicd_va = cfg->gicd_va;
+    g_gicr_va = cfg->gicr_va;
+    g_gicr_size = cfg->gicr_size;
+    if (cfg->timer_irq != 0U) {
+        g_arm_timer_ppi = cfg->timer_irq;
+    }
+
+    if (g_gicd_va != 0ULL) {
+        /* Enable Affinity Routing (ARE_NS) and Group 1 Non-Secure interrupts. */
+        mb_mmio_write32(raw_va_ptr(g_gicd_va + 0x00U), (1U << 4) | (1U << 1));
+        while ((mb_mmio_read32(raw_va_ptr(g_gicd_va + 0x00U)) & (1U << 31)) != 0U) {
+            arch_cpu_relax();
+        }
+    }
+    arch_intc_init_ap(0U);
+}
+
+void arch_intc_init_ap(uint32_t cpu_id) {
+    (void)cpu_id;
+    uint64_t rbase = find_my_gicr_va();
+    if (rbase != 0ULL) {
+        /* Wake redistributor (clear ProcessorSleep bit 1, wait ChildrenAsleep bit 2 == 0). */
+        uint32_t waker = mb_mmio_read32(raw_va_ptr(rbase + 0x14U));
+        mb_mmio_write32(raw_va_ptr(rbase + 0x14U), waker & ~(1U << 1));
+        while ((mb_mmio_read32(raw_va_ptr(rbase + 0x14U)) & (1U << 2)) != 0U) {
+            arch_cpu_relax();
+        }
+
+        uint64_t sgi_base = rbase + 0x10000ULL;
+        mb_mmio_write32(raw_va_ptr(sgi_base + 0x080U), 0xffffffffU); /* Group 1 NS for 0..31 */
+        mb_mmio_write32(raw_va_ptr(sgi_base + 0xd00U), 0x00000000U); /* IGRPMODR0 = 0 */
+        for (uint32_t i = 0U; i < 32U; i += 4U) {
+            mb_mmio_write32(raw_va_ptr(sgi_base + 0x400U + i), 0x80808080U);
+        }
+        uint32_t enable_mask = (1U << ARM64_SGI_RESCHED) | (1U << ARM64_SGI_SHOOTDOWN) |
+                               (1U << ARM64_SGI_STOP) | (1U << g_arm_timer_ppi);
+        mb_mmio_write32(raw_va_ptr(sgi_base + 0x100U), enable_mask); /* ISENABLER0 */
+    }
+
+    uint64_t sre = 0ULL;
+    /* Sound: enable GICv3 system register CPU interface (ICC_SRE_EL1). */
+    __asm__ volatile("mrs %0, S3_0_C12_C12_5; orr %0, %0, #1; msr S3_0_C12_C12_5, %0; isb"
+                     : "=&r"(sre)
+                     :
+                     : "memory");
+    uint64_t pmr = 0xffULL;
+    uint64_t bpr = 0ULL;
+    uint64_t grp = 1ULL;
+    /* Sound: configure ICC_PMR_EL1, ICC_BPR1_EL1, and enable ICC_IGRPEN1_EL1. */
+    __asm__ volatile("msr S3_0_C4_C6_0, %0; msr S3_0_C12_C12_3, %1; msr S3_0_C12_C12_7, %2; isb"
+                     :
+                     : "r"(pmr), "r"(bpr), "r"(grp)
+                     : "memory");
+}
+
+uint32_t arch_intc_ack(uint32_t trap_vector) {
+    (void)trap_vector;
+    uint64_t iar = 0ULL;
+    /* Sound: read GICv3 ICC_IAR1_EL1 to acknowledge highest-priority pending interrupt. */
+    __asm__ volatile("mrs %0, S3_0_C12_C12_0" : "=r"(iar));
+    uint32_t id = (uint32_t)(iar & 0xffffffU);
+    if (id >= 1020U) {
+        return MB_IRQ_SPURIOUS;
+    }
+    if (id == g_arm_timer_ppi) {
+        return MB_IRQ_TIMER;
+    }
+    if (id == ARM64_SGI_RESCHED) {
+        return MB_IRQ_IPI_RESCHED;
+    }
+    if (id == ARM64_SGI_SHOOTDOWN) {
+        return MB_IRQ_IPI_SHOOTDOWN;
+    }
+    if (id == ARM64_SGI_STOP) {
+        return MB_IRQ_IPI_STOP;
+    }
+    return id;
+}
+
+void arch_intc_eoi(uint32_t irq_token) {
+    if (irq_token == MB_IRQ_SPURIOUS) {
+        return;
+    }
+    uint64_t id = irq_token;
+    if (irq_token == MB_IRQ_TIMER) {
+        id = g_arm_timer_ppi;
+    } else if (irq_token == MB_IRQ_IPI_RESCHED) {
+        id = ARM64_SGI_RESCHED;
+    } else if (irq_token == MB_IRQ_IPI_SHOOTDOWN) {
+        id = ARM64_SGI_SHOOTDOWN;
+    } else if (irq_token == MB_IRQ_IPI_STOP) {
+        id = ARM64_SGI_STOP;
+    }
+    /* Sound: write GICv3 ICC_EOIR1_EL1 to signal end-of-interrupt. */
+    __asm__ volatile("msr S3_0_C12_C12_1, %0; isb" : : "r"(id) : "memory");
+}
+
+void arch_ipi_send(uint32_t target_cpu, uint32_t target_hw_id, enum mb_ipi_kind kind) {
+    (void)target_cpu;
+    uint64_t sgi = ARM64_SGI_RESCHED;
+    if (kind == MB_IPI_SHOOTDOWN) {
+        sgi = ARM64_SGI_SHOOTDOWN;
+    } else if (kind == MB_IPI_STOP) {
+        sgi = ARM64_SGI_STOP;
+    }
+    uint64_t aff0 = target_hw_id & 0xfULL;
+    uint64_t aff1 = (target_hw_id >> 8) & 0xffULL;
+    uint64_t aff2 = (target_hw_id >> 16) & 0xffULL;
+    uint64_t val = (1ULL << aff0) | (aff1 << 16) | (sgi << 24) | (aff2 << 32);
+    /* Sound: send GICv3 SGI via ICC_SGI1R_EL1 after inner-shareable store barrier. */
+    __asm__ volatile("dsb ishst; msr S3_0_C12_C11_5, %0; isb" : : "r"(val) : "memory");
+}
+
+uint32_t arch_ipi_take_pending(uint32_t cpu_id) {
+    (void)cpu_id;
+    return 0U;
+}
+
+void arch_timer_init_bsp(const mb_timer_cfg_t *MB_NONNULL cfg) {
+    (void)cfg;
+    uint64_t frq = 0ULL;
+    /* Sound: CNTFRQ_EL0 holds the architectural counter frequency in Hz. */
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    if (frq > 0ULL) {
+        g_arm_cntfrq = frq;
+    }
+    arch_timer_init_ap();
+}
+
+void arch_timer_init_ap(void) {
+    uint64_t ctl = 2ULL; /* masked */
+    /* Sound: mask virtual timer initially on each CPU. */
+    __asm__ volatile("msr cntv_ctl_el0, %0; isb" : : "r"(ctl) : "memory");
+}
+
+uint64_t arch_ticks_now(void) {
+    uint64_t v = 0ULL;
+    /* Sound: read virtual counter CNTVCT_EL0 with preceding ISB. */
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+uint64_t arch_ticks_freq(void) {
+    return g_arm_cntfrq;
+}
+
+void arch_timer_arm_oneshot(uint64_t delta_ticks) {
+    if (delta_ticks == 0ULL) {
+        uint64_t ctl = 2ULL;
+        /* Sound: disarm ARM generic virtual timer. */
+        __asm__ volatile("msr cntv_ctl_el0, %0; isb" : : "r"(ctl) : "memory");
+        return;
+    }
+    uint64_t cval = arch_ticks_now() + delta_ticks;
+    uint64_t ctl = 1ULL; /* enable, unmasked */
+    /* Sound: program CNTV_CVAL_EL0 and enable virtual timer interrupt. */
+    __asm__ volatile("msr cntv_cval_el0, %0; msr cntv_ctl_el0, %1; isb"
+                     :
+                     : "r"(cval), "r"(ctl)
+                     : "memory");
+}
+
+void arch_timer_ack(void) {
+    uint64_t ctl = 2ULL; /* mask until re-armed */
+    /* Sound: mask virtual timer interrupt line upon firing. */
+    __asm__ volatile("msr cntv_ctl_el0, %0; isb" : : "r"(ctl) : "memory");
+}
+
+mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
+                              uint64_t kernel_root_pa, mb_ap_entry_fn_t MB_NONNULL entry,
+                              uint8_t peer_model) {
+    g_arm64_mailbox = (arm64_ap_mailbox_t){
+        .boot_ttbr0_pa = img_va_to_pa(arm64_boot_tables),
+        .final_ttbr1_pa = kernel_root_pa,
+        .empty_ttbr0_pa = img_va_to_pa(arm64_empty_table),
+        .stack_top = stack_top,
+        .entry_va = (uint64_t)(uintptr_t)entry,
+        .cpu_id = cpu_id,
+    };
+    /* Sound: clean mailbox cache line to PoC before starting secondary CPU with MMU off. */
+    __asm__ volatile("dc cvac, %0; dsb sy" : : "r"(&g_arm64_mailbox) : "memory");
+
+    /* Sound: PSCI CPU_ON SMC/HVC ABI pins arguments to x0..x3. */
+    register uint64_t x0 __asm__("x0") = 0xc4000003ULL; /* PSCI_CPU_ON_64 */
+    /* Sound: target MPIDR in x1. */
+    register uint64_t x1 __asm__("x1") = hw_id;
+    /* Sound: physical entry point arm64_ap_entry in x2. */
+    register uint64_t x2 __asm__("x2") = img_va_to_pa(arm64_ap_entry);
+    /* Sound: context_id = physical mailbox address in x3. */
+    register uint64_t x3 __asm__("x3") = img_va_to_pa(&g_arm64_mailbox);
+
+    if (peer_model == 2U /* MB_PEER_PSCI_SMC */) {
+        /* Sound: PSCI SMC conduit. */
+        __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    } else {
+        /* Sound: PSCI HVC conduit (QEMU virt EL1). */
+        __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    }
+    return ((int64_t)x0 == 0) ? MB_OK : MB_EIO;
+}
+
+int arch_console_getc_nonblock(void) {
+    uint64_t va = g_console_mmio_va;
+    if (va == 0ULL) {
+        return -1;
+    }
+    /* PL011 UARTFR (+0x18) bit 4 = RXFE (receive FIFO empty). */
+    if ((mb_mmio_read32(raw_va_ptr(va + 0x18U)) & (1U << 4)) != 0U) {
+        return -1;
+    }
+    return (int)(mb_mmio_read32(raw_va_ptr(va + 0x00U)) & 0xffU);
+}
+
+/* =========================================================================
+ * riscv64: S-mode Interrupts, SBI Timer/IPI/HSM, PLIC, 16550 MMIO RX
+ * ========================================================================= */
+#elif defined(__riscv)
+
+static uint64_t g_rv_freq = 10000000ULL;
+static atomic_uint_least32_t g_rv_ipi_pending[MB_MAX_CPUS];
+
+extern char riscv_boot_tables[];
+extern void riscv_ap_entry(void);
+
+typedef struct {
+    uint64_t boot_satp;
+    uint64_t final_satp;
+    uint64_t stack_top;
+    uint64_t entry_va;
+    uint64_t cpu_id;
+} rv_ap_mailbox_t;
+
+static alignas(64) rv_ap_mailbox_t g_rv_mailbox;
+
+static long sbi_call(unsigned long eid, unsigned long fid, unsigned long a0_in,
+                     unsigned long a1_in, unsigned long a2_in) {
+    /* Sound: RISC-V SBI calling convention uses a0..a2, a6, a7. */
+    register unsigned long a0 __asm__("a0") = a0_in;
+    /* Sound: SBI argument a1. */
+    register unsigned long a1 __asm__("a1") = a1_in;
+    /* Sound: SBI argument a2. */
+    register unsigned long a2 __asm__("a2") = a2_in;
+    /* Sound: SBI function ID in a6. */
+    register unsigned long a6 __asm__("a6") = fid;
+    /* Sound: SBI extension ID in a7. */
+    register unsigned long a7 __asm__("a7") = eid;
+    /* Sound: SBI ecall into M-mode firmware (OpenSBI). */
+    __asm__ volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a2), "r"(a6), "r"(a7) : "memory");
+    return (long)a0;
+}
+
+void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
+    (void)cfg;
+    for (size_t i = 0U; i < MB_MAX_CPUS; i++) {
+        atomic_init(&g_rv_ipi_pending[i], 0U);
+    }
+    arch_intc_init_ap(0U);
+}
+
+void arch_intc_init_ap(uint32_t cpu_id) {
+    (void)cpu_id;
+    /* Enable S-mode software (SSIE=1<<1) and timer (STIE=1<<5) interrupts. */
+    uint64_t mask = (1ULL << 1) | (1ULL << 5);
+    /* Sound: enable SSIE and STIE bits in supervisor interrupt-enable CSR (sie). */
+    __asm__ volatile("csrs sie, %0" : : "r"(mask) : "memory");
+}
+
+uint32_t arch_intc_ack(uint32_t trap_vector) {
+    if (trap_vector == 5U) {
+        return MB_IRQ_TIMER;
+    }
+    if (trap_vector == 1U) {
+        /* Sound: clear pending software interrupt bit SSIP (bit 1) in sip CSR. */
+        __asm__ volatile("csrci sip, 2" : : : "memory");
+        return MB_IRQ_IPI_RESCHED; /* Dispatcher checks arch_ipi_take_pending() for all bits */
+    }
+    return MB_IRQ_SPURIOUS;
+}
+
+void arch_intc_eoi(uint32_t irq_token) {
+    (void)irq_token;
+}
+
+void arch_ipi_send(uint32_t target_cpu, uint32_t target_hw_id, enum mb_ipi_kind kind) {
+    if (target_cpu >= MB_MAX_CPUS) {
+        return;
+    }
+    atomic_fetch_or_explicit(&g_rv_ipi_pending[target_cpu], 1U << (uint32_t)kind,
+                             memory_order_acq_rel);
+    (void)sbi_call(0x735049UL /* sPI */, 0UL, 1UL << target_hw_id, 0UL, 0UL);
+}
+
+uint32_t arch_ipi_take_pending(uint32_t cpu_id) {
+    if (cpu_id >= MB_MAX_CPUS) {
+        return 0U;
+    }
+    return atomic_exchange_explicit(&g_rv_ipi_pending[cpu_id], 0U, memory_order_acq_rel);
+}
+
+void arch_timer_init_bsp(const mb_timer_cfg_t *MB_NONNULL cfg) {
+    if (cfg->freq_hz > 0ULL) {
+        g_rv_freq = cfg->freq_hz;
+    }
+    arch_timer_init_ap();
+}
+
+void arch_timer_init_ap(void) {
+    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, UINT64_MAX, 0UL, 0UL);
+}
+
+uint64_t arch_ticks_now(void) {
+    uint64_t t = 0ULL;
+    /* Sound: rdtime reads the monotonic platform time counter on RV64. */
+    __asm__ volatile("rdtime %0" : "=r"(t));
+    return t;
+}
+
+uint64_t arch_ticks_freq(void) {
+    return g_rv_freq;
+}
+
+void arch_timer_arm_oneshot(uint64_t delta_ticks) {
+    uint64_t target = (delta_ticks == 0ULL) ? UINT64_MAX : (arch_ticks_now() + delta_ticks);
+    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, target, 0UL, 0UL);
+}
+
+void arch_timer_ack(void) {
+    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, UINT64_MAX, 0UL, 0UL);
+}
+
+mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
+                              uint64_t kernel_root_pa, mb_ap_entry_fn_t MB_NONNULL entry,
+                              uint8_t peer_model) {
+    (void)peer_model;
+    g_rv_mailbox = (rv_ap_mailbox_t){
+        .boot_satp = (8ULL << 60) | (img_va_to_pa(riscv_boot_tables) >> 12),
+        .final_satp = (8ULL << 60) | (kernel_root_pa >> 12),
+        .stack_top = stack_top,
+        .entry_va = (uint64_t)(uintptr_t)entry,
+        .cpu_id = cpu_id,
+    };
+    atomic_thread_fence(memory_order_seq_cst);
+    long rc = sbi_call(0x48534dUL /* HSM */, 0UL /* hart_start */, (unsigned long)hw_id,
+                       (unsigned long)img_va_to_pa(riscv_ap_entry),
+                       (unsigned long)img_va_to_pa(&g_rv_mailbox));
+    return (rc == 0L) ? MB_OK : MB_EIO;
+}
+
+int arch_console_getc_nonblock(void) {
+    if (g_console_mmio_va != 0ULL) {
+        /* 16550 MMIO LSR (+5) bit 0 = Data Ready */
+        if ((mb_mmio_read8(raw_va_ptr(g_console_mmio_va + 5U)) & 1U) == 0U) {
+            return -1;
+        }
+        return (int)mb_mmio_read8(raw_va_ptr(g_console_mmio_va + 0U));
+    }
+    (void)g_console_model;
+    return -1;
+}
+
+#endif

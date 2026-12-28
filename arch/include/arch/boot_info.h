@@ -20,6 +20,7 @@ typedef struct {
     mb_kvaddr_t envp;
     uint32_t boothowto;
     bool has_efi_map;
+    const void *MB_NULLABLE efi_map_data;
     uint64_t efi_map_bytes;
     uint64_t efi_desc_size;
     uint32_t efi_desc_version;

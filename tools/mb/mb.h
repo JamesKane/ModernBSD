@@ -72,6 +72,9 @@ int cmd_measure(int argc, char **argv);
 /* abi.c */
 int cmd_abi(int argc, char **argv);
 
+/* dump.c */
+int cmd_dump(int argc, char **argv);
+
 /* main.c */
 int build_one_isa(const char *isa);
 

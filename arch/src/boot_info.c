@@ -99,12 +99,16 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
             } else if (md == MODINFOMD_EFI_MAP && len >= sizeof(struct efi_map_header)) {
                 struct efi_map_header hdr = {};
                 __builtin_memcpy(&hdr, payload, sizeof(hdr));
-                out->has_efi_map = true;
-                out->efi_map_bytes = hdr.memory_size;
-                out->efi_desc_size = hdr.descriptor_size;
-                out->efi_desc_version = hdr.descriptor_version;
-                if (hdr.descriptor_size > 0ULL) {
-                    out->efi_desc_count = (uint32_t)(hdr.memory_size / hdr.descriptor_size);
+                size_t hdr_aligned = (sizeof(struct efi_map_header) + 15U) & ~(size_t)15U;
+                if (len >= hdr_aligned && hdr.descriptor_size > 0ULL) {
+                    uint64_t avail = len - hdr_aligned;
+                    uint64_t map_bytes = hdr.memory_size < avail ? hdr.memory_size : avail;
+                    out->has_efi_map = true;
+                    out->efi_map_data = payload + hdr_aligned;
+                    out->efi_map_bytes = map_bytes;
+                    out->efi_desc_size = hdr.descriptor_size;
+                    out->efi_desc_version = hdr.descriptor_version;
+                    out->efi_desc_count = (uint32_t)(map_bytes / hdr.descriptor_size);
                 }
             } else if (md == MODINFOMD_EFI_FB && len >= sizeof(struct efi_fb)) {
                 struct efi_fb fb = {};
@@ -135,7 +139,7 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
 }
 
 void arch_print_boot_info(const mb_boot_info_t *MB_NONNULL info) {
-    arch_early_puts("ModernBSD M0 booting on ");
+    arch_early_puts("ModernBSD booting on ");
     arch_early_puts(arch_isa_name());
     arch_early_puts("\n");
 

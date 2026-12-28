@@ -1,0 +1,602 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * Lockless-thread SMP scheduler, per-CPU priority run queues, idle loop,
+ * thread spawn/join/reaper, and random-preemption stress mode (docs/lld/threads.md).
+ */
+
+#include <arch/boot.h>
+#include <arch/context.h>
+#include <arch/percpu.h>
+#include <arch/platform.h>
+#include <core/debug.h>
+#include <core/exec.h>
+#include <core/mem.h>
+#include <mb/log.h>
+#include <mb/mem.h>
+
+typedef struct {
+    mb_spinlock_t lock;
+    mb_list_t ready MB_GUARDED_BY(lock);
+    atomic_uint_least32_t ready_count;
+    atomic_uint_least32_t is_idle;
+    atomic_uint_least32_t needs_resched;
+    mb_thread_t *MB_NULLABLE idle_thread;
+} cpu_rq_t;
+
+static alignas(64) cpu_rq_t g_rq[MB_MAX_CPUS];
+
+static mb_spinlock_t g_threads_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_THREADS);
+static mb_list_t g_all_threads MB_GUARDED_BY(g_threads_lock);
+static mb_list_t g_dead_threads MB_GUARDED_BY(g_threads_lock);
+static mb_wait_list_t g_reaper_wait MB_GUARDED_BY(g_threads_lock);
+static atomic_uint_least32_t g_next_tid = 100001U;
+static atomic_uint_least32_t g_rr_cpu = 0U;
+
+static atomic_bool g_random_preempt = false;
+static atomic_uint_least64_t g_prng_state = 0x9e3779b97f4a7c15ULL;
+
+static uint64_t next_rand64(void) {
+    uint64_t x = atomic_load_explicit(&g_prng_state, memory_order_relaxed);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    atomic_store_explicit(&g_prng_state, x, memory_order_relaxed);
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+void mb_sched_set_random_preempt(bool enabled, uint64_t seed) {
+    if (seed != 0ULL) {
+        atomic_store_explicit(&g_prng_state, seed, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_random_preempt, enabled, memory_order_release);
+}
+
+mb_thread_t *MB_NONNULL mb_current_thread(void) {
+    mb_thread_t *t = (mb_thread_t *)arch_current_thread();
+    if (t == nullptr) {
+        mb_platform_panic("mb_current_thread called before thread adoption");
+    }
+    return t;
+}
+
+void mb_sched_init_cpu(uint32_t cpu_id, mb_thread_t *MB_NONNULL idle_th) {
+    if (cpu_id >= MB_MAX_CPUS) {
+        return;
+    }
+    cpu_rq_t *rq = &g_rq[cpu_id];
+    rq->lock = (mb_spinlock_t)MB_SPINLOCK_INIT_RANK(MB_RANK_RUNQ);
+    mb_spin_lock(&rq->lock);
+    mb_list_init(&rq->ready);
+    mb_spin_unlock(&rq->lock);
+    atomic_init(&rq->ready_count, 0U);
+    atomic_init(&rq->is_idle, 0U);
+    atomic_init(&rq->needs_resched, 0U);
+    rq->idle_thread = idle_th;
+}
+
+void mb_sched_global_init(void) MB_REQUIRES(!&g_threads_lock);
+void mb_sched_global_init(void) {
+    mb_spin_lock(&g_threads_lock);
+    mb_list_init(&g_all_threads);
+    mb_list_init(&g_dead_threads);
+    mb_wait_list_init(&g_reaper_wait);
+    mb_spin_unlock(&g_threads_lock);
+}
+
+void mb_sched_register_thread(mb_thread_t *MB_NONNULL t) MB_REQUIRES(!&g_threads_lock);
+void mb_sched_register_thread(mb_thread_t *MB_NONNULL t) {
+    mb_spin_lock(&g_threads_lock);
+    mb_list_push_back(&g_all_threads, &t->all_link);
+    mb_spin_unlock(&g_threads_lock);
+}
+
+size_t mb_sched_ps_snapshot(mb_dump_thread_t *MB_NONNULL out, size_t max_threads)
+    MB_REQUIRES(!&g_threads_lock);
+size_t mb_sched_ps_snapshot(mb_dump_thread_t *MB_NONNULL out, size_t max_threads) {
+    size_t n = 0U;
+    mb_spin_lock(&g_threads_lock);
+    MB_LIST_FOR_EACH(pos, &g_all_threads) {
+        if (n >= max_threads) {
+            break;
+        }
+        mb_thread_t *t = MB_CONTAINER_OF(pos, mb_thread_t, all_link);
+        mb_dump_thread_t *d = &out[n++];
+        memset(d, 0, sizeof(*d));
+        d->tid = t->tid;
+        d->cpu_id = atomic_load_explicit(&t->on_cpu, memory_order_relaxed);
+        d->state = (uint8_t)t->state;
+        d->priority = atomic_load_explicit(&t->priority, memory_order_relaxed);
+        d->base_priority = t->base_priority;
+        memcpy(d->name, t->name, sizeof(d->name));
+    }
+    mb_spin_unlock(&g_threads_lock);
+    return n;
+}
+
+static void insert_sorted_locked(cpu_rq_t *MB_NONNULL rq, mb_thread_t *MB_NONNULL t)
+    MB_REQUIRES(rq->lock) {
+    uint8_t tp = atomic_load_explicit(&t->priority, memory_order_seq_cst);
+    MB_LIST_FOR_EACH(pos, &rq->ready) {
+        mb_thread_t *cur = MB_CONTAINER_OF(pos, mb_thread_t, rq_link);
+        uint8_t cp = atomic_load_explicit(&cur->priority, memory_order_relaxed);
+        if (tp < cp) {
+            /* Insert t immediately before cur. */
+            t->rq_link.next = pos;
+            t->rq_link.prev = pos->prev;
+            pos->prev->next = &t->rq_link;
+            pos->prev = &t->rq_link;
+            return;
+        }
+    }
+    mb_list_push_back(&rq->ready, &t->rq_link);
+}
+
+static uint32_t choose_target_cpu(const mb_thread_t *MB_NONNULL t) {
+    uint32_t online = mb_online_cpu_count();
+    if (online == 0U) {
+        online = 1U;
+    }
+    if (t->cpu_binding != MB_CPU_NONE && t->cpu_binding < online) {
+        return t->cpu_binding;
+    }
+    /* Prefer an idle CPU first for immediate SMP utilization. */
+    for (uint32_t i = 0U; i < online; i++) {
+        if (atomic_load_explicit(&g_rq[i].is_idle, memory_order_acquire) != 0U) {
+            return i;
+        }
+    }
+    /* Otherwise pick the least-loaded CPU using round-robin tie-breaking. */
+    uint32_t start = atomic_fetch_add_explicit(&g_rr_cpu, 1U, memory_order_relaxed) % online;
+    uint32_t best = start;
+    uint32_t best_len = atomic_load_explicit(&g_rq[start].ready_count, memory_order_relaxed);
+    for (uint32_t k = 1U; k < online; k++) {
+        uint32_t c = (start + k) % online;
+        uint32_t len = atomic_load_explicit(&g_rq[c].ready_count, memory_order_relaxed);
+        if (len < best_len) {
+            best = c;
+            best_len = len;
+        }
+    }
+    return best;
+}
+
+void mb_sched_make_ready(mb_thread_t *MB_NONNULL t) {
+    if (t->is_idle || t->state == MB_TH_DEAD) {
+        return;
+    }
+    uint32_t target = choose_target_cpu(t);
+    cpu_rq_t *rq = &g_rq[target];
+
+    mb_spin_lock(&rq->lock);
+    t->state = MB_TH_RUNNABLE;
+    atomic_store_explicit(&t->queued_on, target, memory_order_seq_cst);
+    insert_sorted_locked(rq, t);
+    atomic_fetch_add_explicit(&rq->ready_count, 1U, memory_order_seq_cst);
+    mb_spin_unlock(&rq->lock);
+
+    /* Dekker barrier paired with idle loop's is_idle store (docs/lld/threads.md). */
+    atomic_thread_fence(memory_order_seq_cst);
+    arch_fence_after_seq_cst();
+
+    uint32_t my_cpu = arch_cpu_id();
+    if (target != my_cpu) {
+        atomic_store_explicit(&rq->needs_resched, 1U, memory_order_release);
+        if (atomic_load_explicit(&rq->is_idle, memory_order_seq_cst) != 0U) {
+            mb_send_ipi_to(target, 0U /* MB_IPI_RESCHED */);
+        } else {
+            mb_send_ipi_to(target, 0U);
+        }
+    } else {
+        mb_thread_t *cur = mb_current_thread();
+        uint8_t tp = atomic_load_explicit(&t->priority, memory_order_relaxed);
+        uint8_t cp = atomic_load_explicit(&cur->priority, memory_order_relaxed);
+        if (cur->is_idle || tp < cp) {
+            atomic_store_explicit(&rq->needs_resched, 1U, memory_order_release);
+        }
+    }
+}
+
+void mb_thread_set_priority(mb_thread_t *MB_NONNULL t, uint8_t new_prio) {
+    /* Pair seq_cst store of priority with seq_cst load of queued_on (docs/lld/threads.md). */
+    atomic_store_explicit(&t->priority, new_prio, memory_order_seq_cst);
+    arch_fence_after_seq_cst();
+    uint32_t qcpu = atomic_load_explicit(&t->queued_on, memory_order_seq_cst);
+    if (qcpu != MB_CPU_NONE && qcpu < MB_MAX_CPUS) {
+        cpu_rq_t *rq = &g_rq[qcpu];
+        mb_spin_lock(&rq->lock);
+        if (atomic_load_explicit(&t->queued_on, memory_order_relaxed) == qcpu) {
+            mb_list_remove(&t->rq_link);
+            insert_sorted_locked(rq, t);
+            atomic_store_explicit(&rq->needs_resched, 1U, memory_order_release);
+        }
+        mb_spin_unlock(&rq->lock);
+        if (qcpu != arch_cpu_id()) {
+            mb_send_ipi_to(qcpu, 0U);
+        }
+    }
+}
+
+void mb_sched_request_resched(uint32_t cpu_id) {
+    if (cpu_id < MB_MAX_CPUS) {
+        atomic_store_explicit(&g_rq[cpu_id].needs_resched, 1U, memory_order_release);
+    }
+}
+
+bool mb_sched_needs_resched(uint32_t cpu_id) {
+    if (cpu_id >= MB_MAX_CPUS) {
+        return false;
+    }
+    return atomic_load_explicit(&g_rq[cpu_id].needs_resched, memory_order_acquire) != 0U;
+}
+
+static mb_thread_t *MB_NULLABLE pick_next_from_rq(uint32_t my_cpu, uint32_t rq_cpu) {
+    cpu_rq_t *rq = &g_rq[rq_cpu];
+    mb_spin_lock(&rq->lock);
+    if (mb_list_empty(&rq->ready)) {
+        mb_spin_unlock(&rq->lock);
+        return nullptr;
+    }
+
+    mb_thread_t *chosen = nullptr;
+    bool rand_mode = atomic_load_explicit(&g_random_preempt, memory_order_relaxed);
+    size_t skip = rand_mode ? (size_t)(next_rand64() % 4ULL) : 0U;
+    size_t seen = 0U;
+
+    MB_LIST_FOR_EACH(pos, &rq->ready) {
+        mb_thread_t *cand = MB_CONTAINER_OF(pos, mb_thread_t, rq_link);
+        /* Lockless-thread stack safety: never steal a thread whose stack is still on another CPU. */
+        uint32_t on = atomic_load_explicit(&cand->on_cpu, memory_order_acquire);
+        if (on != MB_CPU_NONE && on != my_cpu) {
+            continue;
+        }
+        if (rq_cpu != my_cpu && (cand->pin_count > 0U || cand->cpu_binding != MB_CPU_NONE)) {
+            continue;
+        }
+        chosen = cand;
+        if (seen >= skip) {
+            break;
+        }
+        seen++;
+    }
+
+    if (chosen != nullptr) {
+        mb_list_remove(&chosen->rq_link);
+        atomic_store_explicit(&chosen->queued_on, MB_CPU_NONE, memory_order_seq_cst);
+        atomic_fetch_sub_explicit(&rq->ready_count, 1U, memory_order_seq_cst);
+    }
+    mb_spin_unlock(&rq->lock);
+    return chosen;
+}
+
+static void wake_joiners_and_reaper(mb_thread_t *MB_NONNULL dead_th) MB_REQUIRES(!&g_threads_lock) {
+    mb_thread_t *to_wake[16];
+    size_t n_wake = 0U;
+
+    mb_spin_lock(&g_threads_lock);
+    dead_th->exited = true;
+    while (!mb_list_empty(&dead_th->join_waiters) && n_wake < MB_ARRAY_LEN(to_wake)) {
+        mb_list_t *node = mb_list_pop_front(&dead_th->join_waiters);
+        if (node != nullptr) {
+            mb_thread_t *w = MB_CONTAINER_OF(node, mb_thread_t, wait_link);
+            uint32_t exp = MB_WAIT_WAITING;
+            if (atomic_compare_exchange_strong_explicit(
+                    &w->wait_state, &exp, MB_WAIT_WOKEN, memory_order_acq_rel,
+                    memory_order_acquire)) {
+                to_wake[n_wake++] = w;
+            }
+        }
+    }
+    mb_list_push_back(&g_dead_threads, &dead_th->dead_link);
+    if (!mb_list_empty(&g_reaper_wait.waiters) && n_wake < MB_ARRAY_LEN(to_wake)) {
+        mb_list_t *node = mb_list_pop_front(&g_reaper_wait.waiters);
+        if (node != nullptr) {
+            mb_thread_t *rw = MB_CONTAINER_OF(node, mb_thread_t, wait_link);
+            uint32_t exp = MB_WAIT_WAITING;
+            if (atomic_compare_exchange_strong_explicit(
+                    &rw->wait_state, &exp, MB_WAIT_WOKEN, memory_order_acq_rel,
+                    memory_order_acquire)) {
+                to_wake[n_wake++] = rw;
+            }
+        }
+    }
+    mb_spin_unlock(&g_threads_lock);
+
+    /* Wake outside g_threads_lock (rank 90) so WITNESS rank 80 (RUNQ) is never inverted. */
+    for (size_t i = 0U; i < n_wake; i++) {
+        mb_sched_make_ready(to_wake[i]);
+    }
+}
+
+void mb_sched_finish_switch(mb_thread_t *MB_NULLABLE prev) MB_REQUIRES(!&g_threads_lock) {
+    if (prev == nullptr) {
+        return;
+    }
+    /* Release stack ownership now that we are executing on the next thread's stack. */
+    atomic_store_explicit(&prev->on_cpu, MB_CPU_NONE, memory_order_release);
+    if (prev->state == MB_TH_DEAD) {
+        wake_joiners_and_reaper(prev);
+    }
+}
+
+void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lock) {
+    /* Must be invoked with interrupts masked and zero spinlocks held. */
+    mb_rank_assert_no_spinlocks("mb_sched_reschedule");
+
+    uint32_t cid = arch_cpu_id();
+    cpu_rq_t *rq = &g_rq[cid];
+    mb_thread_t *cur = mb_current_thread();
+
+    atomic_store_explicit(&rq->needs_resched, 0U, memory_order_relaxed);
+
+    if (cur->pin_count > 0U && (reason == MB_SCHED_PREEMPT || reason == MB_SCHED_YIELD)) {
+        atomic_store_explicit(&rq->needs_resched, 1U, memory_order_relaxed);
+        return;
+    }
+
+    /* Re-enqueue current thread if still runnable (not blocking, exiting, or idle). */
+    if (!cur->is_idle) {
+        if (reason == MB_SCHED_PREEMPT || reason == MB_SCHED_YIELD) {
+            mb_spin_lock(&rq->lock);
+            cur->state = MB_TH_RUNNABLE;
+            atomic_store_explicit(&cur->queued_on, cid, memory_order_seq_cst);
+            insert_sorted_locked(rq, cur);
+            atomic_fetch_add_explicit(&rq->ready_count, 1U, memory_order_seq_cst);
+            mb_spin_unlock(&rq->lock);
+        } else if (reason == MB_SCHED_BLOCK) {
+            cur->state = MB_TH_BLOCKED;
+        } else if (reason == MB_SCHED_EXIT) {
+            cur->state = MB_TH_DEAD;
+        }
+    }
+
+    mb_thread_t *next = pick_next_from_rq(cid, cid);
+    if (next == nullptr) {
+        /* Work-stealing from peer CPUs when local run queue is empty. */
+        uint32_t online = mb_online_cpu_count();
+        for (uint32_t k = 1U; k < online; k++) {
+            uint32_t peer = (cid + k) % online;
+            next = pick_next_from_rq(cid, peer);
+            if (next != nullptr) {
+                break;
+            }
+        }
+    }
+    if (next == nullptr) {
+        next = rq->idle_thread;
+    }
+    if (next == nullptr) {
+        mb_platform_panic("mb_sched_reschedule: no idle thread");
+    }
+
+    if (next == cur) {
+        cur->state = MB_TH_RUNNING;
+        atomic_store_explicit(&cur->on_cpu, cid, memory_order_release);
+        return;
+    }
+
+    next->state = MB_TH_RUNNING;
+    atomic_store_explicit(&next->on_cpu, cid, memory_order_release);
+    arch_set_current_thread(next, next->stack_top);
+
+    mb_thread_t *left = (mb_thread_t *)arch_context_switch(&cur->saved_sp, next->saved_sp, cur);
+    mb_sched_finish_switch(left);
+}
+
+void mb_yield(void) MB_REQUIRES(!&g_threads_lock) {
+    uint64_t irq = arch_irq_save_disable();
+    mb_sched_reschedule(MB_SCHED_YIELD);
+    arch_irq_restore(irq);
+}
+
+void mb_pin(void) {
+    mb_thread_t *cur = mb_current_thread();
+    cur->pin_count++;
+}
+
+void mb_unpin(void) MB_REQUIRES(!&g_threads_lock) {
+    mb_thread_t *cur = mb_current_thread();
+    if (cur->pin_count == 0U) {
+        mb_platform_panic("mb_unpin underflow");
+    }
+    cur->pin_count--;
+    if (cur->pin_count == 0U && mb_sched_needs_resched(arch_cpu_id()) && mb_rank_depth() == 0U) {
+        mb_yield();
+    }
+}
+
+/* Called right after a spinlock restores IRQs (foundation/src/sync.c). */
+void mb_platform_post_irq_enable(void) MB_REQUIRES(!&g_threads_lock) {
+    if (!arch_irq_is_enabled() || arch_current_thread() == nullptr || mb_rank_depth() != 0U) {
+        return;
+    }
+    mb_thread_t *cur = mb_current_thread();
+    if (cur->is_idle || cur->pin_count > 0U) {
+        return;
+    }
+    uint32_t cid = arch_cpu_id();
+    bool do_preempt = mb_sched_needs_resched(cid);
+    if (!do_preempt && atomic_load_explicit(&g_random_preempt, memory_order_relaxed)) {
+        if ((next_rand64() & 7ULL) == 0ULL &&
+            atomic_load_explicit(&g_rq[cid].ready_count, memory_order_relaxed) > 0U) {
+            do_preempt = true;
+        }
+    }
+    if (do_preempt) {
+        uint64_t irq = arch_irq_save_disable();
+        mb_sched_reschedule(MB_SCHED_PREEMPT);
+        arch_irq_restore(irq);
+    }
+}
+
+void mb_sched_tick_irq(void) {
+    uint32_t cid = arch_cpu_id();
+    if (atomic_load_explicit(&g_rq[cid].ready_count, memory_order_relaxed) > 0U) {
+        atomic_store_explicit(&g_rq[cid].needs_resched, 1U, memory_order_release);
+    }
+}
+
+static void thread_trampoline(void *MB_NULLABLE left_thread, uint64_t arg)
+    MB_REQUIRES(!&g_threads_lock) {
+    mb_sched_finish_switch((mb_thread_t *)left_thread);
+    mb_thread_t *self = mb_current_thread();
+    mb_thread_fn_t fn = self->entry;
+    void *fn_arg = (void *)(uintptr_t)arg;
+    arch_irq_enable();
+    if (fn != nullptr) {
+        fn(fn_arg);
+    }
+    mb_thread_exit();
+}
+
+void mb_thread_release(mb_thread_t *MB_NONNULL t) MB_REQUIRES(!&g_threads_lock) {
+    if (!mb_ref_release(&t->refs)) {
+        return;
+    }
+    mb_spin_lock(&g_threads_lock);
+    mb_list_remove(&t->all_link);
+    mb_spin_unlock(&g_threads_lock);
+    mb_kfree(t, sizeof(*t), alignof(mb_thread_t));
+}
+
+[[noreturn]] void mb_thread_exit(void) MB_REQUIRES(!&g_threads_lock) {
+    mb_thread_t *cur = mb_current_thread();
+    if (cur->is_idle) {
+        mb_platform_panic("idle thread attempted to exit");
+    }
+    arch_irq_disable();
+    mb_sched_reschedule(MB_SCHED_EXIT);
+    mb_platform_panic("mb_thread_exit returned from reschedule");
+}
+
+mb_errno_t mb_thread_spawn(const char *MB_NONNULL name, mb_thread_fn_t MB_NONNULL fn,
+                           void *MB_NULLABLE arg, uint8_t priority, uint32_t cpu_binding,
+                           mb_thread_t *MB_NULLABLE *MB_NULLABLE out_handle)
+    MB_REQUIRES(!&g_threads_lock) {
+    mb_thread_t *t = (mb_thread_t *)mb_kmalloc(sizeof(*t), alignof(mb_thread_t));
+    if (t == nullptr) {
+        return MB_ENOMEM;
+    }
+    memset(t, 0, sizeof(*t));
+
+    uint64_t stack_top = 0ULL;
+    mb_errno_t err = mb_kstack_alloc(&stack_top);
+    if (mb_is_err(err)) {
+        mb_kfree(t, sizeof(*t), alignof(mb_thread_t));
+        return err;
+    }
+
+    mb_ref_init(&t->refs, out_handle != nullptr ? 2U : 1U);
+    t->tid = atomic_fetch_add_explicit(&g_next_tid, 1U, memory_order_relaxed);
+    size_t nlen = strnlen(name, sizeof(t->name) - 1U);
+    memcpy(t->name, name, nlen);
+    t->name[nlen] = '\0';
+    t->stack_top = stack_top;
+    t->entry = fn;
+    t->arg = arg;
+    t->base_priority = priority;
+    atomic_init(&t->priority, priority);
+    atomic_init(&t->on_cpu, MB_CPU_NONE);
+    atomic_init(&t->wait_state, MB_WAIT_NONE);
+    atomic_init(&t->queued_on, MB_CPU_NONE);
+    t->state = MB_TH_NEW;
+    t->cpu_binding = cpu_binding;
+    mb_list_init(&t->owned_locks);
+    mb_list_init(&t->join_waiters);
+    t->saved_sp = arch_thread_prepare(stack_top, thread_trampoline, (uint64_t)(uintptr_t)arg);
+
+    mb_sched_register_thread(t);
+    if (out_handle != nullptr) {
+        *out_handle = t;
+    }
+    mb_sched_make_ready(t);
+    return MB_OK;
+}
+
+void mb_thread_join(mb_thread_t *MB_NONNULL t, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) MB_REQUIRES(!&g_threads_lock) {
+    mb_rank_assert_no_spinlocks("mb_thread_join");
+    mb_spin_lock(&g_threads_lock);
+    while (!t->exited) {
+        mb_thread_t *cur = mb_current_thread();
+        atomic_store_explicit(&cur->wait_state, MB_WAIT_WAITING, memory_order_release);
+        mb_list_push_back(&t->join_waiters, &cur->wait_link);
+        uint64_t irq = 0ULL;
+        mb_spin_unlock_keep_irq(&g_threads_lock, &irq);
+        mb_sched_reschedule(MB_SCHED_BLOCK);
+        arch_irq_restore(irq);
+        mb_spin_lock(&g_threads_lock);
+    }
+    mb_spin_unlock(&g_threads_lock);
+    mb_thread_release(t);
+}
+
+void mb_reaper_thread_fn(void *MB_NULLABLE arg) MB_REQUIRES(!&g_threads_lock);
+void mb_reaper_thread_fn(void *MB_NULLABLE arg) {
+    (void)arg;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    for (;;) {
+        mb_thread_t *dead = nullptr;
+        mb_spin_lock(&g_threads_lock);
+        if (!mb_list_empty(&g_dead_threads)) {
+            mb_list_t *node = mb_list_pop_front(&g_dead_threads);
+            if (node != nullptr) {
+                dead = MB_CONTAINER_OF(node, mb_thread_t, dead_link);
+            }
+            mb_spin_unlock(&g_threads_lock);
+        } else {
+            mb_wait_sleep(&g_threads_lock, &g_reaper_wait, 0ULL, &can_sleep);
+            mb_spin_unlock(&g_threads_lock);
+            continue;
+        }
+        if (dead != nullptr) {
+            /* Wait until stack ownership is fully released on the exiting CPU. */
+            while (atomic_load_explicit(&dead->on_cpu, memory_order_acquire) != MB_CPU_NONE) {
+                arch_cpu_relax();
+            }
+            if (dead->stack_top != 0ULL) {
+                mb_kstack_free(dead->stack_top);
+                dead->stack_top = 0ULL;
+            }
+            mb_thread_release(dead);
+        }
+    }
+}
+
+static bool cpu_has_work(uint32_t cid) {
+    if (atomic_load_explicit(&g_rq[cid].ready_count, memory_order_seq_cst) > 0U) {
+        return true;
+    }
+    uint32_t online = mb_online_cpu_count();
+    for (uint32_t k = 1U; k < online; k++) {
+        uint32_t peer = (cid + k) % online;
+        if (atomic_load_explicit(&g_rq[peer].ready_count, memory_order_seq_cst) > 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[noreturn]] void mb_sched_idle_loop(void) MB_REQUIRES(!&g_threads_lock) {
+    uint32_t cid = arch_cpu_id();
+    cpu_rq_t *rq = &g_rq[cid];
+    for (;;) {
+        arch_irq_disable();
+        if (cpu_has_work(cid)) {
+            mb_sched_reschedule(MB_SCHED_YIELD);
+            arch_irq_enable();
+            continue;
+        }
+        atomic_store_explicit(&rq->is_idle, 1U, memory_order_seq_cst);
+        arch_fence_after_seq_cst();
+        if (cpu_has_work(cid)) {
+            atomic_store_explicit(&rq->is_idle, 0U, memory_order_relaxed);
+            mb_sched_reschedule(MB_SCHED_YIELD);
+            arch_irq_enable();
+            continue;
+        }
+        arch_idle_wait();
+        atomic_store_explicit(&rq->is_idle, 0U, memory_order_relaxed);
+    }
+}
