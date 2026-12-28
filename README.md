@@ -2,7 +2,7 @@
 
 A FreeBSD-compatible kernel in standard modern C23, BSD-2-Clause, for 64-bit UEFI machines. FreeBSD's userland gets what a stock FreeBSD kernel gives it. The inside is redesigned around KaneBSD's architecture: explicit state types, compiler-enforced locking and execution contexts, power-gated hardware access, unified device lifetimes, and first-class heterogeneous compute — written cleanly in ISO C23 without experimental language runtimes.
 
-**Status: M0 setup.** The charter, architecture, seventeen high-level design documents, roadmap, C23 cross-toolchain (`amd64`, `arm64`, `riscv64`), compiler probes, and build checks are in place. Next is the M0 loader experiment and oracle harness.
+**Status: M0 setup.** The charter, architecture, fifteen high-level design documents, roadmap, C23 cross-toolchain (`amd64`, `arm64`, `riscv64`), compiler probes, and build checks are in place. Next is the M0 loader experiment and oracle harness.
 
 ## Read in this order
 
@@ -28,8 +28,6 @@ A FreeBSD-compatible kernel in standard modern C23, BSD-2-Clause, for 64-bit UEF
 | L6 | [13 FreeBSD contract](docs/design/13-contract.md) |
 | Across | [14 Verification](docs/design/14-verification.md) |
 | L4 | [15 Kernel modules and foreign C code](docs/design/15-modules.md) |
-| L6 | [16 Darwin contract](docs/design/16-darwin-contract.md), a proposal |
-| Above | [17 The desktop](docs/design/17-desktop.md), a project beside the kernel |
 
 ## Build
 

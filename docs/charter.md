@@ -101,6 +101,7 @@ FreeBSD already has drivers for parts of these boards (`sys/riscv/spacemit`, `sy
 - A microkernel. Drivers share the kernel's address space; strict module layering, zero-raw drivers, static analysis, sanitizers, and model checking provide our safety boundaries without IPC overhead.
 - A stable binary KPI for stock FreeBSD modules.
 - Linux binary compatibility (Linuxulator), at least until the FreeBSD contract holds.
+- A Darwin/macOS compatibility contract or a custom desktop environment (D16 — out of scope). FreeBSD's packaged compositors and Xorg run over `/dev/dri` as part of the FreeBSD userland contract.
 - Upstreaming to FreeBSD. Bug reports are separate.
 - Every FreeBSD driver. We support the target boards and standard buses.
 
@@ -110,7 +111,7 @@ FreeBSD already has drivers for parts of these boards (`sys/riscv/spacemit`, `sy
 - **A file derived from FreeBSD or KaneBSD keeps its authors.** A C23 file translated from or closely following a FreeBSD source keeps that file's copyright lines and licence text in its header, adds ours, and names the source path and commit.
 - **`IMPORTS.tsv` records every derived or copied file:** its path here, source path, commit, and licence. Imported FreeBSD ABI headers stay byte-identical so a diff against `../freebsd-src` shows nothing.
 - **Not everything in a BSD tree is BSD.** `sys/contrib`, `sys/cddl`, `sys/gnu`, `sys/dts`, and `contrib` hold CDDL, GPL, dual, and other licences. Check each file's header before reading it.
-  - **GPL and LGPL code is never read and never imported** into the kernel. The optional desktop beside the kernel may *link* an LGPL library only dynamically. GPL never.
+  - **GPL and LGPL code is never read and never imported.** That includes any GPL/LGPL tree beside this one. If such a file has been read, report it before writing more code.
   - **MIT-licensed graphics sources** (DRM UAPI headers, libdrm, Mesa, MIT kernel driver files) may be read and used file by file with their SPDX tags preserved.
   - **`../KaneBSD` and `../AbyssBSD-v2` are BSD-2-Clause, by the same owner.** Their designs and permissive code may be ported with attribution.
   - **CDDL code** (OpenZFS, DTrace) is never mixed into a BSD-licensed file, and a BSD-licensed file is never translated from it. Until D6 is settled, treat OpenZFS sources as not to be read.
@@ -119,26 +120,26 @@ FreeBSD already has drivers for parts of these boards (`sys/riscv/spacemit`, `sy
 
 ## Decisions
 
-Decisions carried from KaneBSD's owner-settled baseline are marked **Settled (baseline)**; C23-specific decisions and open proposals are marked **Proposed** until confirmed by the owner.
+Decisions settled by the owner (baseline carried from KaneBSD plus ModernBSD C23 decisions on 2026-12-27) are marked **Settled**; remaining open proposals are marked **Proposed**.
 
 | # | Proposal | Alternative |
 |---|---|---|
-| D1 | **Settled (baseline).** Reference is FreeBSD `main` at `4ae5cb639ea4`, with `GENERIC` on each ISA. Moves forward early only for a blocking upstream fix, otherwise at 16.0-RELEASE and planned steps | Follow 15-STABLE |
-| D2 | **Settled (baseline).** Booted by FreeBSD's unmodified `loader.efi`, reading its metadata. Replacing `/boot/kernel` boots ModernBSD on an existing FreeBSD install | Custom UEFI bootloader |
-| D3 | **Settled (baseline).** No 32-bit FreeBSD programs (`COMPAT_FREEBSD32`) on any ISA | Keep 32-bit compatibility on x86-64/ARM64 |
-| D4 | **Settled (baseline).** Keep compatibility syscalls back to FreeBSD 14; drop FreeBSD 4–13 | Keep all `GENERIC` compat syscalls |
-| D5 | **Proposed (C23).** Language is ISO C23 (`-std=c23`) compiled with pinned Clang 23 and LLD 23, with `-Wall -Wextra -Werror -Wswitch-enum -Wthread-safety -Wthread-safety-negative -Wnullability-completeness -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero`. Compiler attributes are wrapped in `foundation/include/mb/c23.h` so GCC 16+ remains a secondary portability check | Pure ISO C23 without Clang capability/nullability static checks, or C++23 |
+| D1 | **Settled.** Reference is FreeBSD `main` at `4ae5cb639ea4`, with `GENERIC` on each ISA. Moves forward early only for a blocking upstream fix, otherwise at 16.0-RELEASE and planned steps | Follow 15-STABLE |
+| D2 | **Settled.** Booted by FreeBSD's unmodified `loader.efi`, reading its metadata. Replacing `/boot/kernel` boots ModernBSD on an existing FreeBSD install | Custom UEFI bootloader |
+| D3 | **Settled.** No 32-bit FreeBSD programs (`COMPAT_FREEBSD32`) on any ISA | Keep 32-bit compatibility on x86-64/ARM64 |
+| D4 | **Settled.** Keep compatibility syscalls back to FreeBSD 14; drop FreeBSD 4–13 | Keep all `GENERIC` compat syscalls |
+| D5 | **Settled (2026-12-27).** Language is ISO C23 (`-std=c23`) compiled with pinned Clang 23 and LLD 23, with `-Wall -Wextra -Werror -Wswitch-enum -Wthread-safety -Wthread-safety-negative -Wnullability-completeness -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero`. Compiler attributes are wrapped in `foundation/include/mb/c23.h` so GCC 16+ remains a secondary portability check | Pure ISO C23 without Clang capability/nullability static checks, or C++23 |
 | D6 | **Proposed.** UFS is the first root filesystem. ZFS direction (native clean-room C23 ZFS vs OpenZFS C module under CDDL) is decided in Z0 | OpenZFS as a foreign C module immediately |
 | D7 | **Proposed.** Native C23 ACPI table and AML interpreter in L2, tested differentially against ACPICA on the host | Link ACPICA directly (permissive C, faster bring-up, carries its own OS-layer abstractions) |
-| D8 | **Settled (baseline).** Crash dumps use our own format with our own reader; `kvm(3)` on a live kernel is not supported | FreeBSD minidump format |
-| D9 | **Settled (baseline).** DTrace and `bhyve` kernel support come after the contract holds on real hardware, with hooks designed in from the start | Omit permanently or build early |
-| D10 | **Settled (baseline).** ISA baselines: x86-64 Ivy Bridge (Mac Pro 6,1); ARM64 ARMv8.2 (shared by Sky1 and SC8280XP); RV64GC with RVA22 detected at runtime | Higher baselines dropping older target boards |
-| D11 | **Settled (baseline).** Graphics userland is unmodified libdrm and Mesa over `/dev/dri` with FreeBSD's ioctl encoding and discovery | Custom graphics userspace interface |
+| D8 | **Settled.** Crash dumps use our own format with our own reader; `kvm(3)` on a live kernel is not supported | FreeBSD minidump format |
+| D9 | **Settled.** DTrace and `bhyve` kernel support come after the contract holds on real hardware, with hooks designed in from the start | Omit permanently or build early |
+| D10 | **Settled.** ISA baselines: x86-64 Ivy Bridge (Mac Pro 6,1); ARM64 ARMv8.2 (shared by Sky1 and SC8280XP); RV64GC with RVA22 detected at runtime | Higher baselines dropping older target boards |
+| D11 | **Settled.** Graphics userland is unmodified libdrm and Mesa over `/dev/dri` with FreeBSD's ioctl encoding and discovery | Custom graphics userspace interface |
 | D12 | **Proposed.** Performance bar: within ~5% of stock on micro-benchmarks and ~1% on broad benchmarks, enforced from M7 | Set bar after M6 measurements |
-| D13 | **Proposed (C23).** Front-door CLI (`./mb`), ABI generators, and model checker (`check/`) are written in standard C23 (with minimal Python only if needed for offline trace analysis, or pure C23 everywhere) so the entire repo uses one language | Python or Rust for host tooling |
+| D13 | **Settled (2026-12-27).** Front-door CLI (`./mb`), ABI generators, and model checker (`check/`) are written in standard C23 so the entire repository uses one language | Python or Rust for host tooling |
 | D14 | **Proposed.** Native C23 DRM core and GPU drivers (following AbyssBSD-v2 / KaneBSD), no LinuxKPI, no `drm-kmod`, zero raw-boundary escapes in drivers | LinuxKPI + `drm-kmod` |
 | D15 | **Proposed.** Native NVIDIA driver written solely from `../chinese-wall/specs/nvidia-nova` | NVIDIA binary/foreign kernel modules |
-| D16 | **Proposed.** Optional Darwin contract (Track X) and native desktop (Track U) remain cleanly decoupled beside the FreeBSD core, settled after M4/X0 | Exclude Darwin contract permanently |
+| D16 | **Settled (2026-12-27): Out of scope.** No Darwin/macOS compatibility contract (Track X) and no custom desktop project (Track U); ModernBSD focuses exclusively on FreeBSD modernization | Add a second Darwin contract and custom desktop |
 
 ## Milestones
 

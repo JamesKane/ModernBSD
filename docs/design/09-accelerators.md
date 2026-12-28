@@ -20,7 +20,7 @@ This follows the proven architecture of `../AbyssBSD-v2` and `../KaneBSD`: keep 
 ## Layering
 
 ```text
- userland   Mesa · libdrm · compositors · desktop
+ userland   Mesa · libdrm · compositors
  ─────────────────────────────────────────────────────────────────────────────
  L6         /dev/dri/cardN, renderDN · dma-buf & sync-file descriptors
  ─────────────────────────────────────────────────────────────────────────────

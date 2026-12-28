@@ -45,14 +45,9 @@ flowchart LR
   M6 --> G3["G3: Sky1 display"]
   G1 --> G3 --> G4["G4: Mali"] --> M8
   M5 --> H["H: input and sound"]
-  G1 --> U4["U4: desktop"]
-  M4 --> U4
-  H --> U4
   M7 --> G4
   M4 --> K["K: modules"]
   M3 --> Z["Z: ZFS"]
-  M4 --> X["X: Darwin contract"]
-  G1 --> X
 ```
 
 | # | Milestone | Size | Exit test | LLDs |
@@ -77,19 +72,17 @@ flowchart LR
 | [**H** Input and sound](#track-h-input-and-sound) | H1 with G1; H2–H3 after M6 USB | `/dev/input`, USB HID, `/dev/dsp` |
 | [**K** Modules](#track-k-modules) | After M4 | Native C23 ELF `.ko` kernel linker and `kldload`/`kldunload` |
 | [**Z** ZFS](#track-z-zfs) | Z0 any time; Z1 after M3 | D6 decision, then ZFS read → write → root |
-| [**U** The desktop](#track-u-the-desktop) | U0–U3 on stock FreeBSD; U4 after G2 & H1 | Native desktop over both userlands |
-| [**X** Darwin contract](#track-x-darwin-contract) | *Proposed (D16).* X1 after M4 | Optional unmodified 64-bit macOS applications |
 
 ## Decisions due
 
+D1–D5, D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
+
 | Before | Settle | Reason |
 |---|---|---|
-| M0 Step 3 | D5 (C23 toolchain/flags), D13 (C23 host tools) | Locks in compiler baseline and `./mb` harness |
 | M3 starts | D6 first half (UFS first) | Second half (ZFS approach) settled in Z0 |
 | M6 starts | D7 (native C23 AML vs ACPICA), D12 (performance bar) | First real ACPI bytecode and hardware benchmarks |
 | G1 starts | D14 (native DRM & GPU drivers) | Shapes L5 accel and L4 graphics |
 | G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
-| X1 starts | D16 (Darwin contract go/no-go) | Gates Track X |
 
 ## M0: Foundations
 
@@ -258,7 +251,3 @@ flowchart LR
 - **Z1:** Read-only ZFS import verified by checksums against stock pools — ✎ **`zfs-read`** (P).
 - **Z2:** Read-write ZFS scrubbing clean on stock after random power cuts — ✎ **`zfs-write`** (C, D).
 - **Z3:** Unmodified root-on-ZFS boot with `zfs`, `zpool`, `bectl`.
-
-### Track U (Desktop) & Track X (Darwin contract)
-- **Track U:** Separate desktop repo over Otorongo; kernel owes `inotify` (M4), G1–G2, H1, and `rtprio`.
-- **Track X (proposed, D16):** `lib/macho`, Darwin syscall/errno layer, 16 KiB ARM64 page contract, `services/mach` (semaphores then ports/messages), after M4 if approved.

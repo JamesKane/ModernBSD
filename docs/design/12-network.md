@@ -29,7 +29,7 @@ Keeps everything that makes `mbuf` fast: external counted storage for zero-copy 
  interfaces     L4 driver ops table [08]; multi-queue; RSS; offloads
 ```
 
-- **Sockets:** exact FreeBSD contract for options, watermarks, `kqueue`/`poll`, `SCM_RIGHTS` descriptor passing (with cycle collection shared with future Mach ports if Track X is accepted), `SO_REUSEPORT_LB`, `sendfile`, and error codes. UNIX-domain sockets come first (M4).
+- **Sockets:** exact FreeBSD contract for options, watermarks, `kqueue`/`poll`, `SCM_RIGHTS` descriptor passing (with cycle collection), `SO_REUSEPORT_LB`, `sendfile`, and error codes. UNIX-domain sockets come first (M4).
 - **TCP:** pure C23 `lib/tcp` state machine tested on the host with scripted packet traces and differentially against stock FreeBSD over virtual links with loss and reordering. Pluggable `const struct mb_tcp_cc_ops *` supports NewReno and CUBIC first.
 - **Configuration:** L6 decodes `SIOC*` ioctls, routing sockets, and netlink into typed requests; routing-socket and netlink notifications are two L6 renderings of one internal event type.
 - **`pf`:** `/dev/pf` `nvlist` ioctls match `pfctl`; filter hooks return a mandatory `[[nodiscard]] enum mb_pfil_verdict` (`PASS`, `DROP`, `CONSUMED`) checked by `-Wswitch-enum`.
