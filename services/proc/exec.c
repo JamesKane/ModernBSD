@@ -13,6 +13,7 @@
 #include <core/vm.h>
 #include <lib/elf.h>
 #include <mb/mem.h>
+#include <services/event.h>
 #include <services/proc.h>
 
 /* FreeBSD ELF64 auxv types (sys/elf_common.h). */
@@ -525,7 +526,7 @@ mb_errno_t mb_proc_execve(mb_proc_t *MB_NONNULL p, const char *MB_NONNULL path,
         mb_fdtable_close_cloexec(p->fds);
     }
 
-    /* Update comm to basename of cur_path. */
+    /* Update comm, exec_path, and saved flat argv (for ps/top/procstat/w). */
     const char *base = sc->cur_path;
     for (const char *c = sc->cur_path; *c != '\0'; c++) {
         if (*c == '/') {
@@ -536,10 +537,51 @@ mb_errno_t mb_proc_execve(mb_proc_t *MB_NONNULL p, const char *MB_NONNULL path,
     memcpy(p->comm, base, blen);
     p->comm[blen] = '\0';
 
+    size_t ep_len = strnlen(sc->cur_path, sizeof(p->exec_path) - 1U);
+    memcpy(p->exec_path, sc->cur_path, ep_len);
+    p->exec_path[ep_len] = '\0';
+
+    size_t ap = 0U;
+    for (size_t i = 0U; i < argc && ap + 2U < MB_PROC_ARGS_CAP; i++) {
+        if (sc->cur_argv[i] == nullptr) {
+            continue;
+        }
+        size_t al = strnlen(sc->cur_argv[i], MB_PROC_ARGS_CAP - ap - 1U);
+        memcpy(p->args_flat + ap, sc->cur_argv[i], al);
+        ap += al;
+        p->args_flat[ap++] = '\0';
+    }
+    p->args_flat_len = ap;
+
+    /* Handle setuid/setgid bits on executable vnode. */
+    if ((file_attr.mode & (04000U | 02000U)) != 0U) {
+        mb_cred_t *old_c = nullptr;
+        mb_spin_lock(&p->lock);
+        mb_cred_t *nc = mb_cred_clone(p->cred);
+        if (nc != nullptr) {
+            if ((file_attr.mode & 04000U) != 0U) {
+                nc->euid = file_attr.uid;
+                nc->suid = file_attr.uid;
+            }
+            if ((file_attr.mode & 02000U) != 0U) {
+                nc->egid = file_attr.gid;
+                nc->sgid = file_attr.gid;
+            }
+            nc->issetugid = true;
+            old_c = p->cred;
+            p->cred = nc;
+        }
+        mb_spin_unlock(&p->lock);
+        if (old_c != nullptr) {
+            mb_cred_release(old_c);
+        }
+    }
+
     mb_spin_lock(&p->lock);
     mb_sigstate_on_exec(&p->sigs);
     p->sigfastblock_ua = 0ULL;
     mb_spin_unlock(&p->lock);
+    mb_kq_notify_proc(p->pid, MB_NOTE_EXEC, 0);
 
     arch_user_init_frame(tf, entry_pc, init_sp, init_sp);
     mb_kfree(sc, sizeof(*sc), alignof(exec_scratch_t));

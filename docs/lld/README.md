@@ -30,3 +30,9 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M3 | [`page-cache`](page-cache.md) | Accepted & implemented (2026-12-27) |
 | M3 | [`reclamation`](reclamation.md) | Accepted & implemented (2026-12-27) |
 | M3 | [`ufs`](ufs.md) | Accepted & implemented (2026-12-27) |
+| M4 | [`signals-and-terminals`](signals-and-terminals.md) | Accepted & implemented (2026-12-28) |
+| M4 | [`kqueue`](kqueue.md) | Accepted & implemented (2026-12-28) |
+| M4 | [`umtx`](umtx.md) | Accepted & implemented (2026-12-28) |
+| M4 | [`sysctl-projection`](sysctl-projection.md) | Accepted & implemented (2026-12-28) |
+| M4 | [`authorization`](authorization.md) | Accepted & implemented (2026-12-28) |
+| M4 | [`sockets`](sockets.md) | Accepted & implemented (2026-12-28) |

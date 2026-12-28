@@ -64,3 +64,31 @@ arch_table_switch:
     movq %rdi, %cr3
     ret
 .size arch_table_switch, . - arch_table_switch
+
+.globl arch_fpu_save
+.type arch_fpu_save, @function
+arch_fpu_save:
+    movq %cr0, %rax
+    andq $~((1 << 2) | (1 << 3)), %rax
+    orq $(1 << 1), %rax
+    movq %rax, %cr0
+    movq %cr4, %rax
+    orq $((1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
+    fxsave64 (%rdi)
+    ret
+.size arch_fpu_save, . - arch_fpu_save
+
+.globl arch_fpu_restore
+.type arch_fpu_restore, @function
+arch_fpu_restore:
+    movq %cr0, %rax
+    andq $~((1 << 2) | (1 << 3)), %rax
+    orq $(1 << 1), %rax
+    movq %rax, %cr0
+    movq %cr4, %rax
+    orq $((1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
+    fxrstor64 (%rdi)
+    ret
+.size arch_fpu_restore, . - arch_fpu_restore

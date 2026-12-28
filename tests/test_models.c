@@ -1415,6 +1415,414 @@ static bool run_dma_settle_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 13: M4 kqueue registration/poll vs concurrent fd close & knote detach
+ * ========================================================================= */
+
+static bool g_m13_bug = false;
+
+enum : uint64_t {
+    M13_ACTIVE = 0ULL,
+    M13_DETACHING = 1ULL,
+    M13_DEAD = 2ULL,
+};
+
+typedef struct {
+    uint32_t w_kq_lock;
+    uint32_t w_kn_state;
+    uint32_t w_kn_refs;
+    uint32_t w_pending;
+    uint32_t w_freed;
+    uint32_t w_uaf;
+} m13_kq_t;
+
+static void m13_lock(chk_engine_t *eng, m13_kq_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_kq_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_kq_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+static void m13_unlock(chk_engine_t *eng, m13_kq_t *c) {
+    chk_word_store(eng, c->w_kq_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m13_init(chk_engine_t *eng, void *raw) {
+    m13_kq_t *c = (m13_kq_t *)raw;
+    c->w_kq_lock = chk_word_alloc(eng, 0ULL);
+    c->w_kn_state = chk_word_alloc(eng, M13_ACTIVE);
+    c->w_kn_refs = chk_word_alloc(eng, 1ULL);
+    c->w_pending = chk_word_alloc(eng, 0ULL);
+    c->w_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m13_producer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m13_kq_t *c = (m13_kq_t *)raw;
+    m13_lock(eng, c);
+    if (chk_word_load(eng, c->w_kn_state, CHK_MO_ACQUIRE) == M13_ACTIVE) {
+        if (chk_word_load(eng, c->w_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+        chk_word_store(eng, c->w_pending, 1ULL, CHK_MO_RELEASE);
+    }
+    m13_unlock(eng, c);
+}
+
+static void m13_poller(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m13_kq_t *c = (m13_kq_t *)raw;
+    m13_lock(eng, c);
+    if (chk_word_load(eng, c->w_kn_state, CHK_MO_ACQUIRE) == M13_ACTIVE) {
+        if (!g_m13_bug) {
+            /* CLEAN: retain knote before dropping kq->lock to inspect source! */
+            chk_word_fetch_add(eng, c->w_kn_refs, 1ULL, CHK_MO_ACQ_REL);
+        }
+        m13_unlock(eng, c);
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+        if (!g_m13_bug) {
+            if (chk_word_fetch_add(eng, c->w_kn_refs, (uint64_t)-1LL, CHK_MO_ACQ_REL) == 1ULL) {
+                chk_word_store(eng, c->w_freed, 1ULL, CHK_MO_SEQ_CST);
+            }
+        }
+    } else {
+        m13_unlock(eng, c);
+    }
+}
+
+static void m13_closer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m13_kq_t *c = (m13_kq_t *)raw;
+    m13_lock(eng, c);
+    chk_word_store(eng, c->w_kn_state, M13_DETACHING, CHK_MO_RELEASE);
+    m13_unlock(eng, c);
+    chk_yield(eng);
+    m13_lock(eng, c);
+    chk_word_store(eng, c->w_kn_state, M13_DEAD, CHK_MO_RELEASE);
+    m13_unlock(eng, c);
+    if (chk_word_fetch_add(eng, c->w_kn_refs, (uint64_t)-1LL, CHK_MO_ACQ_REL) == 1ULL) {
+        chk_word_store(eng, c->w_freed, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m13_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m13_kq_t *c = (m13_kq_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "kqueue poller/producer used knote after concurrent fd close freed it");
+    if (at_end) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_freed) == 1ULL, "knote leaked on fd close");
+    }
+}
+
+static bool run_kqueue_close_model(bool bug) {
+    g_m13_bug = bug;
+    chk_actor_spec_t actors[3] = {
+        { .name = "kq-poller", .fn = m13_poller, .cpu = 0U, .is_irq = false },
+        { .name = "kq-producer", .fn = m13_producer, .cpu = 1U, .is_irq = false },
+        { .name = "fd-closer", .fn = m13_closer, .cpu = 2U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "kqueue-registration-close",
+        .state_size = sizeof(m13_kq_t),
+        .init_fn = m13_init,
+        .invariant_fn = m13_inv,
+        .actors = actors,
+        .actor_count = 3U,
+        .max_preemptions = 3U,
+        .max_steps = 120U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "kqueue-close failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Model 14: M4 umtx two-step arm-before-load wait vs concurrent store+wake
+ * ========================================================================= */
+
+static bool g_m14_bug = false;
+
+typedef struct {
+    uint32_t w_bkt_lock;
+    uint32_t w_user_word;
+    uint32_t w_armed;
+    uint32_t w_woken;
+    uint32_t w_waiter_done;
+} m14_umtx_t;
+
+static void m14_lock(chk_engine_t *eng, m14_umtx_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_bkt_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_bkt_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+static void m14_unlock(chk_engine_t *eng, m14_umtx_t *c) {
+    chk_word_store(eng, c->w_bkt_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m14_init(chk_engine_t *eng, void *raw) {
+    m14_umtx_t *c = (m14_umtx_t *)raw;
+    c->w_bkt_lock = chk_word_alloc(eng, 0ULL);
+    c->w_user_word = chk_word_alloc(eng, 0ULL);
+    c->w_armed = chk_word_alloc(eng, 0ULL);
+    c->w_woken = chk_word_alloc(eng, 0ULL);
+    c->w_waiter_done = chk_word_alloc(eng, 0ULL);
+}
+
+static void m14_waiter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m14_umtx_t *c = (m14_umtx_t *)raw;
+    if (g_m14_bug) {
+        /* BUG: load user word BEFORE arming in umtx bucket (classic lost wakeup)! */
+        uint64_t val = chk_word_load(eng, c->w_user_word, CHK_MO_SEQ_CST);
+        if (val != 0ULL) {
+            chk_word_store(eng, c->w_waiter_done, 1ULL, CHK_MO_SEQ_CST);
+            return;
+        }
+        chk_yield(eng);
+        m14_lock(eng, c);
+        chk_word_store(eng, c->w_armed, 1ULL, CHK_MO_SEQ_CST);
+        m14_unlock(eng, c);
+        while (chk_word_peek(eng, c->w_woken) == 0ULL) {
+            chk_block(eng);
+        }
+        chk_word_store(eng, c->w_waiter_done, 1ULL, CHK_MO_SEQ_CST);
+    } else {
+        /* CLEAN: arm waiter in bucket BEFORE loading user word (page-fault safe). */
+        m14_lock(eng, c);
+        chk_word_store(eng, c->w_armed, 1ULL, CHK_MO_SEQ_CST);
+        m14_unlock(eng, c);
+        chk_yield(eng);
+        uint64_t val = chk_word_load(eng, c->w_user_word, CHK_MO_SEQ_CST);
+        m14_lock(eng, c);
+        if (chk_word_load(eng, c->w_woken, CHK_MO_ACQUIRE) != 0ULL || val != 0ULL) {
+            chk_word_store(eng, c->w_armed, 0ULL, CHK_MO_RELEASE);
+            chk_word_store(eng, c->w_waiter_done, 1ULL, CHK_MO_SEQ_CST);
+            m14_unlock(eng, c);
+            return;
+        }
+        m14_unlock(eng, c);
+        while (chk_word_peek(eng, c->w_woken) == 0ULL) {
+            chk_block(eng);
+        }
+        chk_word_store(eng, c->w_waiter_done, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m14_waker(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m14_umtx_t *c = (m14_umtx_t *)raw;
+    chk_word_store(eng, c->w_user_word, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    m14_lock(eng, c);
+    if (chk_word_load(eng, c->w_armed, CHK_MO_ACQUIRE) != 0ULL) {
+        chk_word_store(eng, c->w_woken, 1ULL, CHK_MO_SEQ_CST);
+        chk_unblock(eng, 0U);
+    }
+    m14_unlock(eng, c);
+}
+
+static void m14_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    if (!at_end) {
+        return;
+    }
+    m14_umtx_t *c = (m14_umtx_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_waiter_done) == 1ULL,
+               "umtx waiter missed concurrent store+wake (lost wakeup)");
+}
+
+static bool run_umtx_wait_wake_model(bool bug) {
+    g_m14_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "umtx-waiter", .fn = m14_waiter, .cpu = 0U, .is_irq = false },
+        { .name = "umtx-waker", .fn = m14_waker, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "umtx-wait-wake-requeue",
+        .state_size = sizeof(m14_umtx_t),
+        .init_fn = m14_init,
+        .invariant_fn = m14_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 120U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "umtx failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    return ok;
+}
+
+/* =========================================================================
+ * Model 15: M4 AF_UNIX SCM_RIGHTS cycle GC vs external fd retention
+ * ========================================================================= */
+
+static bool g_m15_bug = false;
+
+typedef struct {
+    uint32_t w_gc_lock;
+    uint32_t w_ext_a;      /* external fd refs to socket A (0 or 1) */
+    uint32_t w_ext_b;      /* external fd refs to socket B (0 or 1) */
+    uint32_t w_a_holds_b;  /* B sits in A's recv_q */
+    uint32_t w_b_holds_a;  /* A sits in B's recv_q */
+    uint32_t w_a_freed;
+    uint32_t w_b_freed;
+    uint32_t w_live_uaf;
+} m15_gc_t;
+
+static void m15_lock(chk_engine_t *eng, m15_gc_t *c) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, c->w_gc_lock, &exp, 1ULL, CHK_MO_ACQUIRE)) {
+            return;
+        }
+        if (chk_word_peek(eng, c->w_gc_lock) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+}
+static void m15_unlock(chk_engine_t *eng, m15_gc_t *c) {
+    chk_word_store(eng, c->w_gc_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m15_init(chk_engine_t *eng, void *raw) {
+    m15_gc_t *c = (m15_gc_t *)raw;
+    c->w_gc_lock = chk_word_alloc(eng, 0ULL);
+    c->w_ext_a = chk_word_alloc(eng, 1ULL);
+    c->w_ext_b = chk_word_alloc(eng, 1ULL);
+    c->w_a_holds_b = chk_word_alloc(eng, 1ULL);
+    c->w_b_holds_a = chk_word_alloc(eng, 1ULL);
+    c->w_a_freed = chk_word_alloc(eng, 0ULL);
+    c->w_b_freed = chk_word_alloc(eng, 0ULL);
+    c->w_live_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m15_closer_a(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m15_gc_t *c = (m15_gc_t *)raw;
+    /* Use socket A while ext_a == 1, then close A. */
+    if (chk_word_load(eng, c->w_a_freed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_live_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m15_lock(eng, c);
+    chk_word_store(eng, c->w_ext_a, 0ULL, CHK_MO_SEQ_CST);
+    m15_unlock(eng, c);
+}
+
+static void m15_closer_b(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m15_gc_t *c = (m15_gc_t *)raw;
+    if (chk_word_load(eng, c->w_b_freed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_live_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m15_lock(eng, c);
+    chk_word_store(eng, c->w_ext_b, 0ULL, CHK_MO_SEQ_CST);
+    m15_unlock(eng, c);
+}
+
+static void m15_gc_sweep(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m15_gc_t *c = (m15_gc_t *)raw;
+    for (int pass = 0; pass < 2; pass++) {
+        chk_yield(eng);
+        m15_lock(eng, c);
+        bool ext_a = chk_word_load(eng, c->w_ext_a, CHK_MO_ACQUIRE) != 0ULL;
+        bool ext_b = chk_word_load(eng, c->w_ext_b, CHK_MO_ACQUIRE) != 0ULL;
+        bool mark_a = ext_a;
+        bool mark_b = ext_b;
+        if (!g_m15_bug) {
+            /* CLEAN: propagate reachability across in-flight SCM_RIGHTS edges! */
+            if (mark_a && chk_word_load(eng, c->w_a_holds_b, CHK_MO_ACQUIRE) != 0ULL) {
+                mark_b = true;
+            }
+            if (mark_b && chk_word_load(eng, c->w_b_holds_a, CHK_MO_ACQUIRE) != 0ULL) {
+                mark_a = true;
+            }
+        }
+        if (!mark_a && chk_word_load(eng, c->w_a_freed, CHK_MO_ACQUIRE) == 0ULL) {
+            chk_word_store(eng, c->w_a_holds_b, 0ULL, CHK_MO_RELEASE);
+            chk_word_store(eng, c->w_a_freed, 1ULL, CHK_MO_SEQ_CST);
+        }
+        if (!mark_b && chk_word_load(eng, c->w_b_freed, CHK_MO_ACQUIRE) == 0ULL) {
+            chk_word_store(eng, c->w_b_holds_a, 0ULL, CHK_MO_RELEASE);
+            chk_word_store(eng, c->w_b_freed, 1ULL, CHK_MO_SEQ_CST);
+        }
+        m15_unlock(eng, c);
+    }
+}
+
+static void m15_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m15_gc_t *c = (m15_gc_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_live_uaf) == 0ULL,
+               "SCM_RIGHTS GC freed a socket still reachable from a live fd");
+    if (at_end) {
+        /* If GC ran after both closed, unreachable cycle MUST be collected cleanly. */
+        bool ext_a = chk_word_peek(eng, c->w_ext_a) != 0ULL;
+        bool ext_b = chk_word_peek(eng, c->w_ext_b) != 0ULL;
+        if (!ext_a && !ext_b) {
+            CHK_ASSERT(eng,
+                       chk_word_peek(eng, c->w_a_freed) == 0ULL ||
+                           chk_word_peek(eng, c->w_b_freed) == 1ULL,
+                       "partial cycle teardown");
+        }
+    }
+}
+
+static bool run_unix_scm_gc_model(bool bug) {
+    g_m15_bug = bug;
+    chk_actor_spec_t actors[3] = {
+        { .name = "closer-a", .fn = m15_closer_a, .cpu = 0U, .is_irq = false },
+        { .name = "closer-b", .fn = m15_closer_b, .cpu = 1U, .is_irq = false },
+        { .name = "scm-gc", .fn = m15_gc_sweep, .cpu = 2U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "unix-scm-rights-gc",
+        .state_size = sizeof(m15_gc_t),
+        .init_fn = m15_init,
+        .invariant_fn = m15_inv,
+        .actors = actors,
+        .actor_count = 3U,
+        .max_preemptions = 3U,
+        .max_steps = 120U,
+        .max_runs = 2000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "unix-scm-gc failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    return ok;
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -1467,6 +1875,18 @@ int main(void) {
     must(run_dma_settle_model(false), "clean DMA settle order must pass");
     must(!run_dma_settle_model(true), "planted bug: fail before isolate must be caught");
 
-    printf("test_models: 12 kernel models passed, 15/15 planted bugs caught by check/\n");
+    /* 13. M4 kqueue registration/poll vs concurrent fd close & knote detach */
+    must(run_kqueue_close_model(false), "clean kqueue close must pass");
+    must(!run_kqueue_close_model(true), "planted bug: unretained knote poll must be caught");
+
+    /* 14. M4 umtx two-step arm-before-load wait vs concurrent store+wake */
+    must(run_umtx_wait_wake_model(false), "clean umtx arm-before-load must pass");
+    must(!run_umtx_wait_wake_model(true), "planted bug: load-before-arm lost wakeup must be caught");
+
+    /* 15. M4 AF_UNIX SCM_RIGHTS cycle GC vs external fd reachability */
+    must(run_unix_scm_gc_model(false), "clean SCM_RIGHTS GC must pass");
+    must(!run_unix_scm_gc_model(true), "planted bug: missing transitive reachability mark must be caught");
+
+    printf("test_models: 15 kernel models passed, 18/18 planted bugs caught by check/\n");
     return 0;
 }

@@ -111,7 +111,21 @@ constexpr mb_cap_rights_t MB_CAP_FTRUNCATE = 1ULL << 17;
 constexpr mb_cap_rights_t MB_CAP_EVENT = 1ULL << 18;
 constexpr mb_cap_rights_t MB_CAP_FSYNC = 1ULL << 19;
 constexpr mb_cap_rights_t MB_CAP_FSTATFS = 1ULL << 20;
-constexpr mb_cap_rights_t MB_CAP_ALL = 0x001fffffULL;
+constexpr mb_cap_rights_t MB_CAP_CONNECT = 1ULL << 21;
+constexpr mb_cap_rights_t MB_CAP_ACCEPT = 1ULL << 22;
+constexpr mb_cap_rights_t MB_CAP_BIND = 1ULL << 23;
+constexpr mb_cap_rights_t MB_CAP_LISTEN = 1ULL << 24;
+constexpr mb_cap_rights_t MB_CAP_PDGETPID = 1ULL << 25;
+constexpr mb_cap_rights_t MB_CAP_PDKILL = 1ULL << 26;
+constexpr mb_cap_rights_t MB_CAP_FLOCK = 1ULL << 27;
+constexpr mb_cap_rights_t MB_CAP_ALL = 0x0fffffffULL;
+
+constexpr uint32_t MB_CAP_FCNTL_GETFL = 1U << 3;
+constexpr uint32_t MB_CAP_FCNTL_SETFL = 1U << 4;
+constexpr uint32_t MB_CAP_FCNTL_GETOWN = 1U << 5;
+constexpr uint32_t MB_CAP_FCNTL_SETOWN = 1U << 6;
+constexpr uint32_t MB_CAP_FCNTL_ALL =
+    MB_CAP_FCNTL_GETFL | MB_CAP_FCNTL_SETFL | MB_CAP_FCNTL_GETOWN | MB_CAP_FCNTL_SETOWN;
 
 /* ---------------- Vnode & Mount Structures ---------------- */
 
@@ -119,6 +133,11 @@ typedef struct mb_vnode mb_vnode_t;
 typedef struct mb_mount mb_mount_t;
 typedef struct mb_pipe mb_pipe_t;
 typedef struct mb_tty mb_tty_t;
+typedef struct mb_pty mb_pty_t;
+typedef struct mb_kqueue mb_kqueue_t;
+typedef struct mb_inotify mb_inotify_t;
+typedef struct mb_socket mb_socket_t;
+typedef struct mb_shm_obj mb_shm_obj_t;
 
 typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
@@ -173,6 +192,10 @@ struct mb_vnode {
     const mb_vops_t *MB_NONNULL ops;
     void *MB_NULLABLE priv;
     mb_spinlock_t lock;
+    uint32_t file_flags;       /* BSD chflags(2) */
+    int32_t flock_owner_pid;   /* advisory flock(2) */
+    uint8_t flock_mode;        /* 0=none, 1=SH, 2=EX */
+    uint32_t flock_sh_count;
 };
 
 struct mb_mount {
@@ -197,6 +220,12 @@ enum mb_file_kind : uint8_t {
     MB_FILE_VNODE = 0,
     MB_FILE_PIPE = 1,
     MB_FILE_TTY = 2,
+    MB_FILE_PTY_MASTER = 3,
+    MB_FILE_KQUEUE = 4,
+    MB_FILE_INOTIFY = 5,
+    MB_FILE_SOCKET = 6,
+    MB_FILE_PROCDESC = 7,
+    MB_FILE_SHM = 8,
 };
 
 typedef struct mb_file {
@@ -209,14 +238,27 @@ typedef struct mb_file {
     mb_pipe_t *MB_NULLABLE pipe;
     bool pipe_is_writer;
     mb_tty_t *MB_NULLABLE tty;
+    mb_pty_t *MB_NULLABLE pty;
+    mb_kqueue_t *MB_NULLABLE kqueue;
+    mb_inotify_t *MB_NULLABLE inotify;
+    mb_socket_t *MB_NULLABLE socket;
+    mb_shm_obj_t *MB_NULLABLE shm;
+    int32_t procdesc_pid;
+    bool procdesc_daemon;
+    bool procdesc_exited;
 } mb_file_t;
 
 constexpr size_t MB_MAX_FDS = 256U;
+constexpr size_t MB_CAP_MAX_IOCTLS = 16U;
 
 typedef struct {
     mb_file_t *MB_NULLABLE file;
     uint32_t fd_flags;
     mb_cap_rights_t rights;
+    uint32_t fcntl_rights;
+    bool ioctl_limited;
+    uint32_t n_allowed_ioctls;
+    uint64_t allowed_ioctls[MB_CAP_MAX_IOCTLS];
 } mb_fd_entry_t;
 
 typedef struct mb_fdtable {
@@ -262,6 +304,10 @@ void mb_vnode_release(mb_vnode_t *MB_NONNULL vp);
 [[nodiscard]] mb_errno_t mb_vfs_lookup_at(mb_vnode_t *MB_NULLABLE start_dir,
                                           const char *MB_NONNULL path, bool follow_last,
                                           mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp);
+[[nodiscard]] mb_errno_t mb_vfs_lookup_at_cap(mb_vnode_t *MB_NULLABLE start_dir,
+                                              const char *MB_NONNULL path, bool follow_last,
+                                              bool cap_confined,
+                                              mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp);
 
 [[nodiscard]] mb_errno_t mb_vfs_lookup_parent_at(mb_vnode_t *MB_NULLABLE start_dir,
                                                  const char *MB_NONNULL path,
@@ -281,6 +327,13 @@ void mb_vnode_release(mb_vnode_t *MB_NONNULL vp);
 mb_file_t *MB_NULLABLE mb_file_alloc_vnode(mb_vnode_t *MB_NONNULL vp, uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_tty(mb_tty_t *MB_NONNULL tty, mb_vnode_t *MB_NULLABLE vp,
                                          uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_pty_master(mb_pty_t *MB_NONNULL pty, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_kqueue(mb_kqueue_t *MB_NONNULL kq, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_inotify(mb_inotify_t *MB_NONNULL ino, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_socket(mb_socket_t *MB_NONNULL so, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_shm(mb_shm_obj_t *MB_NONNULL shm, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
+                                              uint32_t open_flags);
 void mb_file_retain(mb_file_t *MB_NONNULL f);
 void mb_file_release(mb_file_t *MB_NONNULL f);
 
@@ -322,6 +375,26 @@ void mb_fdtable_close_cloexec(mb_fdtable_t *MB_NONNULL fdt);
 [[nodiscard]] mb_errno_t mb_fd_set_flags(mb_fdtable_t *MB_NONNULL fdt, int fd, uint32_t fd_flags);
 [[nodiscard]] mb_errno_t mb_fd_limit_rights(mb_fdtable_t *MB_NONNULL fdt, int fd,
                                             mb_cap_rights_t new_rights);
+[[nodiscard]] mb_errno_t mb_fd_get_rights(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                          mb_cap_rights_t *MB_NONNULL out_rights);
+[[nodiscard]] mb_errno_t mb_fd_limit_fcntls(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                            uint32_t fcntl_rights);
+[[nodiscard]] mb_errno_t mb_fd_check_fcntl(mb_fdtable_t *MB_NONNULL fdt, int fd, uint32_t req);
+[[nodiscard]] mb_errno_t mb_fd_limit_ioctls(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                            const uint64_t *MB_NULLABLE cmds, size_t ncmds);
+[[nodiscard]] mb_errno_t mb_fd_check_ioctl(mb_fdtable_t *MB_NONNULL fdt, int fd, uint64_t cmd);
+bool mb_fd_snapshot(mb_fdtable_t *MB_NONNULL fdt, int fd, mb_file_t *MB_NULLABLE *MB_NONNULL out_f,
+                    uint32_t *MB_NULLABLE out_flags, mb_cap_rights_t *MB_NULLABLE out_rights);
+
+/* Advisory file locking (flock). */
+[[nodiscard]] mb_errno_t mb_vnode_flock(mb_vnode_t *MB_NONNULL vp, int32_t owner_pid, int op);
+
+/* Callbacks set by services/proc for SIGPIPE, pending signals, ctty, procdesc close. */
+void mb_vfs_set_sigpipe_cb(void (*MB_NULLABLE cb)(void));
+void mb_vfs_set_pending_sig_cb(bool (*MB_NULLABLE cb)(void));
+void mb_vfs_set_ctty_cb(mb_tty_t *MB_NULLABLE (*MB_NULLABLE cb)(void));
+void mb_vfs_set_procdesc_close_cb(void (*MB_NULLABLE cb)(int32_t child_pid));
+bool mb_vfs_has_pending_signal(void);
 
 /* ---------------- Filesystems & Pipes ---------------- */
 
@@ -339,17 +412,13 @@ void mb_fdtable_close_cloexec(mb_fdtable_t *MB_NONNULL fdt);
                                         mb_file_t *MB_NULLABLE *MB_NONNULL out_w,
                                         uint32_t flags);
 void mb_pipe_close_end(mb_pipe_t *MB_NONNULL p, bool is_writer);
-[[nodiscard]] mb_errno_t mb_pipe_read(mb_pipe_t *MB_NONNULL p, void *MB_NONNULL buf, size_t len,
-                                      bool nonblock, size_t *MB_NONNULL out_read,
+[[nodiscard]] mb_errno_t mb_pipe_read(mb_pipe_t *MB_NONNULL p, bool is_writer, void *MB_NONNULL buf,
+                                      size_t len, bool nonblock, size_t *MB_NONNULL out_read,
                                       mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
-[[nodiscard]] mb_errno_t mb_pipe_write(mb_pipe_t *MB_NONNULL p, const void *MB_NONNULL buf,
-                                       size_t len, bool nonblock, size_t *MB_NONNULL out_written,
+[[nodiscard]] mb_errno_t mb_pipe_write(mb_pipe_t *MB_NONNULL p, bool is_writer,
+                                       const void *MB_NONNULL buf, size_t len, bool nonblock,
+                                       size_t *MB_NONNULL out_written,
                                        mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
 uint16_t mb_pipe_poll(mb_pipe_t *MB_NONNULL p, bool is_writer, uint16_t events);
-
-/* Callback set by services/proc so EPIPE can post SIGPIPE to current process. */
-void mb_vfs_set_sigpipe_cb(void (*MB_NULLABLE cb)(void));
-void mb_vfs_set_pending_sig_cb(bool (*MB_NULLABLE cb)(void));
-bool mb_vfs_has_pending_signal(void);
 
 #endif /* MB_SERVICES_VFS_H */

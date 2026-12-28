@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Signal delivery on user return, user exception -> signal mapping, and
- * sigreturn(2) frame restoration (docs/lld/process-lifecycle.md). Zero raw lines.
+ * Signal delivery on user return, sigfastblock deferral, job-control
+ * stop/continue, user exception -> signal mapping, and sigreturn(2) frame
+ * restoration (docs/lld/signals-and-terminals.md). Zero raw-boundary lines.
  */
 
 #include <arch/address_map.h>
 #include <arch/user.h>
 #include <mb/log.h>
 #include <services/proc.h>
+
+constexpr uint32_t MB_SIGFASTBLOCK_PEND = 0x01U;
+constexpr uint32_t MB_SIGFASTBLOCK_INC = 0x10U;
 
 static mb_sig_abi_ops_t g_sig_abi = {};
 static bool g_sig_abi_ready = false;
@@ -23,8 +27,29 @@ void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
     if (p == nullptr) {
         return;
     }
+    mb_proc_thread_t *pt = mb_current_proc_thread();
+    if (pt != nullptr) {
+        pt->last_tf = *tf;
+    }
 
     for (;;) {
+        /* Check sigfastblock before dequeuing asynchronous signals. */
+        mb_spin_lock(&p->lock);
+        uint64_t sfb_ua = (pt != nullptr && pt->sigfastblock_ua != 0ULL) ? pt->sigfastblock_ua
+                                                                         : p->sigfastblock_ua;
+        bool has_deliv = mb_sigstate_has_deliverable(&p->sigs);
+        mb_spin_unlock(&p->lock);
+
+        if (has_deliv && sfb_ua != 0ULL) {
+            uint32_t word = 0U;
+            if (mb_is_ok(arch_copyin(sfb_ua, &word, sizeof(word))) &&
+                word >= MB_SIGFASTBLOCK_INC) {
+                uint32_t marked = word | MB_SIGFASTBLOCK_PEND;
+                (void)arch_copyout(&marked, sfb_ua, sizeof(marked));
+                return;
+            }
+        }
+
         mb_sig_delivery_t del = {};
         mb_spin_lock(&p->lock);
         bool has = mb_sigstate_dequeue(&p->sigs, &del);
@@ -32,7 +57,6 @@ void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
             if (has) {
                 del.old_mask = p->sigsuspend_saved_mask;
             }
-            /* Restore pre-sigsuspend mask (plus handler's sa_mask if catching). */
             for (size_t i = 0U; i < 4U; i++) {
                 p->sigs.blocked.bits[i] |= p->sigsuspend_saved_mask.bits[i];
             }
@@ -53,7 +77,28 @@ void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
             mb_proc_exit(p, 0, del.signo);
         }
         if (del.disp == MB_SIGDISP_STOP) {
-            /* M2: job-control stop not required for shell.sh; continue cleanly. */
+            /* Job-control / ptrace stop: sleep until SIGCONT or PT_CONTINUE. */
+            mb_sleepable_t can_sleep = {};
+            mb_sleepable_acquire(&can_sleep);
+            mb_spin_lock(&p->lock);
+            p->state = MB_PROC_STOPPED;
+            p->stop_sig = del.signo;
+            p->stop_reported = false;
+            mb_spin_unlock(&p->lock);
+
+            if (p->parent != nullptr) {
+                mb_proc_post_signal(p->parent, MB_SIGCHLD);
+            }
+
+            mb_spin_lock(&p->lock);
+            while (p->state == MB_PROC_STOPPED) {
+                mb_wait_sleep(&p->lock, &p->stop_waiters, 0ULL, &can_sleep);
+            }
+            mb_spin_unlock(&p->lock);
+            mb_sleepable_release(&can_sleep);
+            if (pt != nullptr) {
+                *tf = pt->last_tf;
+            }
             continue;
         }
         if (del.disp == MB_SIGDISP_CATCH) {
@@ -108,8 +153,9 @@ void mb_proc_on_user_exception(const mb_trap_info_t *MB_NONNULL info,
         sig = MB_SIGSEGV;
         break;
     }
-    mb_logf("user fault pid=%d (%s) kind=%u pc=0x%llx addr=0x%llx -> sig=%d\n", (int)p->pid,
-            p->comm, (unsigned int)info->kind, (unsigned long long)info->pc,
+    mb_logf("user fault pid=%d (%s) kind=%u w=%u x=%u pc=0x%llx addr=0x%llx -> sig=%d\n",
+            (int)p->pid, p->comm, (unsigned int)info->kind, info->is_write ? 1U : 0U,
+            info->is_exec ? 1U : 0U, (unsigned long long)info->pc,
             (unsigned long long)info->fault_addr, sig);
     mb_proc_post_signal(p, sig);
 }

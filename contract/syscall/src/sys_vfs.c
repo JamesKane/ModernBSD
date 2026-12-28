@@ -9,8 +9,43 @@
 #include <arch/platform.h>
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
+#include <services/net.h>
+
+static mb_errno_t cap_check_relpath(bool cap_mode, const char *MB_NONNULL path) {
+    if (!cap_mode) {
+        return MB_OK;
+    }
+    if (path[0] == '/') {
+        return MB_ECAPMODE;
+    }
+    int depth = 0;
+    const char *s = path;
+    while (*s != '\0') {
+        while (*s == '/') {
+            s++;
+        }
+        if (*s == '\0') {
+            break;
+        }
+        const char *start = s;
+        while (*s != '\0' && *s != '/') {
+            s++;
+        }
+        size_t len = (size_t)(s - start);
+        if (len == 2U && start[0] == '.' && start[1] == '.') {
+            depth--;
+            if (depth < 0) {
+                return MB_ENOTCAPABLE;
+            }
+        } else if (!(len == 1U && start[0] == '.')) {
+            depth++;
+        }
+    }
+    return MB_OK;
+}
 
 static mb_errno_t resolve_dirfd(mb_proc_t *MB_NONNULL p, int dirfd, const char *MB_NONNULL path,
                                 mb_vnode_t *MB_NULLABLE *MB_NONNULL out_dir) {
@@ -181,9 +216,25 @@ static mb_errno_t do_open_common(mb_proc_t *MB_NONNULL p, int dirfd, uint64_t pa
     if (mb_is_err(err)) {
         return err;
     }
+    if (strcmp(path, "/dev/stdin") == 0 || strcmp(path, "/dev/fd/0") == 0) {
+        return mb_fd_dup(p->fds, 0, 0, (oflags & O_CLOEXEC) != 0, out_fd);
+    }
+    if (strcmp(path, "/dev/stdout") == 0 || strcmp(path, "/dev/fd/1") == 0) {
+        return mb_fd_dup(p->fds, 1, 0, (oflags & O_CLOEXEC) != 0, out_fd);
+    }
+    if (strcmp(path, "/dev/stderr") == 0 || strcmp(path, "/dev/fd/2") == 0) {
+        return mb_fd_dup(p->fds, 2, 0, (oflags & O_CLOEXEC) != 0, out_fd);
+    }
     mb_vnode_t *start = nullptr;
     err = resolve_dirfd(p, dirfd, path, &start);
     if (mb_is_err(err)) {
+        return err;
+    }
+    err = cap_check_relpath(mb_proc_in_cap_mode(p), path);
+    if (mb_is_err(err)) {
+        if (start != nullptr) {
+            mb_vnode_release(start);
+        }
         return err;
     }
 
@@ -194,8 +245,26 @@ static mb_errno_t do_open_common(mb_proc_t *MB_NONNULL p, int dirfd, uint64_t pa
     mb_spin_unlock(&p->lock);
 
     uint32_t mflags = translate_open_flags(oflags);
+    bool existed = false;
+    if ((mflags & MB_O_CREAT) != 0U) {
+        mb_vnode_t *chk = nullptr;
+        if (mb_is_ok(mb_vfs_lookup_at(start, path, false, &chk)) && chk != nullptr) {
+            existed = true;
+            mb_vnode_release(chk);
+        }
+    }
     mb_file_t *f = nullptr;
     err = mb_vfs_open_at(start, path, mflags, (mode & ~um) & 07777U, uid, gid, &f);
+    if (mb_is_ok(err) && f != nullptr && f->vnode != nullptr) {
+        if ((mflags & MB_O_CREAT) != 0U && !existed && f->vnode->parent != nullptr) {
+            mb_inotify_emit(f->vnode->mount, f->vnode->ino, f->vnode->parent->ino, MB_IN_CREATE,
+                            f->vnode->name, 0U, false);
+            mb_kq_notify_vnode(f->vnode->mount, f->vnode->parent->ino, MB_NOTE_WRITE);
+        }
+        mb_inotify_emit(f->vnode->mount, f->vnode->ino,
+                        f->vnode->parent != nullptr ? f->vnode->parent->ino : 0ULL, MB_IN_OPEN,
+                        f->vnode->name, 0U, f->vnode->vtype == MB_VDIR);
+    }
     if (start != nullptr) {
         mb_vnode_release(start);
     }
@@ -288,9 +357,12 @@ static mb_errno_t do_write_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t le
     return err;
 }
 
-static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, mb_file_t *MB_NONNULL f, uint64_t req,
+static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNULL f, uint64_t req,
                            uint64_t arg_ua) {
     if (req == FIOCLEX || req == FIONCLEX) {
+        if (p->fds != nullptr) {
+            return mb_fd_set_flags(p->fds, fd, (req == FIOCLEX) ? MB_FD_CLOEXEC : 0U);
+        }
         return MB_OK;
     }
     if (req == FIONBIO) {
@@ -305,10 +377,95 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, mb_file_t *MB_NONNULL f, uin
         }
         return err;
     }
-    if (f->kind != MB_FILE_TTY || f->tty == nullptr) {
+    if (req == FIOASYNC) {
+        return MB_OK;
+    }
+    if (req == TIOCPTMASTER) {
+        return (f->kind == MB_FILE_PTY_MASTER) ? MB_OK : MB_ENOTTY;
+    }
+    if (req == FIODGNAME) {
+        struct fiodgname_arg fa = {};
+        mb_errno_t err = arch_copyin(arg_ua, &fa, sizeof(fa));
+        if (mb_is_err(err)) {
+            return err;
+        }
+        if (fa.len <= 0 || fa.buf == nullptr) {
+            return MB_EINVAL;
+        }
+        char dname[32] = {};
+        if (f->kind == MB_FILE_PTY_MASTER && f->pty != nullptr) {
+            mb_tty_t *st = mb_pty_slave_tty(f->pty);
+            const char *dn = mb_tty_dev_name(st);
+            size_t dl = strnlen(dn, sizeof(dname) - 1U);
+            memcpy(dname, dn, dl);
+            dname[dl] = '\0';
+        } else if (f->kind == MB_FILE_TTY && f->tty != nullptr) {
+            const char *dn = mb_tty_dev_name(f->tty);
+            size_t dl = strnlen(dn, sizeof(dname) - 1U);
+            memcpy(dname, dn, dl);
+            dname[dl] = '\0';
+        } else if (f->vnode != nullptr) {
+            size_t dl = strnlen(f->vnode->name, sizeof(dname) - 1U);
+            memcpy(dname, f->vnode->name, dl);
+            dname[dl] = '\0';
+        } else {
+            return MB_ENOTTY;
+        }
+        size_t need = strnlen(dname, sizeof(dname) - 1U) + 1U;
+        if ((size_t)fa.len < need) {
+            return MB_EINVAL;
+        }
+        return arch_copyout(dname, (uint64_t)(uintptr_t)fa.buf, need);
+    }
+
+    if (f->kind == MB_FILE_SOCKET) {
+        mb_errno_t serr = MB_OK;
+        if (mb_sys_socket_ioctl(f, req, arg_ua, &serr)) {
+            return serr;
+        }
         return MB_ENOTTY;
     }
-    mb_tty_t *tty = f->tty;
+
+    if (f->kind == MB_FILE_VNODE && f->vnode != nullptr) {
+        if (req == FIONREAD) {
+            mb_vattr_t va = {};
+            int avail = 0;
+            if (f->vnode->ops->getattr != nullptr && mb_is_ok(f->vnode->ops->getattr(f->vnode, &va))) {
+                mb_spin_lock(&f->lock);
+                uint64_t off = f->offset;
+                mb_spin_unlock(&f->lock);
+                if (va.size > off) {
+                    avail = (int)((va.size - off > 0x7fffffffULL) ? 0x7fffffffULL : (va.size - off));
+                }
+            }
+            return arch_copyout(&avail, arg_ua, sizeof(avail));
+        }
+        if (req == PCIOCGETCONF && strcmp(f->vnode->name, "pci") == 0) {
+            struct pci_conf_io cio = {};
+            mb_errno_t err = arch_copyin(arg_ua, &cio, sizeof(cio));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            cio.num_matches = 0U;
+            cio.status = PCI_GETCONF_LAST_DEVICE;
+            return arch_copyout(&cio, arg_ua, sizeof(cio));
+        }
+        if (req == GEOM_CTL && strcmp(f->vnode->name, "geom.ctl") == 0) {
+            return MB_OK;
+        }
+        if (((req >> 8) & 0xffU) == (uint64_t)'D') { /* DEVFSIO_* on /dev */
+            return (req == DEVFSIO_RGETNEXT) ? MB_ENOENT : MB_OK;
+        }
+    }
+
+    mb_tty_t *tty = nullptr;
+    if (f->kind == MB_FILE_TTY && f->tty != nullptr) {
+        tty = f->tty;
+    } else if (f->kind == MB_FILE_PTY_MASTER && f->pty != nullptr) {
+        tty = mb_pty_slave_tty(f->pty);
+    } else {
+        return MB_ENOTTY;
+    }
 
     if (req == TIOCGETA) {
         mb_termios_t mt = {};
@@ -382,6 +539,14 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, mb_file_t *MB_NONNULL f, uin
         p->ctty = tty;
         mb_spin_unlock(&p->lock);
         mb_tty_set_session(tty, p->sid, p->pgrp);
+        return MB_OK;
+    }
+    if (req == TIOCNOTTY) {
+        mb_spin_lock(&p->lock);
+        if (p->ctty == tty) {
+            p->ctty = nullptr;
+        }
+        mb_spin_unlock(&p->lock);
         return MB_OK;
     }
     if (req == FIONREAD) {
@@ -640,6 +805,10 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, mb_file_t *MB_NONNULL f, uin
         if (mb_is_ok(err)) {
             mb_nc_purge_entry(odir, oleaf);
             mb_nc_purge_entry(ndir, nleaf);
+            mb_inotify_emit(odir->mount, 0ULL, odir->ino, MB_IN_MOVED_FROM, oleaf, 1U, false);
+            mb_inotify_emit(ndir->mount, 0ULL, ndir->ino, MB_IN_MOVED_TO, nleaf, 1U, false);
+            mb_kq_notify_vnode(odir->mount, odir->ino, MB_NOTE_WRITE | MB_NOTE_RENAME);
+            mb_kq_notify_vnode(ndir->mount, ndir->ino, MB_NOTE_WRITE);
         }
     }
     if (os != nullptr) {
@@ -970,7 +1139,8 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             *out_err = err;
             return true;
         }
-        err = mb_vfs_lookup_at(start, path, (flag & AT_SYMLINK_NOFOLLOW) == 0, &vp);
+        err = mb_vfs_lookup_at_cap(start, path, (flag & AT_SYMLINK_NOFOLLOW) == 0,
+                                   mb_proc_in_cap_mode(p), &vp);
         if (start != nullptr) {
             mb_vnode_release(start);
         }
@@ -1209,6 +1379,11 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         if (cmd == F_GETFL) {
+            mb_errno_t ferr = mb_fd_check_fcntl(p->fds, fd, MB_CAP_FCNTL_GETFL);
+            if (mb_is_err(ferr)) {
+                *out_err = ferr;
+                return true;
+            }
             mb_file_t *f = nullptr;
             mb_errno_t err = mb_fd_lookup(p->fds, fd, MB_CAP_FCNTL, &f);
             if (mb_is_err(err) || f == nullptr) {
@@ -1232,6 +1407,11 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         if (cmd == F_SETFL) {
+            mb_errno_t ferr = mb_fd_check_fcntl(p->fds, fd, MB_CAP_FCNTL_SETFL);
+            if (mb_is_err(ferr)) {
+                *out_err = ferr;
+                return true;
+            }
             mb_file_t *f = nullptr;
             mb_errno_t err = mb_fd_lookup(p->fds, fd, MB_CAP_FCNTL, &f);
             if (mb_is_err(err) || f == nullptr) {
@@ -1252,18 +1432,41 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             ret->r0 = 0ULL;
             return true;
         }
+        if (cmd == F_GETOWN) {
+            mb_errno_t ferr = mb_fd_check_fcntl(p->fds, fd, MB_CAP_FCNTL_GETOWN);
+            *out_err = ferr;
+            ret->r0 = 0ULL;
+            return true;
+        }
+        if (cmd == F_SETOWN) {
+            mb_errno_t ferr = mb_fd_check_fcntl(p->fds, fd, MB_CAP_FCNTL_SETOWN);
+            *out_err = ferr;
+            ret->r0 = 0ULL;
+            return true;
+        }
+        if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+            *out_err = MB_OK;
+            ret->r0 = 0ULL;
+            return true;
+        }
         *out_err = MB_EINVAL;
         return true;
     }
 
     case SYS_ioctl: {
+        int fd = (int)args[0];
+        mb_errno_t cerr = mb_fd_check_ioctl(p->fds, fd, args[1]);
+        if (mb_is_err(cerr)) {
+            *out_err = cerr;
+            return true;
+        }
         mb_file_t *f = nullptr;
-        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_IOCTL, &f);
+        mb_errno_t err = mb_fd_lookup(p->fds, fd, MB_CAP_IOCTL, &f);
         if (mb_is_err(err) || f == nullptr) {
             *out_err = mb_is_err(err) ? err : MB_EBADF;
             return true;
         }
-        err = do_ioctl(p, f, args[1], args[2]);
+        err = do_ioctl(p, fd, f, args[1], args[2]);
         mb_file_release(f);
         *out_err = err;
         ret->r0 = 0ULL;
@@ -1336,6 +1539,11 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             mb_vnode_t *nv = nullptr;
             if (dir->ops->mkdir != nullptr) {
                 err = dir->ops->mkdir(dir, leaf, (mode & ~um) & 07777U, uid, gid, &nv);
+                if (mb_is_ok(err)) {
+                    mb_inotify_emit(dir->mount, nv != nullptr ? nv->ino : 0ULL, dir->ino,
+                                    MB_IN_CREATE | MB_IN_ISDIR, leaf, 0U, true);
+                    mb_kq_notify_vnode(dir->mount, dir->ino, MB_NOTE_WRITE);
+                }
                 if (nv != nullptr) {
                     mb_vnode_release(nv);
                 }
@@ -1351,10 +1559,14 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
 
     case SYS_unlink:
     case SYS_unlinkat:
+    case SYS_funlinkat:
     case SYS_rmdir: {
-        int dirfd = (num == SYS_unlinkat) ? (int)args[0] : AT_FDCWD;
-        uint64_t path_ua = (num == SYS_unlinkat) ? args[1] : args[0];
-        bool is_rmdir = (num == SYS_rmdir) || (num == SYS_unlinkat && ((int)args[2] & AT_REMOVEDIR) != 0);
+        int dirfd = (num == SYS_unlinkat || num == SYS_funlinkat) ? (int)args[0] : AT_FDCWD;
+        uint64_t path_ua = (num == SYS_unlinkat || num == SYS_funlinkat) ? args[1] : args[0];
+        int match_fd = (num == SYS_funlinkat) ? (int)args[2] : -1;
+        int uflags = (num == SYS_funlinkat) ? (int)args[3]
+                                            : ((num == SYS_unlinkat) ? (int)args[2] : 0);
+        bool is_rmdir = (num == SYS_rmdir) || ((uflags & AT_REMOVEDIR) != 0);
 
         char path[256];
         mb_errno_t err = arch_copyinstr(path_ua, path, sizeof(path), nullptr);
@@ -1362,9 +1574,20 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             *out_err = err;
             return true;
         }
+        mb_file_t *match_file = nullptr;
+        if (num == SYS_funlinkat && match_fd >= 0) {
+            err = mb_fd_lookup(p->fds, match_fd, 0ULL, &match_file);
+            if (mb_is_err(err)) {
+                *out_err = err;
+                return true;
+            }
+        }
         mb_vnode_t *start = nullptr;
         err = resolve_dirfd(p, dirfd, path, &start);
         if (mb_is_err(err)) {
+            if (match_file != nullptr) {
+                mb_file_release(match_file);
+            }
             *out_err = err;
             return true;
         }
@@ -1375,6 +1598,25 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             mb_vnode_release(start);
         }
         if (!mb_is_err(err) && dir != nullptr) {
+            mb_vnode_t *victim = nullptr;
+            if (dir->ops->lookup != nullptr) {
+                (void)dir->ops->lookup(dir, leaf, &victim);
+            }
+            if (match_file != nullptr) {
+                bool same = (victim != nullptr && match_file->vnode != nullptr &&
+                             victim->mount == match_file->vnode->mount &&
+                             victim->ino == match_file->vnode->ino);
+                mb_file_release(match_file);
+                match_file = nullptr;
+                if (!same) {
+                    if (victim != nullptr) {
+                        mb_vnode_release(victim);
+                    }
+                    mb_vnode_release(dir);
+                    *out_err = MB_EDEADLK;
+                    return true;
+                }
+            }
             if (is_rmdir) {
                 err = (dir->ops->rmdir != nullptr) ? dir->ops->rmdir(dir, leaf) : MB_EROFS;
             } else {
@@ -1382,8 +1624,21 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             }
             if (mb_is_ok(err)) {
                 mb_nc_purge_entry(dir, leaf);
+                uint64_t vino = (victim != nullptr) ? victim->ino : 0ULL;
+                mb_inotify_emit(dir->mount, vino, dir->ino,
+                                MB_IN_DELETE | (is_rmdir ? MB_IN_ISDIR : 0U), leaf, 0U, is_rmdir);
+                if (victim != nullptr) {
+                    mb_kq_notify_vnode(victim->mount, victim->ino, MB_NOTE_DELETE);
+                }
+                mb_kq_notify_vnode(dir->mount, dir->ino, MB_NOTE_WRITE);
+            }
+            if (victim != nullptr) {
+                mb_vnode_release(victim);
             }
             mb_vnode_release(dir);
+        }
+        if (match_file != nullptr) {
+            mb_file_release(match_file);
         }
         *out_err = err;
         ret->r0 = 0ULL;
@@ -1735,7 +1990,170 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
         return true;
     }
 
-    case SYS_revoke:
+    case SYS_flock: {
+        mb_file_t *f = nullptr;
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_FLOCK, &f);
+        if (mb_is_err(err) || f == nullptr) {
+            *out_err = mb_is_err(err) ? err : MB_EBADF;
+            return true;
+        }
+        if (f->vnode != nullptr) {
+            err = mb_vnode_flock(f->vnode, p->pid, (int)args[1]);
+        } else {
+            err = MB_EOPNOTSUPP;
+        }
+        mb_file_release(f);
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_truncate: {
+        char path[256];
+        mb_errno_t err = arch_copyinstr(args[0], path, sizeof(path), nullptr);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *start = nullptr;
+        err = resolve_dirfd(p, AT_FDCWD, path, &start);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *vp = nullptr;
+        err = mb_vfs_lookup_at(start, path, true, &vp);
+        if (start != nullptr) {
+            mb_vnode_release(start);
+        }
+        if (mb_is_ok(err) && vp != nullptr) {
+            if (vp->ops->truncate != nullptr) {
+                err = vp->ops->truncate(vp, args[1]);
+                if (mb_is_ok(err)) {
+                    mb_kq_notify_vnode(vp->mount, vp->ino, MB_NOTE_WRITE | MB_NOTE_ATTRIB);
+                }
+            }
+            mb_vnode_release(vp);
+        }
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_chroot: {
+        mb_cred_t *c = mb_proc_get_cred(p);
+        mb_auth_token_t tok = {};
+        mb_errno_t err = mb_authorize(MB_PRIV_VFS_CHROOT, c, 0U, &tok);
+        mb_cred_release(c);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        char path[256];
+        err = arch_copyinstr(args[0], path, sizeof(path), nullptr);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *start = nullptr;
+        err = resolve_dirfd(p, AT_FDCWD, path, &start);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *vp = nullptr;
+        err = mb_vfs_lookup_at(start, path, true, &vp);
+        if (start != nullptr) {
+            mb_vnode_release(start);
+        }
+        if (mb_is_ok(err) && vp != nullptr) {
+            err = mb_proc_chroot(p, vp, &tok);
+            mb_vnode_release(vp);
+        }
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_chflags:
+    case SYS_chflagsat: {
+        int dirfd = (num == SYS_chflagsat) ? (int)args[0] : AT_FDCWD;
+        uint64_t path_ua = (num == SYS_chflagsat) ? args[1] : args[0];
+        uint32_t flags = (uint32_t)((num == SYS_chflagsat) ? args[2] : args[1]);
+        char path[256];
+        mb_errno_t err = arch_copyinstr(path_ua, path, sizeof(path), nullptr);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *start = nullptr;
+        err = resolve_dirfd(p, dirfd, path, &start);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *vp = nullptr;
+        err = mb_vfs_lookup_at(start, path, true, &vp);
+        if (start != nullptr) {
+            mb_vnode_release(start);
+        }
+        if (mb_is_ok(err) && vp != nullptr) {
+            mb_spin_lock(&vp->lock);
+            vp->file_flags = flags;
+            mb_spin_unlock(&vp->lock);
+            mb_vnode_release(vp);
+        }
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_fchflags: {
+        mb_file_t *f = nullptr;
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_FCHMOD, &f);
+        if (mb_is_err(err) || f == nullptr) {
+            *out_err = mb_is_err(err) ? err : MB_EBADF;
+            return true;
+        }
+        if (f->vnode != nullptr) {
+            mb_spin_lock(&f->vnode->lock);
+            f->vnode->file_flags = (uint32_t)args[1];
+            mb_spin_unlock(&f->vnode->lock);
+        }
+        mb_file_release(f);
+        *out_err = MB_OK;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_revoke: {
+        char path[256];
+        mb_errno_t err = arch_copyinstr(args[0], path, sizeof(path), nullptr);
+        if (mb_is_ok(err)) {
+            mb_vnode_t *start = nullptr;
+            err = resolve_dirfd(p, AT_FDCWD, path, &start);
+            if (mb_is_ok(err)) {
+                mb_vnode_t *vp = nullptr;
+                err = mb_vfs_lookup_at(start, path, true, &vp);
+                if (start != nullptr) {
+                    mb_vnode_release(start);
+                }
+                if (mb_is_ok(err) && vp != nullptr) {
+                    if (vp->ops->get_tty != nullptr) {
+                        mb_tty_t *tty = vp->ops->get_tty(vp);
+                        if (tty != nullptr) {
+                            mb_tty_revoke(tty);
+                        }
+                    }
+                    mb_vnode_release(vp);
+                }
+            }
+        }
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
     case SYS_utimensat:
     case SYS_futimens:
     case SYS_chown:

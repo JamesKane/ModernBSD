@@ -7,6 +7,11 @@ mb_c_module(services
     fs/ufs.c
     fs/msdos.c
     geom/geom.c
+    event/kqueue.c
+    event/inotify.c
+    event/devctl.c
+    net/socket.c
+    ipc/ipc.c
     vfs/vnode.c
     vfs/namecache.c
     vfs/fdtable.c
@@ -14,8 +19,10 @@ mb_c_module(services
     vfs/devfs.c
     vfs/pipe.c
     tty/tty.c
+    tty/pty.c
     proc/cred.c
     proc/proc.c
+    proc/umtx.c
     proc/exec.c
     proc/signal.c
   DEPS foundation arch lib_core machine core drivers

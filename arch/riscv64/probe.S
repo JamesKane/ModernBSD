@@ -46,6 +46,35 @@ arch_copy_raw:
     ret
 .size arch_copy_raw, . - arch_copy_raw
 
+/* int arch_cas32_raw(uint32_t *uptr [a0], uint32_t *expected [a1], uint32_t desired [a2]); */
+.globl arch_cas32_raw
+.type arch_cas32_raw, @function
+arch_cas32_raw:
+    lw t0, 0(a1)
+    li t1, (1 << 18)                 /* SSTATUS.SUM */
+    csrs sstatus, t1
+.Lcas32_loop:
+.Lcas32_ld:
+    lr.w.aqrl t2, (a0)
+    bne t2, t0, .Lcas32_mismatch
+.Lcas32_st:
+    sc.w.aqrl t3, a2, (a0)
+    bnez t3, .Lcas32_loop
+    csrc sstatus, t1
+    li a0, 0
+    ret
+.Lcas32_mismatch:
+    csrc sstatus, t1
+    sw t2, 0(a1)
+    li a0, 1
+    ret
+.Lcas32_fail:
+    li t1, (1 << 18)
+    csrc sstatus, t1
+    li a0, -1
+    ret
+.size arch_cas32_raw, . - arch_cas32_raw
+
 .section .fixups, "a", @progbits
 .balign 8
     .quad .Lprobe_load
@@ -54,3 +83,7 @@ arch_copy_raw:
     .quad .Lcopy_fail
     .quad .Lcopy_st
     .quad .Lcopy_fail
+    .quad .Lcas32_ld
+    .quad .Lcas32_fail
+    .quad .Lcas32_st
+    .quad .Lcas32_fail

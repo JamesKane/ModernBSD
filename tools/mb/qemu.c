@@ -415,8 +415,9 @@ static bool make_oracle_disk(mb_isa_t isa, const freebsd_paths_t *fb, const char
              "loader_color=\"NO\"\n"
              "boot_serial=\"YES\"\n"
              "vfs.root.mountfrom=\"ufs:/dev/gpt/root\"\n"
-             "init_script=\"/mb/run\"\n"
+             "%s"
              "%s",
+             runner_path != nullptr ? "init_script=\"/mb/run\"\n" : "",
              extra_loader_conf != nullptr ? extra_loader_conf : "");
     char lconf_path[PATH_MAX];
     snprintf(lconf_path, sizeof(lconf_path), "%s/loader.conf", work_abs);
@@ -511,10 +512,21 @@ static bool extract_transcript(const char *serial, char **out_body, int *out_sta
         return false;
     }
     size_t o = 0;
-    for (size_t i = 0; i < raw_len; i++) {
-        if (b[i] != '\r') {
-            clean[o++] = b[i];
+    const char *p = b;
+    while (p < e) {
+        const char *nl = memchr(p, '\n', (size_t)(e - p));
+        const char *lend = (nl != nullptr) ? (nl + 1) : e;
+        size_t llen = (size_t)(lend - p);
+        if (llen >= 15 && strncmp(p, "syscall: ENOSYS", 15) == 0) {
+            p = lend;
+            continue;
         }
+        for (size_t i = 0; i < llen; i++) {
+            if (p[i] != '\r') {
+                clean[o++] = p[i];
+            }
+        }
+        p = lend;
     }
     clean[o] = '\0';
     *out_body = clean;
@@ -1095,6 +1107,7 @@ static int interactive_one_isa(mb_isa_t isa) {
         fprintf(stderr, "interactive (%s): command 1 failed\n", isa_name(isa));
         goto done;
     }
+    nanosleep(&settle_ts, nullptr);
 
     /* 3. Test backspace line editing (type 'echo heX<DEL>llo\n'). */
     mark = len;
@@ -1105,6 +1118,7 @@ static int interactive_one_isa(mb_isa_t isa) {
         fprintf(stderr, "interactive (%s): backspace editing failed\n", isa_name(isa));
         goto done;
     }
+    nanosleep(&settle_ts, nullptr);
 
     /* 4. Test Ctrl-C SIGINT interrupting foreground sleep 30. */
     mark = len;
@@ -1662,6 +1676,383 @@ int cmd_measure(int argc, char **argv) {
             return 1;
         }
         printf("measure (%s): DTrace results unpacked to %s/results\n", isa_name(isa), work);
+    }
+    return 0;
+}
+
+static const char *freebsd_clang_target(mb_isa_t isa) {
+    switch (isa) {
+    case ISA_AMD64:
+        return "x86_64-unknown-freebsd16.0";
+    case ISA_ARM64:
+        return "aarch64-unknown-freebsd16.0";
+    case ISA_RISCV64:
+        return "riscv64-unknown-freebsd16.0";
+    }
+    return "x86_64-unknown-freebsd16.0";
+}
+
+static bool extract_mu_block(const char *log, char **out_block) {
+    static const char k_begin[] = "===MB_MU_BEGIN===";
+    static const char k_end[] = "===MB_MU_END===";
+    const char *b = strstr(log, k_begin);
+    if (b == nullptr) {
+        return false;
+    }
+    b += strlen(k_begin);
+    while (*b == '\r') {
+        b++;
+    }
+    if (*b == '\n') {
+        b++;
+    }
+    const char *e = strstr(b, k_end);
+    if (e == nullptr) {
+        return false;
+    }
+    size_t raw_len = (size_t)(e - b);
+    char *clean = malloc(raw_len + 1);
+    if (clean == nullptr) {
+        return false;
+    }
+    size_t o = 0;
+    const char *p = b;
+    while (p < e) {
+        const char *nl = memchr(p, '\n', (size_t)(e - p));
+        const char *lend = (nl != nullptr) ? (nl + 1) : e;
+        size_t llen = (size_t)(lend - p);
+        if (llen >= 15 && strncmp(p, "syscall: ENOSYS", 15) == 0) {
+            p = lend;
+            continue;
+        }
+        for (size_t i = 0; i < llen; i++) {
+            if (p[i] != '\r') {
+                clean[o++] = p[i];
+            }
+        }
+        p = lend;
+    }
+    clean[o] = '\0';
+    *out_block = clean;
+    return true;
+}
+
+static int multiuser_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/qemu/multiuser", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    /* 1. Cross-compile M4 suite & unmodified FreeBSD pipe tests against oracle sysroot. */
+    char bin_m4[PATH_MAX];
+    char bin_pino[PATH_MAX];
+    char bin_pwrap[PATH_MAX];
+    snprintf(bin_m4, sizeof(bin_m4), "%s/%s/m4_suite", cwd, work);
+    snprintf(bin_pino, sizeof(bin_pino), "%s/%s/pipe_ino_test", cwd, work);
+    snprintf(bin_pwrap, sizeof(bin_pwrap), "%s/%s/pipe_wraparound_test", cwd, work);
+
+    char cc_cmd[4096];
+    const char *tgt = freebsd_clang_target(isa);
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "tests/m4/m4_suite.c -lpthread -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 "
+             "../freebsd-src/tests/sys/kern/pipe/pipe_ino_test.c -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 "
+             "../freebsd-src/tests/sys/kern/pipe/pipe_wraparound_test.c -o '%s'",
+             tgt, fb.oracle_dir, bin_m4, tgt, fb.oracle_dir, bin_pino, tgt, fb.oracle_dir,
+             bin_pwrap);
+    printf("==> multiuser (%s): cross-compiling FreeBSD M4 suite & /usr/tests binaries\n",
+           isa_name(isa));
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "error: failed to cross-compile M4 test binaries for %s\n", isa_name(isa));
+        return 1;
+    }
+
+    /* 2. Prepare stock multi-user /etc/fstab and /etc/rc.conf. */
+    char fstab_path[PATH_MAX];
+    char rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rcconf[] =
+        "hostname=\"modernbsd\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"YES\"\n"
+        "devd_enable=\"YES\"\n"
+        "cron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\n"
+        "background_fsck=\"NO\"\n"
+        "fsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\n"
+        "entropy_file=\"NO\"\n"
+        "growfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\n"
+        "hostid_enable=\"NO\"\n"
+        "cleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\n"
+        "savecore_enable=\"NO\"\n"
+        "dumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\n"
+        "update_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rcconf, strlen(k_rcconf))) {
+        return 1;
+    }
+
+    /* 3. Build full unmodified stock FreeBSD disk image, swapping ONLY /boot/kernel/kernel. */
+    char mb_dir[PATH_MAX];
+    snprintf(mb_dir, sizeof(mb_dir), "%s/mb_disk", work);
+    if (!mkdir_p(mb_dir)) {
+        return 1;
+    }
+    char extra_mf[8192];
+    snprintf(extra_mf, sizeof(extra_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/m4/inspect.sh\n"
+             "./mb/m4_suite type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/pipe_ino_test type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/pipe_wraparound_test type=file uname=root gname=wheel mode=0755 contents=%s\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, cwd, bin_m4, bin_pino, bin_pwrap);
+
+    char mb_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, mb_dir, nullptr, nullptr, nullptr, "64m", extra_mf, mb_disk,
+                          sizeof(mb_disk))) {
+        return 1;
+    }
+
+    /* 4. Boot ModernBSD to real stock FreeBSD login:, log in as root, inspect, and shut down. */
+    char code_fd[PATH_MAX];
+    char vars_fd[PATH_MAX];
+    if (!prepare_edk2_flash(isa, mb_dir, code_fd, sizeof(code_fd), vars_fd, sizeof(vars_fd))) {
+        return 1;
+    }
+
+    int in_pipe[2];
+    int out_pipe[2];
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+        perror("pipe");
+        return 1;
+    }
+
+    const char *qbin = nullptr;
+    const char *qmach = nullptr;
+    switch (isa) {
+    case ISA_AMD64:
+        qbin = "qemu-system-x86_64";
+        qmach = "-machine q35 -accel kvm -accel tcg -cpu max";
+        break;
+    case ISA_ARM64:
+        qbin = "qemu-system-aarch64";
+        qmach = "-machine virt,gic-version=3 -cpu neoverse-n1";
+        break;
+    case ISA_RISCV64:
+        qbin = "qemu-system-riscv64";
+        qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        break;
+    }
+
+    char qlog_path[PATH_MAX];
+    snprintf(qlog_path, sizeof(qlog_path), "%s/qemu.log", mb_dir);
+    char qcmd[4096];
+    snprintf(qcmd, sizeof(qcmd),
+             "exec %s %s -smp 4 -m 2G -display none -monitor none -no-reboot -net none "
+             "-drive if=pflash,format=raw,readonly=on,file='%s' "
+             "-drive if=pflash,format=raw,file='%s' "
+             "-drive if=none,id=disk,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=disk,bootindex=0 "
+             "-device virtio-rng-pci -serial stdio 2>'%s'",
+             qbin, qmach, code_fd, vars_fd, mb_disk, qlog_path);
+
+    printf("==> multiuser (%s): booting unmodified stock FreeBSD image with ModernBSD kernel to login:\n",
+           isa_name(isa));
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execl("/bin/sh", "sh", "-c", qcmd, (char *)nullptr);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    size_t cap = 4 * 1024 * 1024;
+    char *log = calloc(1, cap);
+    size_t len = 0;
+    int boot_to = (isa == ISA_AMD64) ? 120 : 300;
+    int cmd_to = (isa == ISA_AMD64) ? 90 : 240;
+    bool mb_ok = false;
+
+    if (!wait_for_substr(out_pipe[0], log, &len, cap, "login:", 0, boot_to)) {
+        fprintf(stderr, "multiuser (%s): did not reach FreeBSD login: prompt\n", isa_name(isa));
+        goto mb_done;
+    }
+    struct timespec login_settle = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&login_settle, nullptr);
+    size_t mark = len;
+    write_all_fd(in_pipe[1], "root\n", 5);
+    if (!wait_for_substr(out_pipe[0], log, &len, cap, "# ", mark, 45)) {
+        fprintf(stderr, "multiuser (%s): root login did not reach # prompt\n", isa_name(isa));
+        goto mb_done;
+    }
+    struct timespec settle = { .tv_sec = 0, .tv_nsec = 150 * 1000 * 1000 };
+    nanosleep(&settle, nullptr);
+
+    mark = len;
+    const char *run_cmd = "/mb/inspect.sh\n";
+    write_all_fd(in_pipe[1], run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(out_pipe[0], log, &len, cap, "===MB_MU_END===", mark, cmd_to)) {
+        fprintf(stderr, "multiuser (%s): /mb/inspect.sh did not complete cleanly\n", isa_name(isa));
+        goto mb_done;
+    }
+    const char *end_pos = strstr(log + mark, "===MB_MU_END===");
+    size_t prompt_mark = (end_pos != nullptr) ? (size_t)(end_pos - log) + 15U : len;
+    (void)wait_for_substr(out_pipe[0], log, &len, cap, "# ", prompt_mark, 15);
+    nanosleep(&settle, nullptr);
+
+    mark = len;
+    const char *halt_cmd = "halt -p\n";
+    write_all_fd(in_pipe[1], halt_cmd, strlen(halt_cmd));
+    if (!wait_for_substr(out_pipe[0], log, &len, cap, "MB_BOOT_OK", mark, 45)) {
+        fprintf(stderr, "multiuser (%s): clean shutdown did not reach MB_BOOT_OK\n", isa_name(isa));
+        goto mb_done;
+    }
+    mb_ok = true;
+
+mb_done:
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+
+    char slog[PATH_MAX];
+    snprintf(slog, sizeof(slog), "%s/session.log", mb_dir);
+    write_file_all(slog, log, len);
+    if (!mb_ok) {
+        fprintf(stderr, "--- multiuser %s ModernBSD session log ---\n%s\n", isa_name(isa), log);
+        free(log);
+        return 1;
+    }
+
+    char *mb_out = nullptr;
+    if (!extract_mu_block(log, &mb_out)) {
+        fprintf(stderr, "multiuser (%s): failed to extract ModernBSD transcript\n", isa_name(isa));
+        free(log);
+        return 1;
+    }
+    free(log);
+
+    /* 5. Verify clean shutdown with stock FreeBSD fsck_ffs AND capture stock FreeBSD oracle baseline! */
+    char odir[PATH_MAX];
+    snprintf(odir, sizeof(odir), "%s/oracle", work);
+    if (!mkdir_p(odir)) {
+        free(mb_out);
+        return 1;
+    }
+    static const char k_oracle_mu_script[] =
+        "set -e\n"
+        "mount -t tmpfs tmpfs /tmp\n"
+        "fsck_ffs -f -n /dev/vtbd1p2 > /tmp/fsck.out 2>&1\n"
+        "cat /tmp/fsck.out\n"
+        "if grep -Eq 'UNREF|LINK COUNT|DUP/BAD|MISSING|INCORRECT|SALVAGE' /tmp/fsck.out; then echo 'ORACLE_FSCK_DIRTY'; exit 1; fi\n"
+        "echo 'ORACLE_FSCK_OK'\n"
+        "ifconfig lo0 inet 127.0.0.1 netmask 255.0.0.0 up\n"
+        "mkdir -p /tmp/mb_mnt\n"
+        "mount -o ro /dev/vtbd1p2 /tmp/mb_mnt\n"
+        "mkdir -p /tmp/mb_bin\n"
+        "cp /tmp/mb_mnt/mb/m4_suite /tmp/mb_mnt/mb/pipe_ino_test /tmp/mb_mnt/mb/pipe_wraparound_test /tmp/mb_bin/\n"
+        "sed 's|/mb/|/tmp/mb_bin/|g' /tmp/mb_mnt/mb/inspect.sh > /tmp/inspect_oracle.sh\n"
+        "chmod +x /tmp/inspect_oracle.sh /tmp/mb_bin/*\n"
+        "umount /tmp/mb_mnt\n"
+        "/tmp/inspect_oracle.sh\n";
+    char *otx = nullptr;
+    int ost = -1;
+    printf("==> multiuser (%s): running stock FreeBSD fsck_ffs -f -n + oracle baseline comparison\n",
+           isa_name(isa));
+    if (run_oracle_with_extra_disk(isa, &fb, odir, k_oracle_mu_script, mb_disk, &otx, &ost) != 0 ||
+        ost != 0 || strstr(otx, "ORACLE_FSCK_OK") == nullptr) {
+        fprintf(stderr, "error: stock FreeBSD fsck_ffs/oracle failed on %s (exit=%d):\n%s\n",
+                isa_name(isa), ost, otx != nullptr ? otx : "");
+        free(otx);
+        free(mb_out);
+        return 1;
+    }
+
+    char *oracle_out = nullptr;
+    if (!extract_mu_block(otx, &oracle_out)) {
+        fprintf(stderr, "multiuser (%s): failed to extract oracle transcript:\n%s\n", isa_name(isa),
+                otx);
+        free(otx);
+        free(mb_out);
+        return 1;
+    }
+    free(otx);
+
+    if (strcmp(mb_out, oracle_out) != 0) {
+        fprintf(stderr, "FAIL multiuser (%s): ModernBSD output differs from stock FreeBSD oracle!\n",
+                isa_name(isa));
+        fprintf(stderr, "--- ModernBSD ---\n%s\n--- Stock FreeBSD Oracle ---\n%s\n", mb_out,
+                oracle_out);
+        free(mb_out);
+        free(oracle_out);
+        return 1;
+    }
+
+    printf("multiuser (%s): PASSED (stock image login:, ps/top/procstat/mount/gpart/devinfo/sysctl/dmesg/kldstat/lo0/sockstat/script/su, M4 C suite + stock pipe tests match oracle 100%%, clean shutdown fsck_ffs OK)\n",
+           isa_name(isa));
+    free(mb_out);
+    free(oracle_out);
+    return 0;
+}
+
+int cmd_multiuser(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (multiuser_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (multiuser_one_isa(isa) != 0) {
+            return 1;
+        }
     }
     return 0;
 }

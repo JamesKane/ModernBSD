@@ -60,6 +60,7 @@ typedef struct {
 } mb_winsize_t;
 
 typedef void (*mb_tty_sig_cb_t)(int32_t pgrp, int signo);
+typedef void (*mb_tty_out_hook_t)(void *MB_NULLABLE ctx, uint8_t ch);
 
 constexpr size_t MB_TTY_INQ_CAP = 4096U;
 constexpr size_t MB_TTY_LINE_CAP = 1024U;
@@ -71,6 +72,12 @@ typedef struct mb_tty {
     mb_winsize_t winsize MB_GUARDED_BY(lock);
     int32_t fg_pgrp MB_GUARDED_BY(lock);
     int32_t session_id MB_GUARDED_BY(lock);
+    bool is_console;
+    bool revoked MB_GUARDED_BY(lock);
+    bool hung_up MB_GUARDED_BY(lock);
+    char dev_name[16];
+    mb_tty_out_hook_t MB_NULLABLE out_hook;
+    void *MB_NULLABLE out_ctx;
 
     /* Committed bytes ready for read(2) (ring buffer). */
     uint8_t inq[MB_TTY_INQ_CAP] MB_GUARDED_BY(lock);
@@ -85,8 +92,37 @@ typedef struct mb_tty {
 } mb_tty_t;
 
 void mb_tty_init(void);
+void mb_tty_init_instance(mb_tty_t *MB_NONNULL tty, const char *MB_NONNULL dev_name,
+                          mb_tty_out_hook_t MB_NULLABLE out_hook, void *MB_NULLABLE out_ctx,
+                          bool is_console);
 mb_tty_t *MB_NONNULL mb_tty_console(void);
+mb_tty_t *MB_NULLABLE mb_tty_vt(uint32_t unit);
 void mb_tty_set_sig_cb(mb_tty_sig_cb_t MB_NULLABLE cb);
+void mb_tty_hangup(mb_tty_t *MB_NONNULL tty);
+void mb_tty_revoke(mb_tty_t *MB_NONNULL tty);
+void mb_tty_wake_readers(mb_tty_t *MB_NONNULL tty);
+const char *MB_NONNULL mb_tty_dev_name(const mb_tty_t *MB_NONNULL tty);
+
+/* ---------------- Pseudo-Terminals (PTYs: /dev/pts/N) ---------------- */
+
+typedef struct mb_pty mb_pty_t;
+
+[[nodiscard]] mb_errno_t mb_pty_open_master(mb_pty_t *MB_NULLABLE *MB_NONNULL out_pty);
+void mb_pty_retain(mb_pty_t *MB_NONNULL pty);
+void mb_pty_release(mb_pty_t *MB_NONNULL pty);
+void mb_pty_master_close(mb_pty_t *MB_NONNULL pty);
+void mb_pty_slave_open(mb_tty_t *MB_NONNULL tty);
+void mb_pty_slave_close(mb_tty_t *MB_NONNULL tty);
+mb_tty_t *MB_NONNULL mb_pty_slave_tty(mb_pty_t *MB_NONNULL pty);
+uint32_t mb_pty_unit(const mb_pty_t *MB_NONNULL pty);
+mb_pty_t *MB_NULLABLE mb_pty_lookup(uint32_t unit);
+bool mb_pty_is_active(uint32_t unit);
+[[nodiscard]] mb_errno_t mb_pty_master_read(mb_pty_t *MB_NONNULL pty, void *MB_NONNULL buf,
+                                            size_t len, bool nonblock, size_t *MB_NONNULL out_read,
+                                            mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_pty_master_write(mb_pty_t *MB_NONNULL pty, const void *MB_NONNULL buf,
+                                             size_t len, size_t *MB_NONNULL out_written);
+uint16_t mb_pty_master_poll(mb_pty_t *MB_NONNULL pty, uint16_t events);
 
 /* Polls hardware UART RX non-blocking and feeds bytes through the line discipline. */
 void mb_tty_poll_rx(void);

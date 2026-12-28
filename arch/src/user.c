@@ -11,6 +11,8 @@
 #include <mb/mem.h>
 
 extern bool arch_copy_raw(void *MB_NONNULL dst, const void *MB_NONNULL src, size_t len);
+extern int arch_cas32_raw(uint32_t *MB_NONNULL uptr, uint32_t *MB_NONNULL expected,
+                          uint32_t desired);
 
 #if defined(__aarch64__)
 extern char arm64_empty_table[];
@@ -73,6 +75,22 @@ mb_errno_t arch_copyinstr(uint64_t uaddr, char *MB_NONNULL kdst, size_t cap,
     }
     kdst[cap - 1U] = '\0';
     return MB_ENAMETOOLONG;
+}
+
+mb_errno_t arch_user_cas32(uint64_t uaddr, uint32_t *MB_NONNULL expected, uint32_t desired,
+                           bool *MB_NONNULL out_swapped) {
+    *out_swapped = false;
+    if ((uaddr & 3ULL) != 0ULL || !user_range_valid(uaddr, sizeof(uint32_t))) {
+        return MB_EFAULT;
+    }
+    /* Sound: 4-byte alignment and user VA bounds verified; arch_cas32_raw uses .fixups. */
+    uint32_t *uptr = MB_RAW_PTR_FROM_ADDR(uint32_t *, uaddr);
+    int rc = arch_cas32_raw(uptr, expected, desired);
+    if (rc < 0) {
+        return MB_EFAULT;
+    }
+    *out_swapped = (rc == 0);
+    return MB_OK;
 }
 
 void arch_user_table_switch(uint64_t user_root_pa) {
@@ -153,6 +171,16 @@ void arch_user_init_frame(mb_trapframe_t *MB_NONNULL tf, uint64_t entry_pc, uint
     tf->sstatus = (1ULL << 5) | (1ULL << 13); /* SPP=0 (U-mode), SPIE=1, FS=Initial */
     tf->sp = user_sp;
     tf->a[0] = arg0;
+#endif
+}
+
+void arch_tf_set_tls(mb_trapframe_t *MB_NONNULL tf, uint64_t tls_base) {
+#if defined(__riscv)
+    /* FreeBSD riscv cpu_set_user_tls: tp = tls_base + TP_OFFSET (sizeof(struct tcb) == 16). */
+    tf->tp = tls_base + 16ULL;
+#else
+    (void)tf;
+    (void)tls_base;
 #endif
 }
 
@@ -361,4 +389,14 @@ mb_span_t arch_sigcode_bytes(void) {
     };
 #endif
     return (mb_span_t){ .ptr = k_code, .len = sizeof(k_code) };
+}
+
+void arch_fpu_init_state(uint8_t state[MB_NONNULL static 544]) {
+    memset(state, 0, 544U);
+#if defined(__x86_64__)
+    uint16_t fcw = 0x037fU;
+    uint32_t mxcsr = 0x1f80U;
+    memcpy(state + 0U, &fcw, sizeof(fcw));
+    memcpy(state + 24U, &mxcsr, sizeof(mxcsr));
+#endif
 }

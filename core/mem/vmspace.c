@@ -238,8 +238,8 @@ mb_errno_t mb_vmspace_map_aligned(mb_vmspace_t *MB_NONNULL vs, uint64_t hint_va,
         }
         obj = created;
         obj_off = 0ULL;
-    } else if ((flags & MB_VM_MAP_SHARED) == 0U && ((prot | max_prot) & MB_VM_PROT_WRITE) != 0U) {
-        /* Wrap writable MAP_PRIVATE file/object mappings in a private COW shadow object. */
+    } else if ((flags & MB_VM_MAP_SHARED) == 0U) {
+        /* Wrap all MAP_PRIVATE file/object mappings in a lazy COW shadow object. */
         mb_errno_t err = mb_vm_obj_create_shadow(obj, obj_off >> 12, alen >> 12, &created);
         if (mb_is_err(err)) {
             return err;

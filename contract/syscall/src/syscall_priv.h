@@ -54,4 +54,22 @@ bool mb_sys_dispatch_sysctl(mb_proc_t *MB_NONNULL p, uint32_t num,
                             mb_errno_t *MB_NONNULL out_err, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx);
 
+bool mb_sys_dispatch_event(mb_proc_t *MB_NONNULL p, uint32_t num,
+                           const uint64_t args[MB_NONNULL static 8], mb_sysret_t *MB_NONNULL ret,
+                           mb_errno_t *MB_NONNULL out_err, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+
+bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
+                         const uint64_t args[MB_NONNULL static 8], mb_sysret_t *MB_NONNULL ret,
+                         mb_errno_t *MB_NONNULL out_err, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+
+bool mb_sys_dispatch_ipc(mb_proc_t *MB_NONNULL p, uint32_t num,
+                         const uint64_t args[MB_NONNULL static 8], mb_sysret_t *MB_NONNULL ret,
+                         mb_errno_t *MB_NONNULL out_err, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+
+bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
+                         mb_errno_t *MB_NONNULL out_err);
+
 #endif /* MB_CONTRACT_SYSCALL_PRIV_H */

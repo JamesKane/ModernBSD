@@ -5,6 +5,46 @@
  */
 
 #include <mb/log.h>
+#include <stdatomic.h>
+
+constexpr size_t MB_MSGBUF_CAP = 32768U;
+static char g_msgbuf[MB_MSGBUF_CAP];
+static atomic_size_t g_msgbuf_pos = 0U;
+static atomic_bool g_consmute = false;
+
+static void msgbuf_append(const char *MB_NONNULL buf, size_t len) {
+    size_t start = atomic_fetch_add_explicit(&g_msgbuf_pos, len, memory_order_acq_rel);
+    for (size_t i = 0U; i < len; i++) {
+        g_msgbuf[(start + i) % MB_MSGBUF_CAP] = buf[i];
+    }
+}
+
+size_t mb_log_msgbuf_len(void) {
+    size_t total = atomic_load_explicit(&g_msgbuf_pos, memory_order_acquire);
+    return (total < MB_MSGBUF_CAP) ? total : MB_MSGBUF_CAP;
+}
+
+size_t mb_log_msgbuf_copy(char *MB_NONNULL dst, size_t cap) {
+    if (cap == 0U) {
+        return 0U;
+    }
+    size_t total = atomic_load_explicit(&g_msgbuf_pos, memory_order_acquire);
+    size_t avail = (total < MB_MSGBUF_CAP) ? total : MB_MSGBUF_CAP;
+    size_t start = (total < MB_MSGBUF_CAP) ? 0U : (total - MB_MSGBUF_CAP);
+    size_t n = (avail < cap) ? avail : cap;
+    for (size_t i = 0U; i < n; i++) {
+        dst[i] = g_msgbuf[(start + i) % MB_MSGBUF_CAP];
+    }
+    return n;
+}
+
+void mb_log_set_consmute(bool muted) {
+    atomic_store_explicit(&g_consmute, muted, memory_order_release);
+}
+
+bool mb_log_is_consmute(void) {
+    return atomic_load_explicit(&g_consmute, memory_order_acquire);
+}
 
 typedef struct {
     char *MB_NONNULL dst;
@@ -221,7 +261,10 @@ void mb_logf(const char *MB_NONNULL fmt, ...) {
         line[sizeof(line) - 1U] = '\0';
         len = sizeof(line) - 1U;
     }
-    mb_platform_log_write(line, len);
+    msgbuf_append(line, len);
+    if (!mb_log_is_consmute()) {
+        mb_platform_log_write(line, len);
+    }
 }
 
 size_t mb_sanitize_span(char *MB_NONNULL dst, size_t cap, mb_span_t src) {

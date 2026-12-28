@@ -1839,6 +1839,23 @@ static mb_errno_t ufs_mount_unmount(mb_mount_t *MB_NONNULL mnt, bool force,
     }
     mb_sleeplock_lock(&um->meta_lock, ctx);
     if (!um->read_only) {
+        for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
+            mb_spin_lock(&um->cache_lock);
+            ufs_node_t *un = um->vcache[i];
+            if (un != nullptr && un->unlinked && un->di.nlink == 0U) {
+                un->unlinked = false;
+                ufs_node_retain(un);
+            } else {
+                un = nullptr;
+            }
+            mb_spin_unlock(&um->cache_lock);
+            if (un != nullptr) {
+                bool is_dir = (mode_to_vtype(un->di.mode) == MB_VDIR);
+                (void)ufs_free_all_blocks(un, ctx);
+                (void)ufs_free_inode(um, un->ino, is_dir, ctx);
+                ufs_node_release(un);
+            }
+        }
         um->sb.clean = 1;
         um->sb.flags &= ~(MB_UFS_FLAG_UNCLEAN | MB_UFS_FLAG_NEEDSFSCK);
         (void)ufs_write_sb(um, ctx);

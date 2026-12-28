@@ -21,8 +21,10 @@
 #include <core/mem.h>
 #include <drivers/pci.h>
 #include <drivers/rng.h>
+#include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
+#include <services/net.h>
 #include <services/proc.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -709,8 +711,16 @@ static void run_m3_unbind_test(void) {
 
 static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_NULLABLE root_from) {
     mb_tty_init();
+    mb_devctl_init();
+    mb_net_init();
     mb_vfs_init();
     init_pci_and_geom();
+    if (mb_geom_find("vtbd0") != nullptr) {
+        mb_devctl_notify("+vtbd0 at slot=1 function=0 on pci0\n");
+    }
+    if (mb_rng_is_ready()) {
+        mb_devctl_notify("+vtrng0 at slot=2 function=0 on pci0\n");
+    }
     mb_syscall_init(info);
 
     mb_sleepable_t can_sleep = {};
@@ -774,14 +784,24 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
         mb_vnode_release(tmp_vp);
     }
 
-    const char *init_path = "/rescue/init";
+    const char *init_path = arch_boot_kenv_find(info, "init_path");
+    if (init_path == nullptr || init_path[0] == '\0') {
+        mb_vnode_t *sbin_init = nullptr;
+        if (mb_is_ok(mb_vfs_lookup_at(root_mnt->root, "sbin/init", true, &sbin_init)) &&
+            sbin_init != nullptr) {
+            mb_vnode_release(sbin_init);
+            init_path = "/sbin/init";
+        } else {
+            init_path = "/rescue/init";
+        }
+    }
     const char *interactive_env = arch_boot_kenv_find(info, "modernbsd.interactive");
     bool single_user = (interactive_env != nullptr && interactive_env[0] == '1');
 
-    const char *argv_multi[] = { "/rescue/init", nullptr };
-    const char *argv_single[] = { "/rescue/init", "-s", nullptr };
+    const char *argv_multi[] = { init_path, nullptr };
+    const char *argv_single[] = { init_path, "-s", nullptr };
     const char *envp[] = {
-        "PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin",
+        "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/rescue",
         "HOME=/",
         "TERM=vt100",
         nullptr,

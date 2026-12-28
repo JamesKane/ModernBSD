@@ -6,6 +6,7 @@
  */
 
 #include "syscall_priv.h"
+#include <services/ipc.h>
 
 static uint8_t freebsd_prot_to_vm(int prot) {
     uint8_t out = 0U;
@@ -44,7 +45,8 @@ bool mb_sys_dispatch_mem(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         bool is_guard = (flags & MAP_GUARD) != 0;
-        bool is_anon = ((flags & MAP_ANON) != 0) || is_guard;
+        bool is_stack = (flags & MAP_STACK) != 0;
+        bool is_anon = ((flags & MAP_ANON) != 0) || is_guard || is_stack;
         bool is_fixed = (flags & MAP_FIXED) != 0;
         bool is_shared = (flags & MAP_SHARED) != 0;
         bool is_private = ((flags & MAP_PRIVATE) != 0) || (!is_shared && is_anon);
@@ -85,13 +87,17 @@ bool mb_sys_dispatch_mem(mb_proc_t *MB_NONNULL p, uint32_t num,
                 *out_err = mb_is_err(err) ? err : MB_EBADF;
                 return true;
             }
-            if (f->vnode == nullptr || f->vnode->ops->get_vmobj == nullptr) {
+            if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
+                obj = mb_shm_get_vmobj(f->shm);
+                mb_file_release(f);
+            } else if (f->vnode != nullptr && f->vnode->ops->get_vmobj != nullptr) {
+                obj = f->vnode->ops->get_vmobj(f->vnode);
+                mb_file_release(f);
+            } else {
                 mb_file_release(f);
                 *out_err = MB_ENODEV;
                 return true;
             }
-            obj = f->vnode->ops->get_vmobj(f->vnode);
-            mb_file_release(f);
             if (obj == nullptr) {
                 *out_err = MB_ENODEV;
                 return true;

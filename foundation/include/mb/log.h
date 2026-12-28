@@ -26,4 +26,10 @@ void mb_logf(const char *MB_NONNULL fmt, ...) __attribute__((format(printf, 1, 2
 /* Writes an untrusted byte span with control characters sanitized to '.'. */
 size_t mb_sanitize_span(char *MB_NONNULL dst, size_t cap, mb_span_t src);
 
+/* Kernel dmesg ring buffer (kern.msgbuf / /dev/klog). */
+size_t mb_log_msgbuf_len(void);
+size_t mb_log_msgbuf_copy(char *MB_NONNULL dst, size_t cap);
+void mb_log_set_consmute(bool muted);
+bool mb_log_is_consmute(void);
+
 #endif /* MB_FOUNDATION_LOG_H */

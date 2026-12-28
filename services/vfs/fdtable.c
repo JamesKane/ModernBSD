@@ -2,15 +2,25 @@
 /* Copyright (c) 2026, James R Kane */
 /*
  * Open file descriptions (mb_file_t) and Capsicum capability-checked per-process
- * file descriptor tables (mb_fdtable_t). Zero raw-boundary lines.
+ * file descriptor tables (mb_fdtable_t) supporting vnodes, pipes, TTYs, PTY
+ * masters, kqueues, inotify, sockets, POSIX SHM, and procdescs.
+ * Zero raw-boundary lines.
  */
 
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/event.h>
+#include <services/ipc.h>
+#include <services/net.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
 static mb_zone_t *MB_NULLABLE g_file_zone = nullptr;
+static void (*MB_NULLABLE g_procdesc_close_cb)(int32_t child_pid) = nullptr;
+
+void mb_vfs_set_procdesc_close_cb(void (*MB_NULLABLE cb)(int32_t child_pid)) {
+    g_procdesc_close_cb = cb;
+}
 
 static mb_file_t *MB_NULLABLE file_alloc_common(enum mb_file_kind kind, uint32_t open_flags) {
     if (g_file_zone == nullptr) {
@@ -45,10 +55,72 @@ mb_file_t *MB_NULLABLE mb_file_alloc_tty(mb_tty_t *MB_NONNULL tty, mb_vnode_t *M
         return nullptr;
     }
     f->tty = tty;
+    mb_pty_slave_open(tty);
     if (vp != nullptr) {
         mb_vnode_retain(vp);
         f->vnode = vp;
     }
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_pty_master(mb_pty_t *MB_NONNULL pty, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_PTY_MASTER, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_pty_retain(pty);
+    f->pty = pty;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_kqueue(mb_kqueue_t *MB_NONNULL kq, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_KQUEUE, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_kq_retain(kq);
+    f->kqueue = kq;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_inotify(mb_inotify_t *MB_NONNULL ino, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_INOTIFY, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_inotify_retain(ino);
+    f->inotify = ino;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_socket(mb_socket_t *MB_NONNULL so, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_SOCKET, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_sock_retain(so);
+    f->socket = so;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_shm(mb_shm_obj_t *MB_NONNULL shm, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_SHM, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_shm_retain(shm);
+    f->shm = shm;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
+                                              uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_PROCDESC, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    f->procdesc_pid = child_pid;
+    f->procdesc_daemon = is_daemon;
     return f;
 }
 
@@ -60,9 +132,58 @@ void mb_file_release(mb_file_t *MB_NONNULL f) {
     if (!mb_ref_release(&f->refs)) {
         return;
     }
-    if (f->kind == MB_FILE_PIPE && f->pipe != nullptr) {
-        mb_pipe_close_end(f->pipe, f->pipe_is_writer);
-        f->pipe = nullptr;
+    switch (f->kind) {
+    case MB_FILE_PIPE:
+        if (f->pipe != nullptr) {
+            mb_pipe_close_end(f->pipe, f->pipe_is_writer);
+            f->pipe = nullptr;
+        }
+        break;
+    case MB_FILE_PTY_MASTER:
+        if (f->pty != nullptr) {
+            mb_pty_master_close(f->pty);
+            mb_pty_release(f->pty);
+            f->pty = nullptr;
+        }
+        break;
+    case MB_FILE_KQUEUE:
+        if (f->kqueue != nullptr) {
+            mb_kq_close(f->kqueue);
+            mb_kq_release(f->kqueue);
+            f->kqueue = nullptr;
+        }
+        break;
+    case MB_FILE_INOTIFY:
+        if (f->inotify != nullptr) {
+            mb_inotify_release(f->inotify);
+            f->inotify = nullptr;
+        }
+        break;
+    case MB_FILE_SOCKET:
+        if (f->socket != nullptr) {
+            mb_sock_close(f->socket);
+            mb_sock_release(f->socket);
+            f->socket = nullptr;
+        }
+        break;
+    case MB_FILE_SHM:
+        if (f->shm != nullptr) {
+            mb_shm_release(f->shm);
+            f->shm = nullptr;
+        }
+        break;
+    case MB_FILE_PROCDESC:
+        if (!f->procdesc_daemon && f->procdesc_pid > 1 && g_procdesc_close_cb != nullptr) {
+            g_procdesc_close_cb(f->procdesc_pid);
+        }
+        break;
+    case MB_FILE_TTY:
+        if (f->tty != nullptr) {
+            mb_pty_slave_close(f->tty);
+        }
+        break;
+    case MB_FILE_VNODE:
+        break;
     }
     if (f->vnode != nullptr) {
         mb_vnode_release(f->vnode);
@@ -82,11 +203,35 @@ mb_errno_t mb_file_read(mb_file_t *MB_NONNULL f, void *MB_NONNULL buf, size_t le
     if (f->kind == MB_FILE_TTY && f->tty != nullptr) {
         return mb_tty_read(f->tty, buf, len, nonblock, out_read, ctx);
     }
-    if (f->kind == MB_FILE_PIPE && f->pipe != nullptr) {
-        if (f->pipe_is_writer) {
-            return MB_EBADF;
+    if (f->kind == MB_FILE_PTY_MASTER && f->pty != nullptr) {
+        return mb_pty_master_read(f->pty, buf, len, nonblock, out_read, ctx);
+    }
+    if (f->kind == MB_FILE_INOTIFY && f->inotify != nullptr) {
+        return mb_inotify_read(f->inotify, buf, len, nonblock, out_read, ctx);
+    }
+    if (f->kind == MB_FILE_SOCKET && f->socket != nullptr) {
+        return mb_sock_recv(f->socket, buf, len, nullptr, nullptr, 0U, nullptr, nullptr, 0U,
+                            nonblock, out_read, ctx);
+    }
+    if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
+        uint64_t pos = offset;
+        if (!use_offset) {
+            mb_spin_lock(&f->lock);
+            pos = f->offset;
+            mb_spin_unlock(&f->lock);
         }
-        return mb_pipe_read(f->pipe, buf, len, nonblock, out_read, ctx);
+        size_t got = 0U;
+        mb_errno_t err = mb_shm_read(f->shm, pos, buf, len, &got, ctx);
+        if (mb_is_ok(err) && !use_offset) {
+            mb_spin_lock(&f->lock);
+            f->offset = pos + got;
+            mb_spin_unlock(&f->lock);
+        }
+        *out_read = got;
+        return err;
+    }
+    if (f->kind == MB_FILE_PIPE && f->pipe != nullptr) {
+        return mb_pipe_read(f->pipe, f->pipe_is_writer, buf, len, nonblock, out_read, ctx);
     }
     if (f->vnode == nullptr) {
         return MB_EBADF;
@@ -127,11 +272,33 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
     if (f->kind == MB_FILE_TTY && f->tty != nullptr) {
         return mb_tty_write(f->tty, buf, len, out_written);
     }
-    if (f->kind == MB_FILE_PIPE && f->pipe != nullptr) {
-        if (!f->pipe_is_writer) {
-            return MB_EBADF;
+    if (f->kind == MB_FILE_PTY_MASTER && f->pty != nullptr) {
+        return mb_pty_master_write(f->pty, buf, len, out_written);
+    }
+    if (f->kind == MB_FILE_SOCKET && f->socket != nullptr) {
+        mb_sock_creds_t cr = { .valid = true };
+        return mb_sock_send(f->socket, buf, len, nullptr, nullptr, 0U, &cr, 0U, nonblock,
+                            out_written, ctx);
+    }
+    if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
+        uint64_t pos = offset;
+        if (!use_offset) {
+            mb_spin_lock(&f->lock);
+            pos = f->offset;
+            mb_spin_unlock(&f->lock);
         }
-        return mb_pipe_write(f->pipe, buf, len, nonblock, out_written, ctx);
+        size_t wrote = 0U;
+        mb_errno_t err = mb_shm_write(f->shm, pos, buf, len, &wrote, ctx);
+        if (mb_is_ok(err) && !use_offset) {
+            mb_spin_lock(&f->lock);
+            f->offset = pos + wrote;
+            mb_spin_unlock(&f->lock);
+        }
+        *out_written = wrote;
+        return err;
+    }
+    if (f->kind == MB_FILE_PIPE && f->pipe != nullptr) {
+        return mb_pipe_write(f->pipe, f->pipe_is_writer, buf, len, nonblock, out_written, ctx);
     }
     if (f->vnode == nullptr || f->vnode->ops->write == nullptr) {
         return MB_EBADF;
@@ -154,10 +321,19 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
 
     size_t wrote = 0U;
     mb_errno_t err = f->vnode->ops->write(f->vnode, pos, buf, len, &wrote, ctx);
-    if (!mb_is_err(err) && !use_offset) {
-        mb_spin_lock(&f->lock);
-        f->offset = pos + wrote;
-        mb_spin_unlock(&f->lock);
+    if (!mb_is_err(err)) {
+        if (!use_offset) {
+            mb_spin_lock(&f->lock);
+            f->offset = pos + wrote;
+            mb_spin_unlock(&f->lock);
+        }
+        if (wrote > 0U && f->vnode->vtype == MB_VREG) {
+            mb_kq_notify_vnode(f->vnode->mount, f->vnode->ino, MB_NOTE_WRITE | MB_NOTE_EXTEND);
+            mb_inotify_emit(f->vnode->mount, f->vnode->ino,
+                            (f->vnode->parent != nullptr) ? f->vnode->parent->ino : 0ULL,
+                            MB_IN_MODIFY, f->vnode->name[0] != '\0' ? f->vnode->name : nullptr, 0U,
+                            false);
+        }
     }
     *out_written = wrote;
     return err;
@@ -165,7 +341,9 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
 
 mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_whence whence,
                          uint64_t *MB_NONNULL out_pos) {
-    if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY) {
+    if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY || f->kind == MB_FILE_PTY_MASTER ||
+        f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY ||
+        f->kind == MB_FILE_PROCDESC) {
         return MB_ESPIPE;
     }
     uint64_t base = 0ULL;
@@ -176,15 +354,19 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
         base = f->offset;
         mb_spin_unlock(&f->lock);
     } else if (whence == MB_SEEK_END) {
-        mb_vattr_t va = {};
-        if (f->vnode == nullptr || f->vnode->ops->getattr == nullptr) {
-            return MB_EINVAL;
+        if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
+            base = mb_shm_size(f->shm);
+        } else {
+            mb_vattr_t va = {};
+            if (f->vnode == nullptr || f->vnode->ops->getattr == nullptr) {
+                return MB_EINVAL;
+            }
+            mb_errno_t err = f->vnode->ops->getattr(f->vnode, &va);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            base = va.size;
         }
-        mb_errno_t err = f->vnode->ops->getattr(f->vnode, &va);
-        if (mb_is_err(err)) {
-            return err;
-        }
-        base = va.size;
     } else {
         return MB_EINVAL;
     }
@@ -206,7 +388,40 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
         out->vtype = MB_VFIFO;
         out->mode = 0600U;
         out->nlink = 1U;
-        out->ino = (uint64_t)(uintptr_t)f->pipe;
+        out->dev = 0x50495045ULL;
+        out->ino = ((uint64_t)(uintptr_t)f->pipe << 1) | (f->pipe_is_writer ? 1ULL : 0ULL);
+        return MB_OK;
+    }
+    if (f->kind == MB_FILE_SOCKET && f->socket != nullptr) {
+        out->vtype = MB_VFIFO;
+        out->mode = 0666U;
+        out->nlink = 1U;
+        out->ino = mb_sock_serial(f->socket);
+        return MB_OK;
+    }
+    if (f->kind == MB_FILE_PTY_MASTER && f->pty != nullptr) {
+        out->vtype = MB_VCHR;
+        out->mode = 0620U;
+        out->nlink = 1U;
+        out->ino = 500ULL + mb_pty_unit(f->pty);
+        out->rdev = out->ino;
+        return MB_OK;
+    }
+    if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
+        out->vtype = MB_VREG;
+        out->mode = f->shm->mode;
+        out->uid = f->shm->uid;
+        out->gid = f->shm->gid;
+        out->size = mb_shm_size(f->shm);
+        out->nlink = 1U;
+        out->ino = (uint64_t)(uintptr_t)f->shm;
+        return MB_OK;
+    }
+    if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC) {
+        out->vtype = MB_VCHR;
+        out->mode = 0600U;
+        out->nlink = 1U;
+        out->ino = (uint64_t)(uintptr_t)f;
         return MB_OK;
     }
     if (f->vnode != nullptr && f->vnode->ops->getattr != nullptr) {
@@ -224,16 +439,73 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
 }
 
 uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events) {
-    if (f->kind == MB_FILE_TTY && f->tty != nullptr) {
-        return mb_tty_poll(f->tty, events);
+    switch (f->kind) {
+    case MB_FILE_TTY:
+        return (f->tty != nullptr) ? mb_tty_poll(f->tty, events) : 0U;
+    case MB_FILE_PTY_MASTER:
+        return (f->pty != nullptr) ? mb_pty_master_poll(f->pty, events) : 0U;
+    case MB_FILE_PIPE:
+        return (f->pipe != nullptr) ? mb_pipe_poll(f->pipe, f->pipe_is_writer, events) : 0U;
+    case MB_FILE_SOCKET:
+        return (f->socket != nullptr) ? mb_sock_poll(f->socket, events) : 0U;
+    case MB_FILE_INOTIFY:
+        return (f->inotify != nullptr) ? mb_inotify_poll(f->inotify, events) : 0U;
+    case MB_FILE_KQUEUE:
+        return (f->kqueue != nullptr) ? mb_kq_poll(f->kqueue, nullptr, events) : 0U;
+    case MB_FILE_PROCDESC:
+        return f->procdesc_exited ? MB_POLLHUP : 0U;
+    case MB_FILE_SHM:
+        return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+    case MB_FILE_VNODE:
+        if (f->vnode != nullptr && f->vnode->ops->poll != nullptr) {
+            return f->vnode->ops->poll(f->vnode, events);
+        }
+        return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
     }
-    if (f->kind == MB_FILE_PIPE && f->pipe != nullptr) {
-        return mb_pipe_poll(f->pipe, f->pipe_is_writer, events);
+    return 0U;
+}
+
+mb_errno_t mb_vnode_flock(mb_vnode_t *MB_NONNULL vp, int32_t owner_pid, int op) {
+    bool nb = (op & 0x04) != 0; /* LOCK_NB */
+    int kind = op & ~0x04;
+    mb_spin_lock(&vp->lock);
+    if (kind == 0x08 /* LOCK_UN */) {
+        if (vp->flock_mode == 2U && vp->flock_owner_pid == owner_pid) {
+            vp->flock_mode = 0U;
+            vp->flock_owner_pid = 0;
+        } else if (vp->flock_mode == 1U && vp->flock_sh_count > 0U) {
+            vp->flock_sh_count--;
+            if (vp->flock_sh_count == 0U) {
+                vp->flock_mode = 0U;
+            }
+        }
+        mb_spin_unlock(&vp->lock);
+        return MB_OK;
     }
-    if (f->vnode != nullptr && f->vnode->ops->poll != nullptr) {
-        return f->vnode->ops->poll(f->vnode, events);
+    if (kind == 0x01 /* LOCK_SH */) {
+        if (vp->flock_mode == 2U && vp->flock_owner_pid != owner_pid) {
+            mb_spin_unlock(&vp->lock);
+            return nb ? MB_EAGAIN : MB_EAGAIN;
+        }
+        vp->flock_mode = 1U;
+        vp->flock_sh_count++;
+        mb_spin_unlock(&vp->lock);
+        return MB_OK;
     }
-    return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+    if (kind == 0x02 /* LOCK_EX */) {
+        if ((vp->flock_mode == 2U && vp->flock_owner_pid != owner_pid) ||
+            (vp->flock_mode == 1U && vp->flock_sh_count > 1U)) {
+            mb_spin_unlock(&vp->lock);
+            return MB_EAGAIN;
+        }
+        vp->flock_mode = 2U;
+        vp->flock_owner_pid = owner_pid;
+        vp->flock_sh_count = 0U;
+        mb_spin_unlock(&vp->lock);
+        return MB_OK;
+    }
+    mb_spin_unlock(&vp->lock);
+    return MB_EINVAL;
 }
 
 /* ---------------- Per-Process FD Table ---------------- */
@@ -300,15 +572,23 @@ void mb_fdtable_close_cloexec(mb_fdtable_t *MB_NONNULL fdt) {
         mb_spin_lock(&fdt->lock);
         if (fdt->entries[i].file != nullptr && (fdt->entries[i].fd_flags & MB_FD_CLOEXEC) != 0U) {
             drop = fdt->entries[i].file;
-            fdt->entries[i].file = nullptr;
-            fdt->entries[i].fd_flags = 0U;
-            fdt->entries[i].rights = 0ULL;
+            memset(&fdt->entries[i], 0, sizeof(fdt->entries[i]));
         }
         mb_spin_unlock(&fdt->lock);
         if (drop != nullptr) {
             mb_file_release(drop);
         }
     }
+}
+
+static void init_entry_locked(mb_fd_entry_t *MB_NONNULL e, mb_file_t *MB_NONNULL f,
+                              uint32_t fd_flags, mb_cap_rights_t rights) {
+    memset(e, 0, sizeof(*e));
+    e->file = f;
+    e->fd_flags = fd_flags;
+    e->rights = rights;
+    e->fcntl_rights = MB_CAP_FCNTL_ALL;
+    e->ioctl_limited = false;
 }
 
 mb_errno_t mb_fd_install(mb_fdtable_t *MB_NONNULL fdt, mb_file_t *MB_NONNULL f, uint32_t fd_flags,
@@ -320,9 +600,7 @@ mb_errno_t mb_fd_install(mb_fdtable_t *MB_NONNULL fdt, mb_file_t *MB_NONNULL f, 
     for (size_t i = (size_t)min_fd; i < MB_MAX_FDS; i++) {
         if (fdt->entries[i].file == nullptr) {
             mb_file_retain(f);
-            fdt->entries[i].file = f;
-            fdt->entries[i].fd_flags = fd_flags;
-            fdt->entries[i].rights = rights;
+            init_entry_locked(&fdt->entries[i], f, fd_flags, rights);
             mb_spin_unlock(&fdt->lock);
             *out_fd = (int)i;
             return MB_OK;
@@ -340,9 +618,7 @@ mb_errno_t mb_fd_install_at(mb_fdtable_t *MB_NONNULL fdt, int target_fd, mb_file
     mb_spin_lock(&fdt->lock);
     mb_file_t *old = fdt->entries[target_fd].file;
     mb_file_retain(f);
-    fdt->entries[target_fd].file = f;
-    fdt->entries[target_fd].fd_flags = fd_flags;
-    fdt->entries[target_fd].rights = rights;
+    init_entry_locked(&fdt->entries[target_fd], f, fd_flags, rights);
     mb_spin_unlock(&fdt->lock);
     if (old != nullptr) {
         mb_file_release(old);
@@ -378,9 +654,7 @@ mb_errno_t mb_fd_close(mb_fdtable_t *MB_NONNULL fdt, int fd) {
     }
     mb_spin_lock(&fdt->lock);
     mb_file_t *f = fdt->entries[fd].file;
-    fdt->entries[fd].file = nullptr;
-    fdt->entries[fd].fd_flags = 0U;
-    fdt->entries[fd].rights = 0ULL;
+    memset(&fdt->entries[fd], 0, sizeof(fdt->entries[fd]));
     mb_spin_unlock(&fdt->lock);
     if (f == nullptr) {
         return MB_EBADF;
@@ -409,9 +683,7 @@ mb_errno_t mb_fd_close_range(mb_fdtable_t *MB_NONNULL fdt, uint32_t low, uint32_
                 fdt->entries[i].fd_flags |= MB_FD_CLOEXEC;
             } else {
                 drop = fdt->entries[i].file;
-                fdt->entries[i].file = nullptr;
-                fdt->entries[i].fd_flags = 0U;
-                fdt->entries[i].rights = 0ULL;
+                memset(&fdt->entries[i], 0, sizeof(fdt->entries[i]));
             }
         }
         mb_spin_unlock(&fdt->lock);
@@ -428,18 +700,16 @@ mb_errno_t mb_fd_dup(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int min_fd, bool c
         return MB_EBADF;
     }
     mb_spin_lock(&fdt->lock);
-    mb_file_t *f = fdt->entries[oldfd].file;
-    mb_cap_rights_t rights = fdt->entries[oldfd].rights;
-    if (f == nullptr) {
+    mb_fd_entry_t src = fdt->entries[oldfd];
+    if (src.file == nullptr) {
         mb_spin_unlock(&fdt->lock);
         return MB_EBADF;
     }
     for (size_t i = (size_t)min_fd; i < MB_MAX_FDS; i++) {
         if (fdt->entries[i].file == nullptr) {
-            mb_file_retain(f);
-            fdt->entries[i].file = f;
+            mb_file_retain(src.file);
+            fdt->entries[i] = src;
             fdt->entries[i].fd_flags = cloexec ? MB_FD_CLOEXEC : 0U;
-            fdt->entries[i].rights = rights;
             mb_spin_unlock(&fdt->lock);
             *out_fd = (int)i;
             return MB_OK;
@@ -454,9 +724,8 @@ mb_errno_t mb_fd_dup2(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int newfd, bool c
         return MB_EBADF;
     }
     mb_spin_lock(&fdt->lock);
-    mb_file_t *f = fdt->entries[oldfd].file;
-    mb_cap_rights_t rights = fdt->entries[oldfd].rights;
-    if (f == nullptr) {
+    mb_fd_entry_t src = fdt->entries[oldfd];
+    if (src.file == nullptr) {
         mb_spin_unlock(&fdt->lock);
         return MB_EBADF;
     }
@@ -468,10 +737,9 @@ mb_errno_t mb_fd_dup2(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int newfd, bool c
         return MB_OK;
     }
     mb_file_t *replaced = fdt->entries[newfd].file;
-    mb_file_retain(f);
-    fdt->entries[newfd].file = f;
+    mb_file_retain(src.file);
+    fdt->entries[newfd] = src;
     fdt->entries[newfd].fd_flags = cloexec ? MB_FD_CLOEXEC : 0U;
-    fdt->entries[newfd].rights = rights;
     mb_spin_unlock(&fdt->lock);
     if (replaced != nullptr) {
         mb_file_release(replaced);
@@ -523,4 +791,141 @@ mb_errno_t mb_fd_limit_rights(mb_fdtable_t *MB_NONNULL fdt, int fd, mb_cap_right
     fdt->entries[fd].rights = new_rights;
     mb_spin_unlock(&fdt->lock);
     return MB_OK;
+}
+
+mb_errno_t mb_fd_get_rights(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                            mb_cap_rights_t *MB_NONNULL out_rights) {
+    if (fd < 0 || (size_t)fd >= MB_MAX_FDS) {
+        return MB_EBADF;
+    }
+    mb_spin_lock(&fdt->lock);
+    if (fdt->entries[fd].file == nullptr) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_EBADF;
+    }
+    *out_rights = fdt->entries[fd].rights;
+    mb_spin_unlock(&fdt->lock);
+    return MB_OK;
+}
+
+mb_errno_t mb_fd_limit_fcntls(mb_fdtable_t *MB_NONNULL fdt, int fd, uint32_t fcntl_rights) {
+    if (fd < 0 || (size_t)fd >= MB_MAX_FDS) {
+        return MB_EBADF;
+    }
+    mb_spin_lock(&fdt->lock);
+    if (fdt->entries[fd].file == nullptr) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_EBADF;
+    }
+    if ((fcntl_rights & ~fdt->entries[fd].fcntl_rights) != 0U) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_ENOTCAPABLE;
+    }
+    fdt->entries[fd].fcntl_rights = fcntl_rights;
+    mb_spin_unlock(&fdt->lock);
+    return MB_OK;
+}
+
+mb_errno_t mb_fd_check_fcntl(mb_fdtable_t *MB_NONNULL fdt, int fd, uint32_t req) {
+    if (fd < 0 || (size_t)fd >= MB_MAX_FDS) {
+        return MB_EBADF;
+    }
+    mb_spin_lock(&fdt->lock);
+    if (fdt->entries[fd].file == nullptr) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_EBADF;
+    }
+    bool ok = (fdt->entries[fd].fcntl_rights & req) == req;
+    mb_spin_unlock(&fdt->lock);
+    return ok ? MB_OK : MB_ENOTCAPABLE;
+}
+
+mb_errno_t mb_fd_limit_ioctls(mb_fdtable_t *MB_NONNULL fdt, int fd, const uint64_t *MB_NULLABLE cmds,
+                              size_t ncmds) {
+    if (fd < 0 || (size_t)fd >= MB_MAX_FDS) {
+        return MB_EBADF;
+    }
+    if (ncmds > MB_CAP_MAX_IOCTLS) {
+        return MB_EINVAL;
+    }
+    mb_spin_lock(&fdt->lock);
+    mb_fd_entry_t *e = &fdt->entries[fd];
+    if (e->file == nullptr) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_EBADF;
+    }
+    if (e->ioctl_limited) {
+        /* Monotonicity check: every new cmd must already be allowed. */
+        for (size_t i = 0U; i < ncmds; i++) {
+            bool found = false;
+            for (size_t j = 0U; j < e->n_allowed_ioctls; j++) {
+                if (e->allowed_ioctls[j] == cmds[i]) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                mb_spin_unlock(&fdt->lock);
+                return MB_ENOTCAPABLE;
+            }
+        }
+    }
+    e->ioctl_limited = true;
+    e->n_allowed_ioctls = (uint32_t)ncmds;
+    for (size_t i = 0U; i < ncmds; i++) {
+        e->allowed_ioctls[i] = cmds[i];
+    }
+    mb_spin_unlock(&fdt->lock);
+    return MB_OK;
+}
+
+mb_errno_t mb_fd_check_ioctl(mb_fdtable_t *MB_NONNULL fdt, int fd, uint64_t cmd) {
+    if (fd < 0 || (size_t)fd >= MB_MAX_FDS) {
+        return MB_EBADF;
+    }
+    mb_spin_lock(&fdt->lock);
+    mb_fd_entry_t *e = &fdt->entries[fd];
+    if (e->file == nullptr) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_EBADF;
+    }
+    if ((e->rights & MB_CAP_IOCTL) == 0ULL) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_ENOTCAPABLE;
+    }
+    if (!e->ioctl_limited) {
+        mb_spin_unlock(&fdt->lock);
+        return MB_OK;
+    }
+    for (size_t i = 0U; i < e->n_allowed_ioctls; i++) {
+        if (e->allowed_ioctls[i] == cmd) {
+            mb_spin_unlock(&fdt->lock);
+            return MB_OK;
+        }
+    }
+    mb_spin_unlock(&fdt->lock);
+    return MB_ENOTCAPABLE;
+}
+
+bool mb_fd_snapshot(mb_fdtable_t *MB_NONNULL fdt, int fd, mb_file_t *MB_NULLABLE *MB_NONNULL out_f,
+                    uint32_t *MB_NULLABLE out_flags, mb_cap_rights_t *MB_NULLABLE out_rights) {
+    if (fd < 0 || (size_t)fd >= MB_MAX_FDS) {
+        return false;
+    }
+    mb_spin_lock(&fdt->lock);
+    mb_fd_entry_t *e = &fdt->entries[fd];
+    if (e->file == nullptr) {
+        mb_spin_unlock(&fdt->lock);
+        return false;
+    }
+    mb_file_retain(e->file);
+    *out_f = e->file;
+    if (out_flags != nullptr) {
+        *out_flags = e->fd_flags;
+    }
+    if (out_rights != nullptr) {
+        *out_rights = e->rights;
+    }
+    mb_spin_unlock(&fdt->lock);
+    return true;
 }

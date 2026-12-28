@@ -18,18 +18,26 @@ void arch_user_table_switch(uint64_t user_root_pa);
 void arch_user_set_tls(uint64_t tls_base);
 uint64_t arch_user_get_tls(void);
 
+/* User FPU/SIMD register state (544-byte 16-byte-aligned buffer per thread). */
+void arch_fpu_init_state(uint8_t state[MB_NONNULL static 544]);
+void arch_fpu_save(uint8_t state[MB_NONNULL static 544]);
+void arch_fpu_restore(const uint8_t state[MB_NONNULL static 544]);
+
 /* Initialize a fresh user trapframe for entry_pc(arg0) with user_sp. */
 void arch_user_init_frame(mb_trapframe_t *MB_NONNULL tf, uint64_t entry_pc, uint64_t user_sp,
                           uint64_t arg0);
+void arch_tf_set_tls(mb_trapframe_t *MB_NONNULL tf, uint64_t tls_base);
 
 /* Enter user mode restoring tf (never returns to caller). */
 [[noreturn]] void arch_user_enter(const mb_trapframe_t *MB_NONNULL tf);
 
-/* Safe user<->kernel memory copy backed by .fixups fault recovery. */
+/* Safe user<->kernel memory copy and atomic user CAS backed by .fixups fault recovery. */
 [[nodiscard]] mb_errno_t arch_copyin(uint64_t uaddr, void *MB_NONNULL kdst, size_t len);
 [[nodiscard]] mb_errno_t arch_copyout(const void *MB_NONNULL ksrc, uint64_t uaddr, size_t len);
 [[nodiscard]] mb_errno_t arch_copyinstr(uint64_t uaddr, char *MB_NONNULL kdst, size_t cap,
                                         size_t *MB_NULLABLE out_len);
+[[nodiscard]] mb_errno_t arch_user_cas32(uint64_t uaddr, uint32_t *MB_NONNULL expected,
+                                         uint32_t desired, bool *MB_NONNULL out_swapped);
 
 /* FreeBSD per-ISA syscall register decoding & encoding (docs/lld/syscall-path.md). */
 [[nodiscard]] mb_errno_t arch_tf_get_syscall(const mb_trapframe_t *MB_NONNULL tf,

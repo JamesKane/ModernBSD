@@ -14,6 +14,11 @@
 const mb_boot_info_t *MB_NULLABLE g_syscall_boot_info = nullptr;
 static atomic_uint_least8_t g_enosys_logged[MB_SYSCALL_MAX];
 
+static void syscall_on_timer_tick(void) {
+    mb_tty_poll_rx();
+    mb_proc_itimer_tick();
+}
+
 void mb_syscall_init(const mb_boot_info_t *MB_NONNULL boot_info) {
     g_syscall_boot_info = boot_info;
     for (size_t i = 0U; i < MB_SYSCALL_MAX; i++) {
@@ -24,7 +29,7 @@ void mb_syscall_init(const mb_boot_info_t *MB_NONNULL boot_info) {
         .on_syscall = mb_syscall_dispatch,
         .on_user_exception = mb_proc_on_user_exception,
         .before_user_return = mb_proc_before_user_return,
-        .on_timer_tick = mb_tty_poll_rx,
+        .on_timer_tick = syscall_on_timer_tick,
     };
     mb_exec_set_user_hooks(&hooks);
 }
@@ -64,10 +69,43 @@ void mb_syscall_dispatch(mb_trapframe_t *MB_NONNULL tf) {
     mb_sleepable_t can_sleep = {};
     mb_sleepable_acquire(&can_sleep);
 
+    bool trace_sc = false;
+    mb_spin_lock(&p->lock);
+    trace_sc = (p->ktrace_file != nullptr) && ((p->ktrace_facs & KTRFAC_SYSCALL) != 0);
+    mb_spin_unlock(&p->lock);
+    if (trace_sc) {
+        struct {
+            int16_t code;
+            int16_t narg;
+            uint64_t args[4];
+        } ktr_sc = {
+            .code = (int16_t)num,
+            .narg = 4,
+            .args = { args[0], args[1], args[2], args[3] },
+        };
+        mb_proc_ktrace_emit(p, KTR_SYSCALL, &ktr_sc, sizeof(ktr_sc), &can_sleep);
+    }
+
     bool handled = mb_sys_dispatch_proc(p, num, args, tf, &ret, &err, &can_sleep) ||
                    mb_sys_dispatch_vfs(p, num, args, &ret, &err, &can_sleep) ||
                    mb_sys_dispatch_mem(p, num, args, &ret, &err, &can_sleep) ||
+                   mb_sys_dispatch_event(p, num, args, &ret, &err, &can_sleep) ||
+                   mb_sys_dispatch_net(p, num, args, &ret, &err, &can_sleep) ||
+                   mb_sys_dispatch_ipc(p, num, args, &ret, &err, &can_sleep) ||
                    mb_sys_dispatch_sysctl(p, num, args, &ret, &err, &can_sleep);
+
+    if (trace_sc) {
+        struct {
+            int16_t code;
+            int16_t error;
+            uint64_t retval;
+        } ktr_ret = {
+            .code = (int16_t)num,
+            .error = (int16_t)err.code,
+            .retval = ret.r0,
+        };
+        mb_proc_ktrace_emit(p, KTR_SYSRET, &ktr_ret, sizeof(ktr_ret), &can_sleep);
+    }
 
     mb_sleepable_release(&can_sleep);
 

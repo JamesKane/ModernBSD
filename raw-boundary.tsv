@@ -7,7 +7,7 @@ arch/src/mmu_ops.c	19
 arch/src/percpu.c	10
 arch/src/platform_hw.c	50
 arch/src/trap.c	1
-arch/src/user.c	8
+arch/src/user.c	9
 core/debug/debug.c	1
 core/mem/kspace.c	1
 core/mem/zone.c	1

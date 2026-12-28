@@ -381,12 +381,19 @@ void mb_sched_reschedule(enum mb_sched_reason reason) MB_REQUIRES(!&g_threads_lo
     atomic_store_explicit(&next->on_cpu, cid, memory_order_release);
     if (cur->vmspace != nullptr) {
         cur->user_tls = arch_user_get_tls();
+        arch_fpu_save(cur->fpu_state);
+        cur->fpu_inited = true;
     }
     if (next->vmspace != cur->vmspace) {
         mb_vmspace_activate(next->vmspace);
     }
     if (next->vmspace != nullptr) {
         arch_user_set_tls(next->user_tls);
+        if (!next->fpu_inited) {
+            arch_fpu_init_state(next->fpu_state);
+            next->fpu_inited = true;
+        }
+        arch_fpu_restore(next->fpu_state);
     }
     arch_set_current_thread(next, next->stack_top);
 

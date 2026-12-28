@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Immutable refcounted process credentials (mb_cred_t). Zero raw-boundary lines.
+ * Immutable refcounted process credentials (mb_cred_t) and single-entry
+ * structural authorization (mb_authorize) (docs/lld/authorization.md).
+ * Zero raw-boundary lines.
  */
 
 #include <core/mem.h>
@@ -17,7 +19,10 @@ mb_cred_t *MB_NULLABLE mb_cred_create_root(void) {
     mb_ref_init(&c->refs, 1U);
     c->ngroups = 1U;
     c->groups[0] = 0U;
+    c->jail_id = 0U;
+    c->issetugid = false;
     memcpy(c->login, "root", 5U);
+    memcpy(c->loginclass, "default", 8U);
     return c;
 }
 
@@ -40,4 +45,30 @@ void mb_cred_release(mb_cred_t *MB_NONNULL c) {
         return;
     }
     mb_kfree(c, sizeof(*c), alignof(mb_cred_t));
+}
+
+mb_errno_t mb_authorize(enum mb_priv_action action, const mb_cred_t *MB_NONNULL cred,
+                        uint32_t target_uid, mb_auth_token_t *MB_NONNULL out_tok) {
+    memset(out_tok, 0, sizeof(*out_tok));
+    if (action == MB_PRIV_NONE) {
+        out_tok->magic = MB_AUTH_MAGIC;
+        out_tok->action = action;
+        out_tok->actor_euid = cred->euid;
+        return MB_OK;
+    }
+
+    bool allowed = false;
+    if (cred->euid == 0U) {
+        allowed = true;
+    } else if (action == MB_PRIV_PROC_SIGNAL || action == MB_PRIV_PROC_DEBUG) {
+        allowed = (cred->uid == target_uid || cred->euid == target_uid);
+    }
+
+    if (!allowed) {
+        return MB_EPERM;
+    }
+    out_tok->magic = MB_AUTH_MAGIC;
+    out_tok->action = action;
+    out_tok->actor_euid = cred->euid;
+    return MB_OK;
 }

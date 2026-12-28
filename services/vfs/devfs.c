@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Device filesystem (/dev): console, ttyu0, tty, null, zero, random (wired to
- * virtio-rng), urandom, plus dynamic GEOM disk/partition/label nodes
- * (/dev/vtbd0, /dev/vtbd0p1, /dev/gpt/rootfs, /dev/md0). Zero raw-boundary lines.
+ * Device filesystem (/dev): console, ttyu0, tty/ctty, ttyv0..7, pts/N, fd/N,
+ * null, zero, random (wired to virtio-rng), urandom, klog, devctl, devctl2,
+ * pci, geom.ctl, plus dynamic GEOM disk/partition/label nodes.
+ * Zero raw-boundary lines.
  */
 
 #include <arch/platform.h>
@@ -11,6 +12,7 @@
 #include <drivers/rng.h>
 #include <mb/log.h>
 #include <mb/mem.h>
+#include <services/event.h>
 #include <services/geom.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -18,11 +20,20 @@
 enum devfs_kind : uint8_t {
     DEV_DIR = 0,
     DEV_CONSOLE = 1,
-    DEV_NULL = 2,
-    DEV_ZERO = 3,
-    DEV_RANDOM = 4,
-    DEV_GPT_DIR = 5,
-    DEV_GEOM = 6,
+    DEV_CTTY = 2,
+    DEV_VT = 3,
+    DEV_NULL = 4,
+    DEV_ZERO = 5,
+    DEV_RANDOM = 6,
+    DEV_KLOG = 7,
+    DEV_DEVCTL = 8,
+    DEV_DEVCTL2 = 9,
+    DEV_PCI = 10,
+    DEV_GEOM_CTL = 11,
+    DEV_GPT_DIR = 12,
+    DEV_PTS_DIR = 13,
+    DEV_PTS_SLAVE = 14,
+    DEV_GEOM = 15,
 };
 
 typedef struct {
@@ -30,14 +41,38 @@ typedef struct {
     enum devfs_kind kind;
     uint64_t ino;
     uint32_t mode;
+    uint32_t unit;
 } devfs_entry_t;
 
 static const devfs_entry_t g_devfs_entries[] = {
-    { "console", DEV_CONSOLE, 10ULL, 0620U }, { "ttyu0", DEV_CONSOLE, 11ULL, 0620U },
-    { "tty", DEV_CONSOLE, 12ULL, 0666U },     { "null", DEV_NULL, 13ULL, 0666U },
-    { "zero", DEV_ZERO, 14ULL, 0666U },       { "random", DEV_RANDOM, 15ULL, 0444U },
-    { "urandom", DEV_RANDOM, 16ULL, 0444U },
+    { "console", DEV_CONSOLE, 10ULL, 0620U, 0U },
+    { "ttyu0", DEV_CONSOLE, 11ULL, 0620U, 0U },
+    { "tty", DEV_CTTY, 12ULL, 0666U, 0U },
+    { "ctty", DEV_CTTY, 12ULL, 0666U, 0U },
+    { "null", DEV_NULL, 13ULL, 0666U, 0U },
+    { "zero", DEV_ZERO, 14ULL, 0666U, 0U },
+    { "random", DEV_RANDOM, 15ULL, 0444U, 0U },
+    { "urandom", DEV_RANDOM, 16ULL, 0444U, 0U },
+    { "klog", DEV_KLOG, 17ULL, 0400U, 0U },
+    { "devctl", DEV_DEVCTL, 18ULL, 0600U, 0U },
+    { "devctl2", DEV_DEVCTL2, 19ULL, 0600U, 0U },
+    { "pci", DEV_PCI, 20ULL, 0644U, 0U },
+    { "geom.ctl", DEV_GEOM_CTL, 21ULL, 0640U, 0U },
+    { "ttyv0", DEV_VT, 30ULL, 0620U, 0U },
+    { "ttyv1", DEV_VT, 31ULL, 0620U, 1U },
+    { "ttyv2", DEV_VT, 32ULL, 0620U, 2U },
+    { "ttyv3", DEV_VT, 33ULL, 0620U, 3U },
+    { "ttyv4", DEV_VT, 34ULL, 0620U, 4U },
+    { "ttyv5", DEV_VT, 35ULL, 0620U, 5U },
+    { "ttyv6", DEV_VT, 36ULL, 0620U, 6U },
+    { "ttyv7", DEV_VT, 37ULL, 0620U, 7U },
 };
+
+static mb_tty_t *MB_NULLABLE (*MB_NULLABLE g_ctty_cb)(void) = nullptr;
+
+void mb_vfs_set_ctty_cb(mb_tty_t *MB_NULLABLE (*MB_NULLABLE cb)(void)) {
+    g_ctty_cb = cb;
+}
 
 constexpr size_t DEVFS_MAX_GEOM = 64U;
 typedef struct {
@@ -94,21 +129,27 @@ static uint64_t next_rand_u64(void) {
 typedef struct {
     enum devfs_kind kind;
     size_t static_idx;
+    uint32_t unit;
     mb_geom_provider_t *MB_NULLABLE geom;
+    mb_pty_t *MB_NULLABLE pty;
 } devfs_priv_t;
 
 static const mb_vops_t g_devfs_vops;
 
 static mb_vnode_t *MB_NULLABLE make_dev_vnode(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
                                               enum mb_vtype vt, uint64_t ino, enum devfs_kind kind,
-                                              size_t sidx, mb_geom_provider_t *MB_NULLABLE gp) {
+                                              size_t sidx, uint32_t unit,
+                                              mb_geom_provider_t *MB_NULLABLE gp,
+                                              mb_pty_t *MB_NULLABLE pty) {
     devfs_priv_t *pr = (devfs_priv_t *)mb_kmalloc(sizeof(devfs_priv_t), alignof(devfs_priv_t));
     if (pr == nullptr) {
         return nullptr;
     }
     pr->kind = kind;
     pr->static_idx = sidx;
+    pr->unit = unit;
     pr->geom = gp;
+    pr->pty = pty;
     mb_vnode_t *vp = mb_vnode_alloc(dir->mount, vt, ino, &g_devfs_vops, pr);
     if (vp == nullptr) {
         mb_kfree(pr, sizeof(devfs_priv_t), alignof(devfs_priv_t));
@@ -121,6 +162,21 @@ static mb_vnode_t *MB_NULLABLE make_dev_vnode(mb_vnode_t *MB_NONNULL dir, const 
     return vp;
 }
 
+static bool parse_uint_name(const char *MB_NONNULL s, uint32_t *MB_NONNULL out) {
+    if (s[0] < '0' || s[0] > '9') {
+        return false;
+    }
+    uint32_t v = 0U;
+    for (size_t i = 0U; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9' || i > 4U) {
+            return false;
+        }
+        v = v * 10U + (uint32_t)(s[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
 static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
                                mb_vnode_t *MB_NULLABLE *MB_NONNULL out)
     MB_REQUIRES(!&g_devfs_lock) {
@@ -129,10 +185,40 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
     }
     devfs_priv_t *dpr = (devfs_priv_t *)dir->priv;
     bool in_gpt_dir = (dpr != nullptr && dpr->kind == DEV_GPT_DIR);
+    bool in_pts_dir = (dpr != nullptr && dpr->kind == DEV_PTS_DIR);
+
+    if (in_pts_dir) {
+        uint32_t unit = 0U;
+        if (!parse_uint_name(name, &unit)) {
+            return MB_ENOENT;
+        }
+        mb_pty_t *pty = mb_pty_lookup(unit);
+        if (pty == nullptr) {
+            return MB_ENOENT;
+        }
+        mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 500ULL + unit, DEV_PTS_SLAVE, 0U, unit,
+                                        nullptr, pty);
+        if (vp == nullptr) {
+            mb_pty_release(pty);
+            return MB_ENOMEM;
+        }
+        *out = vp;
+        return MB_OK;
+    }
 
     if (!in_gpt_dir) {
         if (strcmp(name, "gpt") == 0) {
-            mb_vnode_t *vp = make_dev_vnode(dir, "gpt", MB_VDIR, 50ULL, DEV_GPT_DIR, 0U, nullptr);
+            mb_vnode_t *vp =
+                make_dev_vnode(dir, "gpt", MB_VDIR, 50ULL, DEV_GPT_DIR, 0U, 0U, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        if (strcmp(name, "pts") == 0) {
+            mb_vnode_t *vp =
+                make_dev_vnode(dir, "pts", MB_VDIR, 51ULL, DEV_PTS_DIR, 0U, 0U, nullptr, nullptr);
             if (vp == nullptr) {
                 return MB_ENOMEM;
             }
@@ -141,8 +227,10 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
         }
         for (size_t i = 0U; i < MB_ARRAY_LEN(g_devfs_entries); i++) {
             if (strcmp(g_devfs_entries[i].name, name) == 0) {
-                mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, g_devfs_entries[i].ino,
-                                                g_devfs_entries[i].kind, i, nullptr);
+                mb_vnode_t *vp =
+                    make_dev_vnode(dir, name, MB_VCHR, g_devfs_entries[i].ino,
+                                   g_devfs_entries[i].kind, i, g_devfs_entries[i].unit, nullptr,
+                                   nullptr);
                 if (vp == nullptr) {
                     return MB_ENOMEM;
                 }
@@ -174,7 +262,7 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
     mb_spin_unlock(&g_devfs_lock);
 
     if (gp != nullptr) {
-        mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, gino, DEV_GEOM, 0U, gp);
+        mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, gino, DEV_GEOM, 0U, 0U, gp, nullptr);
         if (vp == nullptr) {
             return MB_ENOMEM;
         }
@@ -194,7 +282,8 @@ static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *M
     if (pr == nullptr) {
         return MB_ENXIO;
     }
-    if (pr->kind == DEV_NULL) {
+    if (pr->kind == DEV_NULL || pr->kind == DEV_DEVCTL2 || pr->kind == DEV_PCI ||
+        pr->kind == DEV_GEOM_CTL) {
         *out_read = 0U;
         return MB_OK;
     }
@@ -202,6 +291,29 @@ static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *M
         memset(buf, 0, len);
         *out_read = len;
         return MB_OK;
+    }
+    if (pr->kind == DEV_KLOG) {
+        size_t total = mb_log_msgbuf_len();
+        if (offset >= total) {
+            *out_read = 0U;
+            return MB_OK;
+        }
+        char *tmp = (char *)mb_kmalloc(total, 64U);
+        if (tmp == nullptr) {
+            return MB_ENOMEM;
+        }
+        size_t got = mb_log_msgbuf_copy(tmp, total);
+        size_t avail = (offset < got) ? (got - (size_t)offset) : 0U;
+        size_t n = (avail < len) ? avail : len;
+        if (n > 0U) {
+            memcpy(buf, tmp + offset, n);
+        }
+        mb_kfree(tmp, total, 64U);
+        *out_read = n;
+        return MB_OK;
+    }
+    if (pr->kind == DEV_DEVCTL) {
+        return mb_devctl_read(buf, len, false, out_read, ctx);
     }
     if (pr->kind == DEV_RANDOM) {
         if (mb_rng_is_ready() && mb_is_ok(mb_rng_fill(buf, len, ctx))) {
@@ -249,7 +361,8 @@ static mb_errno_t devfs_write(mb_vnode_t *MB_NONNULL vp, uint64_t offset,
     if (pr == nullptr) {
         return MB_ENXIO;
     }
-    if (pr->kind == DEV_NULL || pr->kind == DEV_ZERO || pr->kind == DEV_RANDOM) {
+    if (pr->kind == DEV_NULL || pr->kind == DEV_ZERO || pr->kind == DEV_RANDOM ||
+        pr->kind == DEV_DEVCTL || pr->kind == DEV_DEVCTL2) {
         *out_written = len;
         return MB_OK;
     }
@@ -270,6 +383,17 @@ static mb_errno_t devfs_write(mb_vnode_t *MB_NONNULL vp, uint64_t offset,
     return MB_ENXIO;
 }
 
+static uint16_t devfs_poll(mb_vnode_t *MB_NONNULL vp, uint16_t events) {
+    devfs_priv_t *pr = (devfs_priv_t *)vp->priv;
+    if (pr != nullptr && pr->kind == DEV_DEVCTL) {
+        return mb_devctl_poll(events);
+    }
+    if (pr != nullptr && pr->kind == DEV_KLOG) {
+        return (uint16_t)((events & MB_POLLIN) != 0U && mb_log_msgbuf_len() > 0U ? MB_POLLIN : 0U);
+    }
+    return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+}
+
 static mb_errno_t devfs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNULL out) {
     memset(out, 0, sizeof(*out));
     out->vtype = vp->vtype;
@@ -288,6 +412,10 @@ static mb_errno_t devfs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNUL
         out->mode = 0640U;
         out->nlink = 1ULL;
         out->size = pr->geom->media_size;
+        out->rdev = vp->ino;
+    } else if (pr->kind == DEV_PTS_SLAVE) {
+        out->mode = 0620U;
+        out->nlink = 1ULL;
         out->rdev = vp->ino;
     } else if (pr->static_idx < MB_ARRAY_LEN(g_devfs_entries)) {
         out->mode = g_devfs_entries[pr->static_idx].mode;
@@ -320,7 +448,26 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
 
     devfs_priv_t *dpr = (devfs_priv_t *)dir->priv;
     bool in_gpt_dir = (dpr != nullptr && dpr->kind == DEV_GPT_DIR);
+    bool in_pts_dir = (dpr != nullptr && dpr->kind == DEV_PTS_DIR);
     uint64_t pos = index - 2ULL;
+
+    if (in_pts_dir) {
+        uint64_t seen = 0ULL;
+        for (uint32_t u = 0U; u < 32U; u++) {
+            if (!mb_pty_is_active(u)) {
+                continue;
+            }
+            if (seen == pos) {
+                out->ino = 500ULL + u;
+                out->vtype = MB_VCHR;
+                mb_snprintf(out->name, sizeof(out->name), "%u", (unsigned int)u);
+                return MB_OK;
+            }
+            seen++;
+        }
+        *out_eof = true;
+        return MB_OK;
+    }
 
     if (!in_gpt_dir) {
         if (pos == 0ULL) {
@@ -329,7 +476,13 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
             memcpy(out->name, "gpt", 4U);
             return MB_OK;
         }
-        pos--;
+        if (pos == 1ULL) {
+            out->ino = 51ULL;
+            out->vtype = MB_VDIR;
+            memcpy(out->name, "pts", 4U);
+            return MB_OK;
+        }
+        pos -= 2ULL;
         if (pos < MB_ARRAY_LEN(g_devfs_entries)) {
             out->ino = g_devfs_entries[pos].ino;
             out->vtype = MB_VCHR;
@@ -371,8 +524,26 @@ static mb_tty_t *MB_NULLABLE devfs_get_tty(mb_vnode_t *MB_NONNULL vp) {
         return nullptr;
     }
     devfs_priv_t *pr = (devfs_priv_t *)vp->priv;
-    if (pr != nullptr && pr->kind == DEV_CONSOLE) {
+    if (pr == nullptr) {
+        return nullptr;
+    }
+    if (pr->kind == DEV_CONSOLE) {
         return mb_tty_console();
+    }
+    if (pr->kind == DEV_CTTY) {
+        if (g_ctty_cb != nullptr) {
+            mb_tty_t *ct = g_ctty_cb();
+            if (ct != nullptr) {
+                return ct;
+            }
+        }
+        return mb_tty_console();
+    }
+    if (pr->kind == DEV_VT) {
+        return mb_tty_vt(pr->unit);
+    }
+    if (pr->kind == DEV_PTS_SLAVE && pr->pty != nullptr) {
+        return mb_pty_slave_tty(pr->pty);
     }
     return nullptr;
 }
@@ -383,7 +554,12 @@ static void devfs_reclaim(mb_vnode_t *MB_NONNULL vp) {
         vp->parent = nullptr;
     }
     if (vp->priv != nullptr) {
-        mb_kfree(vp->priv, sizeof(devfs_priv_t), alignof(devfs_priv_t));
+        devfs_priv_t *pr = (devfs_priv_t *)vp->priv;
+        if (pr->pty != nullptr) {
+            mb_pty_release(pr->pty);
+            pr->pty = nullptr;
+        }
+        mb_kfree(pr, sizeof(devfs_priv_t), alignof(devfs_priv_t));
         vp->priv = nullptr;
     }
 }
@@ -395,6 +571,7 @@ static const mb_vops_t g_devfs_vops = {
     .getattr = devfs_getattr,
     .readdir = devfs_readdir,
     .get_tty = devfs_get_tty,
+    .poll = devfs_poll,
     .reclaim = devfs_reclaim,
 };
 

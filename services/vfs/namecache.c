@@ -17,6 +17,7 @@ constexpr size_t NC_MAX_ENTRIES = 1024U;
 
 typedef struct mb_nc_entry {
     _Atomic(struct mb_nc_entry *MB_NULLABLE) next;
+    struct mb_nc_entry *MB_NULLABLE retire_next;
     mb_mount_t *MB_NONNULL parent_mnt;
     uint64_t parent_ino;
     mb_vnode_t *MB_NONNULL target;
@@ -48,10 +49,24 @@ static void nc_free_entry_cb(mb_epoch_node_t *MB_NONNULL node) {
     mb_kfree(e, sizeof(mb_nc_entry_t), alignof(mb_nc_entry_t));
 }
 
+/* Retire a list of unlinked entries OUTSIDE g_nc_lock so callbacks may safely reclaim vnodes. */
+static void nc_retire_list(mb_nc_entry_t *MB_NULLABLE dead, bool poll_now) {
+    while (dead != nullptr) {
+        mb_nc_entry_t *nxt = dead->retire_next;
+        dead->retire_next = nullptr;
+        mb_kern_epoch_retire(&dead->rcu, nc_free_entry_cb);
+        dead = nxt;
+    }
+    if (poll_now) {
+        (void)mb_kern_epoch_poll();
+    }
+}
+
 static size_t nc_shrink_cb(void *MB_NULLABLE ctx, size_t target_pages) MB_REQUIRES(!&g_nc_lock) {
     (void)ctx;
     size_t want = target_pages * 4U;
     size_t evicted = 0U;
+    mb_nc_entry_t *dead = nullptr;
 
     mb_spin_lock(&g_nc_lock);
     for (size_t b = 0U; b < NC_BUCKETS && evicted < want; b++) {
@@ -68,13 +83,14 @@ static size_t nc_shrink_cb(void *MB_NULLABLE ctx, size_t target_pages) MB_REQUIR
             if (g_nc_count > 0U) {
                 g_nc_count--;
             }
-            mb_kern_epoch_retire(&cur->rcu, nc_free_entry_cb);
+            cur->retire_next = dead;
+            dead = cur;
             evicted++;
             cur = nxt;
         }
     }
     mb_spin_unlock(&g_nc_lock);
-    (void)mb_kern_epoch_poll();
+    nc_retire_list(dead, true);
     return evicted / 4U;
 }
 
@@ -153,6 +169,7 @@ void mb_nc_enter(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name,
     ne->name[len] = '\0';
     atomic_init(&ne->valid, true);
 
+    mb_nc_entry_t *dead = nullptr;
     mb_spin_lock(&g_nc_lock);
     if (g_nc_count >= NC_MAX_ENTRIES) {
         mb_spin_unlock(&g_nc_lock);
@@ -177,7 +194,8 @@ void mb_nc_enter(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name,
             if (g_nc_count > 0U) {
                 g_nc_count--;
             }
-            mb_kern_epoch_retire(&cur->rcu, nc_free_entry_cb);
+            cur->retire_next = dead;
+            dead = cur;
             cur = nxt;
             continue;
         }
@@ -189,6 +207,7 @@ void mb_nc_enter(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name,
     atomic_store_explicit(&g_buckets[b], ne, memory_order_release);
     g_nc_count++;
     mb_spin_unlock(&g_nc_lock);
+    nc_retire_list(dead, false);
 }
 
 void mb_nc_purge_entry(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name)
@@ -203,6 +222,7 @@ void mb_nc_purge_entry(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL nam
     uint32_t h = nc_hash(parent->mount, parent->ino, name, len);
     size_t b = (size_t)(h & (NC_BUCKETS - 1U));
 
+    mb_nc_entry_t *dead = nullptr;
     mb_spin_lock(&g_nc_lock);
     mb_nc_entry_t *cur = atomic_load_explicit(&g_buckets[b], memory_order_relaxed);
     mb_nc_entry_t *prev = nullptr;
@@ -220,7 +240,8 @@ void mb_nc_purge_entry(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL nam
             if (g_nc_count > 0U) {
                 g_nc_count--;
             }
-            mb_kern_epoch_retire(&cur->rcu, nc_free_entry_cb);
+            cur->retire_next = dead;
+            dead = cur;
             cur = nxt;
             continue;
         }
@@ -228,12 +249,14 @@ void mb_nc_purge_entry(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL nam
         cur = nxt;
     }
     mb_spin_unlock(&g_nc_lock);
+    nc_retire_list(dead, true);
 }
 
 void mb_nc_purge_vnode(mb_vnode_t *MB_NONNULL vp) MB_REQUIRES(!&g_nc_lock) {
     if (!g_nc_ready) {
         return;
     }
+    mb_nc_entry_t *dead = nullptr;
     mb_spin_lock(&g_nc_lock);
     for (size_t b = 0U; b < NC_BUCKETS; b++) {
         mb_nc_entry_t *cur = atomic_load_explicit(&g_buckets[b], memory_order_relaxed);
@@ -251,7 +274,8 @@ void mb_nc_purge_vnode(mb_vnode_t *MB_NONNULL vp) MB_REQUIRES(!&g_nc_lock) {
                 if (g_nc_count > 0U) {
                     g_nc_count--;
                 }
-                mb_kern_epoch_retire(&cur->rcu, nc_free_entry_cb);
+                cur->retire_next = dead;
+                dead = cur;
                 cur = nxt;
                 continue;
             }
@@ -260,12 +284,14 @@ void mb_nc_purge_vnode(mb_vnode_t *MB_NONNULL vp) MB_REQUIRES(!&g_nc_lock) {
         }
     }
     mb_spin_unlock(&g_nc_lock);
+    nc_retire_list(dead, true);
 }
 
 void mb_nc_purge_mount(mb_mount_t *MB_NONNULL mnt) MB_REQUIRES(!&g_nc_lock) {
     if (!g_nc_ready) {
         return;
     }
+    mb_nc_entry_t *dead = nullptr;
     mb_spin_lock(&g_nc_lock);
     for (size_t b = 0U; b < NC_BUCKETS; b++) {
         mb_nc_entry_t *cur = atomic_load_explicit(&g_buckets[b], memory_order_relaxed);
@@ -282,7 +308,8 @@ void mb_nc_purge_mount(mb_mount_t *MB_NONNULL mnt) MB_REQUIRES(!&g_nc_lock) {
                 if (g_nc_count > 0U) {
                     g_nc_count--;
                 }
-                mb_kern_epoch_retire(&cur->rcu, nc_free_entry_cb);
+                cur->retire_next = dead;
+                dead = cur;
                 cur = nxt;
                 continue;
             }
@@ -291,5 +318,5 @@ void mb_nc_purge_mount(mb_mount_t *MB_NONNULL mnt) MB_REQUIRES(!&g_nc_lock) {
         }
     }
     mb_spin_unlock(&g_nc_lock);
-    (void)mb_kern_epoch_poll();
+    nc_retire_list(dead, true);
 }

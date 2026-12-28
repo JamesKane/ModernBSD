@@ -8,8 +8,8 @@
 #include <core/vm.h>
 #include <mb/mem.h>
 
-constexpr uint8_t RADIX_MAX_HEIGHT = 3U;
-constexpr uint64_t RADIX_MAX_PAGES = 64ULL * 64ULL * 64ULL; /* 262,144 pages = 1 GiB */
+constexpr uint8_t RADIX_MAX_HEIGHT = 4U;
+constexpr uint64_t RADIX_MAX_PAGES = 64ULL * 64ULL * 64ULL * 64ULL; /* 16,777,216 pages = 64 GiB */
 
 static mb_zone_t *MB_NULLABLE g_obj_zone = nullptr;
 static mb_zone_t *MB_NULLABLE g_radix_zone = nullptr;

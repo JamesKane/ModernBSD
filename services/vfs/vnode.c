@@ -5,6 +5,7 @@
  * traversal, symlink resolution, and path lookup (docs/lld/vnode-layer.md).
  */
 
+#include <core/epoch.h>
 #include <core/mem.h>
 #include <mb/mem.h>
 #include <services/tty.h>
@@ -63,6 +64,17 @@ void mb_vfs_sync_all(mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
 }
 
 void mb_vfs_shutdown_clean(mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        mb_mount_t *m = g_mount_edges[i].child_mnt;
+        if (m != nullptr) {
+            mb_nc_purge_mount(m);
+        }
+    }
+    if (g_root_mount != nullptr) {
+        mb_nc_purge_mount(g_root_mount);
+    }
+    (void)mb_kern_epoch_poll();
+    (void)mb_kern_epoch_poll();
     mb_vfs_sync_all(ctx);
     for (size_t i = 0U; i < g_mount_edge_count; i++) {
         mb_mount_t *m = g_mount_edges[i].child_mnt;
@@ -262,7 +274,7 @@ static mb_vnode_t *MB_NONNULL cross_mounts_down(mb_vnode_t *MB_NONNULL vp) {
 }
 
 static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
-                                  bool follow_last, uint32_t sym_depth,
+                                  bool follow_last, bool cap_confined, uint32_t sym_depth,
                                   mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp) {
     if (path[0] == '\0') {
         return MB_ENOENT;
@@ -270,9 +282,18 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
     if (sym_depth > 8U) {
         return MB_ELOOP;
     }
+    if (cap_confined) {
+        if (path[0] == '/') {
+            return (sym_depth == 0U) ? MB_ECAPMODE : MB_ENOTCAPABLE;
+        }
+        if (start_dir == nullptr) {
+            return MB_ECAPMODE;
+        }
+    }
 
     mb_vnode_t *cur = nullptr;
     const char *p = path;
+    int32_t cap_depth = 0;
     if (p[0] == '/') {
         cur = mb_vfs_root();
         while (*p == '/') {
@@ -315,6 +336,13 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
             continue;
         }
         if (clen == 2U && comp[0] == '.' && comp[1] == '.') {
+            if (cap_confined && cap_depth <= 0) {
+                mb_vnode_release(cur);
+                return MB_ENOTCAPABLE;
+            }
+            if (cap_confined) {
+                cap_depth--;
+            }
             /* Cross mount point upward if at a mount root. */
             if (cur == cur->mount->root && cur->mount->covered != nullptr) {
                 mb_vnode_t *cov = cur->mount->covered;
@@ -364,7 +392,7 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
             }
             target[tlen] = '\0';
             mb_vnode_t *resolved = nullptr;
-            err = lookup_internal(cur, target, true, sym_depth + 1U, &resolved);
+            err = lookup_internal(cur, target, true, cap_confined, sym_depth + 1U, &resolved);
             mb_vnode_release(cur);
             if (mb_is_err(err) || resolved == nullptr) {
                 return mb_is_err(err) ? err : MB_ENOENT;
@@ -379,6 +407,9 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
 
         mb_vnode_release(cur);
         cur = next;
+        if (cap_confined) {
+            cap_depth++;
+        }
         if (trailing_slash && cur->vtype != MB_VDIR) {
             mb_vnode_release(cur);
             return MB_ENOTDIR;
@@ -391,7 +422,13 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
 
 mb_errno_t mb_vfs_lookup_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
                             bool follow_last, mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp) {
-    return lookup_internal(start_dir, path, follow_last, 0U, out_vp);
+    return lookup_internal(start_dir, path, follow_last, false, 0U, out_vp);
+}
+
+mb_errno_t mb_vfs_lookup_at_cap(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
+                                bool follow_last, bool cap_confined,
+                                mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp) {
+    return lookup_internal(start_dir, path, follow_last, cap_confined, 0U, out_vp);
 }
 
 mb_errno_t mb_vfs_lookup_parent_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,

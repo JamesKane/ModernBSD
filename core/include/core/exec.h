@@ -93,7 +93,10 @@ typedef struct mb_thread {
     /* User-mode execution state (managed by L5 services/proc). */
     mb_vmspace_t *MB_NULLABLE vmspace;
     void *MB_NULLABLE proc;
+    void *MB_NULLABLE proc_thread;
     uint64_t user_tls;
+    bool fpu_inited;
+    alignas(16) uint8_t fpu_state[544];
 } mb_thread_t;
 
 /* ---------------- Wait Lists ---------------- */

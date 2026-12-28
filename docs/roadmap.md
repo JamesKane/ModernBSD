@@ -1,8 +1,8 @@
 # Roadmap
 
-*Draft of 2026-12-27.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
+*Draft of 2026-12-28.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M4 (Multi-user). M3 (Disks and files) completed on 2026-12-27: zero-raw drivers (`drivers/`: PCIe ECAM, Virtio 1.0 modern PCI with MSI-X + INTx fallback, `virtio-blk`, `virtio-rng`) operate under L3 leases (`mb_gate_t`, ledger, 10-step ending) and L3 DMA (`mb_dma_map_t`, bounce buffers, quarantine), feeding GEOM (`DISK`/`PART`/`LABEL`/`MD`, GPT+MBR tasting, `kern.geom.confxml`), L3 unified page cache & epoch-reclaimed name cache, crash-consistent FreeBSD 16 UFS2 (CRC32C check-hashes, exact fragment accounting, ordered writes with `FLUSH` barriers, SU+J inspection), and `msdosfs`. Across `amd64`, `arm64`, and `riscv64` on 4 CPUs, ModernBSD boots directly from GPT + UFS2 root (`vfs.root.mountfrom="ufs:..."`), matches stock FreeBSD 16.0-CURRENT byte-for-byte on `shell.sh`/`diff_calls.sh` and interactive TTY sessions, passes bidirectional UFS2 + SU+J + `msdosfs` + stock `fsck_ffs -f -n` round-trips and random QEMU power-cut recovery, drains the lease ledger to 0 grants on forced `vtbd0` unbind under 4-CPU active I/O, verifies 12 `check/` concurrency models (15/15 planted bugs caught), and passes 50,000 `libFuzzer` + ASan/UBSan runs over GPT/MBR, UFS2, and FAT parsers.**
+**Now: M5 (Network). M4 (Multi-user) completed on 2026-12-28: unmodified stock FreeBSD 16.0-CURRENT images (swapping only `/boot/kernel/kernel`) boot through `/sbin/init`, `/etc/rc`, `devd`, `fsck_ufs`, and `getty` to real multi-user `login:` across `amd64`, `arm64`, and `riscv64` on 4 CPUs. Full signals & job control (`sigaltstack`, `sigwait`, `*context`, `ITIMER_REAL`), multi-instance TTYs & `/dev/pts/N` PTYs (`script(1)`), full `kqueue` (`READ`/`WRITE`/`VNODE`/`PROC` including `NOTE_REAP`/`SIGNAL`/`TIMER`/`USER`) + FreeBSD 16 `inotify` + `/dev/devctl`, 1:1 SMP `libthr` kernel threads with per-thread FPU/SIMD context switching and `.fixups`-protected atomic user CAS `umtx`, complete `sysctl` projections (`kern.proc.*`, `kern.file`, `kern.msgbuf`, `kern.geom.confxml`, `hw.bus.*`, `vm.*`, `vfs.conflist`, `net.local.*`, `net.routetable`), `mb_authorize` + Capsicum capability mode & rights, full `AF_UNIX` (`STREAM`/`DGRAM`/`SEQPACKET`, `SCM_RIGHTS` mark-and-sweep cycle GC, `LOCAL_PEERCRED`) + `lo0` loopback (`AF_INET`/`AF_INET6` `SOCK_DGRAM`, `AF_ROUTE`, `AF_NETLINK` `NETLINK_ROUTE`), POSIX `shm_open2`/`SHM_ANON` + SysV SHM/SEM/MSG, `flock`, `ptrace`/`ktrace`, and built-in `kld*`/`mod*` all operate with zero raw-boundary lines in `lib/`, `machine/`, `drivers/`, `services/`, and `contract/syscall/`. All 3 ISAs pass `./mb multiuser` (100% byte-for-byte oracle parity across `sysctl`, `ps`, `top`, `procstat`, `mount`, `gpart show`, `devinfo`, `dmesg`, `kldstat`, `ifconfig lo0`, `sockstat`, `script`, `su`, the 11-group cross-compiled M4 C test suite, and unmodified FreeBSD `tests/sys/kern/pipe/{pipe_ino_test,pipe_wraparound_test}`, plus clean `halt -p` passing stock `fsck_ffs -f -n` with zero warnings) and 15 `check/` concurrency models (18/18 planted bugs caught).**
 
 ## How to read this
 
@@ -150,17 +150,17 @@ D1–D5, D6 (first half: UFS2 first), D8–D11, D13, and D16 (out of scope) are 
 
 **Goal.** Unmodified FreeBSD image boots to multi-user login.
 
-| Work | LLD first? |
-|---|---|
-| Full signals, job control, sessions, terminals, PTYs | ✎ **`signals-and-terminals`** (C, P) |
-| `kqueue`, `poll`, `select`, and `inotify` | ✎ **`kqueue`** (I, C) |
-| `umtx` and `libthr` multithreading | ✎ **`umtx`** (C) |
-| `sysctl` tree projections (`kinfo_*`, `dev.*`, stable opaque IDs) | ✎ **`sysctl-projection`** (I) |
-| Credentials, `mb_authorize`, Capsicum rights, visibility iterators | ✎ **`authorization`** (I) |
-| Socket layer, UNIX-domain sockets (`SCM_RIGHTS` cycle handling) | ✎ **`sockets`** (I, C) |
-| Dynamic linking (`rtld`), `rc`, `getty`, `devd`, loopback + boot netlink/ioctl, `kld*` built-in reporting, IPC, `ptrace`/`ktrace` | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Full signals, job control, sessions, terminals, PTYs | ✎ [**`signals-and-terminals`**](lld/signals-and-terminals.md) (C, P) | **Done (2026-12-28)** |
+| `kqueue`, `poll`, `select`, and `inotify` | ✎ [**`kqueue`**](lld/kqueue.md) (I, C) | **Done (2026-12-28)** |
+| `umtx` and `libthr` multithreading (with FPU/SIMD switch & atomic user CAS) | ✎ [**`umtx`**](lld/umtx.md) (C) | **Done (2026-12-28)** |
+| `sysctl` tree projections (`kinfo_*`, `dev.*`, `hw.bus.*`, `vm.*`, `net.*`, stable opaque IDs) | ✎ [**`sysctl-projection`**](lld/sysctl-projection.md) (I) | **Done (2026-12-28)** |
+| Credentials, `mb_authorize`, Capsicum rights, visibility iterators | ✎ [**`authorization`**](lld/authorization.md) (I) | **Done (2026-12-28)** |
+| Socket layer, UNIX-domain sockets (`SCM_RIGHTS` mark-and-sweep cycle GC) | ✎ [**`sockets`**](lld/sockets.md) (I, C) | **Done (2026-12-28)** |
+| Dynamic linking (`rtld`), `rc`, `getty`, `devd`, `lo0` loopback + `AF_ROUTE`/`NETLINK_ROUTE`/ioctl, `kld*` built-in reporting, POSIX/SysV IPC, `flock`, `ptrace`/`ktrace` | — | **Done (2026-12-28)** |
 
-**Exit test.** Stock FreeBSD image boots to login on 3 ISAs; `ps`, `top`, `procstat`, `mount`, `gpart show`, `devinfo`, and `sysctl` match oracle after explicit masking; selected `/usr/tests` suites match oracle baseline; clean shutdown passes `fsck`.
+**Exit test.** *Passed on 2026-12-28:* `./mb check`, `./mb test` (8/8 host ASan/UBSan suites including 15 `check/` models catching 18/18 planted bugs), `./mb build`, `./mb boot`, `./mb compare tests/oracle/shell.sh`, `./mb compare tests/oracle/diff_calls.sh`, `./mb interactive`, `./mb disktest`, and `./mb multiuser` on `amd64`, `arm64`, and `riscv64` (unmodified stock FreeBSD 16.0-CURRENT image boots to `login:`, `root` login runs `sysctl`, `ps`, `top`, `procstat`, `mount`, `gpart show`, `devinfo`, `dmesg`, `kldstat`, `ifconfig lo0`, `sockstat`, `script`, `su`, the 11-group cross-compiled M4 C suite, and unmodified `tests/sys/kern/pipe/{pipe_ino_test,pipe_wraparound_test}` matching stock FreeBSD oracle byte-for-byte, and clean `halt -p` passes stock `fsck_ffs -f -n` with zero warnings).
 
 ## M5: Network
 

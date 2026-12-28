@@ -9,54 +9,92 @@
 #include <arch/boot.h>
 #include <arch/platform.h>
 #include <lib/signals.h>
+#include <mb/log.h>
 #include <mb/mem.h>
+#include <services/event.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
+constexpr size_t MB_NUM_VTS = 8U;
+
 static mb_tty_t g_console_tty;
+static mb_tty_t g_vt_ttys[MB_NUM_VTS];
 static bool g_tty_ready = false;
 static mb_tty_sig_cb_t MB_NULLABLE g_sig_cb = nullptr;
 static atomic_uint_least32_t g_rx_busy = 0U;
 
-static void tty_emit_raw(uint8_t ch) {
+static void console_out_hook(void *MB_NULLABLE ctx, uint8_t ch) {
+    (void)ctx;
     arch_early_putc(ch);
 }
 
-static void tty_emit_out(const mb_termios_t *MB_NONNULL t, uint8_t ch) {
-    if ((t->c_oflag & MB_OPOST) != 0U && (t->c_oflag & MB_ONLCR) != 0U && ch == '\n') {
-        tty_emit_raw('\r');
+static void vt_noop_out_hook(void *MB_NULLABLE ctx, uint8_t ch) {
+    (void)ctx;
+    (void)ch;
+}
+
+static void tty_emit_raw(const mb_tty_t *MB_NONNULL tty, uint8_t ch) {
+    if (tty->out_hook != nullptr) {
+        tty->out_hook(tty->out_ctx, ch);
+    } else if (tty->is_console) {
+        arch_early_putc(ch);
     }
-    tty_emit_raw(ch);
+}
+
+static void tty_emit_out(const mb_tty_t *MB_NONNULL tty, const mb_termios_t *MB_NONNULL t,
+                         uint8_t ch) {
+    if ((t->c_oflag & MB_OPOST) != 0U && (t->c_oflag & MB_ONLCR) != 0U && ch == '\n') {
+        tty_emit_raw(tty, '\r');
+    }
+    tty_emit_raw(tty, ch);
+}
+
+void mb_tty_init_instance(mb_tty_t *MB_NONNULL tty, const char *MB_NONNULL dev_name,
+                          mb_tty_out_hook_t MB_NULLABLE out_hook, void *MB_NULLABLE out_ctx,
+                          bool is_console) {
+    memset(tty, 0, sizeof(*tty));
+    mb_spin_init_rank(&tty->lock, MB_RANK_TTY);
+    tty->is_console = is_console;
+    tty->out_hook = out_hook;
+    tty->out_ctx = out_ctx;
+    size_t nl = strnlen(dev_name, sizeof(tty->dev_name) - 1U);
+    memcpy(tty->dev_name, dev_name, nl);
+    tty->dev_name[nl] = '\0';
+
+    mb_spin_lock(&tty->lock);
+    mb_wait_list_init(&tty->read_waiters);
+    tty->termios.c_iflag = MB_ICRNL | MB_IXON;
+    tty->termios.c_oflag = MB_OPOST | MB_ONLCR;
+    tty->termios.c_cflag = MB_CS8 | MB_CREAD | MB_CLOCAL;
+    tty->termios.c_lflag =
+        MB_ICANON | MB_ECHO | MB_ECHOE | MB_ECHOK | MB_ECHOCTL | MB_ISIG | MB_IEXTEN;
+    memset(tty->termios.c_cc, 0xff, sizeof(tty->termios.c_cc));
+    tty->termios.c_cc[MB_VEOF] = 0x04U;   /* Ctrl-D */
+    tty->termios.c_cc[MB_VEOL] = 0xffU;   /* disabled */
+    tty->termios.c_cc[MB_VERASE] = 0x7fU; /* DEL / Backspace */
+    tty->termios.c_cc[MB_VKILL] = 0x15U;  /* Ctrl-U */
+    tty->termios.c_cc[MB_VINTR] = 0x03U;  /* Ctrl-C */
+    tty->termios.c_cc[MB_VQUIT] = 0x1cU;  /* Ctrl-\ */
+    tty->termios.c_cc[MB_VSUSP] = 0x1aU;  /* Ctrl-Z */
+    tty->termios.c_cc[MB_VMIN] = 1U;
+    tty->termios.c_cc[MB_VTIME] = 0U;
+    tty->termios.c_ispeed = 115200U;
+    tty->termios.c_ospeed = 115200U;
+
+    tty->winsize.ws_row = 24U;
+    tty->winsize.ws_col = 80U;
+    tty->fg_pgrp = is_console ? 1 : 0;
+    tty->session_id = is_console ? 1 : 0;
+    mb_spin_unlock(&tty->lock);
 }
 
 void mb_tty_init(void) {
-    memset(&g_console_tty, 0, sizeof(g_console_tty));
-    mb_spin_init_rank(&g_console_tty.lock, MB_RANK_TTY);
-    mb_spin_lock(&g_console_tty.lock);
-    mb_wait_list_init(&g_console_tty.read_waiters);
-    g_console_tty.termios.c_iflag = MB_ICRNL | MB_IXON;
-    g_console_tty.termios.c_oflag = MB_OPOST | MB_ONLCR;
-    g_console_tty.termios.c_cflag = MB_CS8 | MB_CREAD | MB_CLOCAL;
-    g_console_tty.termios.c_lflag =
-        MB_ICANON | MB_ECHO | MB_ECHOE | MB_ECHOK | MB_ECHOCTL | MB_ISIG | MB_IEXTEN;
-    memset(g_console_tty.termios.c_cc, 0xff, sizeof(g_console_tty.termios.c_cc));
-    g_console_tty.termios.c_cc[MB_VEOF] = 0x04U;   /* Ctrl-D */
-    g_console_tty.termios.c_cc[MB_VEOL] = 0xffU;   /* disabled */
-    g_console_tty.termios.c_cc[MB_VERASE] = 0x7fU; /* DEL / Backspace */
-    g_console_tty.termios.c_cc[MB_VKILL] = 0x15U;  /* Ctrl-U */
-    g_console_tty.termios.c_cc[MB_VINTR] = 0x03U;  /* Ctrl-C */
-    g_console_tty.termios.c_cc[MB_VQUIT] = 0x1cU;  /* Ctrl-\ */
-    g_console_tty.termios.c_cc[MB_VSUSP] = 0x1aU;  /* Ctrl-Z */
-    g_console_tty.termios.c_cc[MB_VMIN] = 1U;
-    g_console_tty.termios.c_cc[MB_VTIME] = 0U;
-    g_console_tty.termios.c_ispeed = 115200U;
-    g_console_tty.termios.c_ospeed = 115200U;
-
-    g_console_tty.winsize.ws_row = 24U;
-    g_console_tty.winsize.ws_col = 80U;
-    g_console_tty.fg_pgrp = 1;
-    g_console_tty.session_id = 1;
-    mb_spin_unlock(&g_console_tty.lock);
+    mb_tty_init_instance(&g_console_tty, "ttyu0", console_out_hook, nullptr, true);
+    for (uint32_t i = 0U; i < MB_NUM_VTS; i++) {
+        char name[16];
+        mb_snprintf(name, sizeof(name), "ttyv%u", (unsigned int)i);
+        mb_tty_init_instance(&g_vt_ttys[i], name, vt_noop_out_hook, nullptr, false);
+    }
     g_tty_ready = true;
 }
 
@@ -65,6 +103,46 @@ mb_tty_t *MB_NONNULL mb_tty_console(void) {
         mb_tty_init();
     }
     return &g_console_tty;
+}
+
+mb_tty_t *MB_NULLABLE mb_tty_vt(uint32_t unit) {
+    if (!g_tty_ready) {
+        mb_tty_init();
+    }
+    return (unit < MB_NUM_VTS) ? &g_vt_ttys[unit] : nullptr;
+}
+
+void mb_tty_hangup(mb_tty_t *MB_NONNULL tty) {
+    mb_spin_lock(&tty->lock);
+    tty->hung_up = true;
+    int32_t pgrp = tty->fg_pgrp;
+    mb_wait_wake_all(&tty->read_waiters);
+    mb_spin_unlock(&tty->lock);
+    if (g_sig_cb != nullptr && pgrp > 0) {
+        g_sig_cb(pgrp, MB_SIGHUP);
+    }
+    mb_kq_notify_io();
+}
+
+void mb_tty_revoke(mb_tty_t *MB_NONNULL tty) {
+    mb_spin_lock(&tty->lock);
+    tty->inq_head = 0U;
+    tty->inq_tail = 0U;
+    tty->inq_len = 0U;
+    tty->line_len = 0U;
+    tty->hung_up = false;
+    mb_wait_wake_all(&tty->read_waiters);
+    mb_spin_unlock(&tty->lock);
+}
+
+void mb_tty_wake_readers(mb_tty_t *MB_NONNULL tty) {
+    mb_spin_lock(&tty->lock);
+    mb_wait_wake_all(&tty->read_waiters);
+    mb_spin_unlock(&tty->lock);
+}
+
+const char *MB_NONNULL mb_tty_dev_name(const mb_tty_t *MB_NONNULL tty) {
+    return tty->dev_name;
 }
 
 void mb_tty_set_sig_cb(mb_tty_sig_cb_t MB_NULLABLE cb) {
@@ -91,16 +169,16 @@ static void tty_input_byte_defer_sig(mb_tty_t *MB_NONNULL tty, uint8_t ch,
         ch = '\n';
     }
 
-    /* Signal generation (Ctrl-C -> SIGINT, Ctrl-\ -> SIGQUIT). */
+    /* Signal generation (Ctrl-C -> SIGINT, Ctrl-\ -> SIGQUIT, Ctrl-Z -> SIGTSTP). */
     if ((t.c_lflag & MB_ISIG) != 0U) {
         if (ch != 0xffU && ch == t.c_cc[MB_VINTR]) {
             *out_sig = MB_SIGINT;
             *out_pgrp = tty->fg_pgrp;
             tty->line_len = 0U;
             if ((t.c_lflag & MB_ECHO) != 0U) {
-                tty_emit_raw('^');
-                tty_emit_raw('C');
-                tty_emit_out(&t, '\n');
+                tty_emit_raw(tty, '^');
+                tty_emit_raw(tty, 'C');
+                tty_emit_out(tty, &t, '\n');
             }
             mb_wait_wake_all(&tty->read_waiters);
             mb_spin_unlock(&tty->lock);
@@ -114,13 +192,26 @@ static void tty_input_byte_defer_sig(mb_tty_t *MB_NONNULL tty, uint8_t ch,
             mb_spin_unlock(&tty->lock);
             return;
         }
+        if (ch != 0xffU && ch == t.c_cc[MB_VSUSP]) {
+            *out_sig = MB_SIGTSTP;
+            *out_pgrp = tty->fg_pgrp;
+            tty->line_len = 0U;
+            if ((t.c_lflag & MB_ECHO) != 0U) {
+                tty_emit_raw(tty, '^');
+                tty_emit_raw(tty, 'Z');
+                tty_emit_out(tty, &t, '\n');
+            }
+            mb_wait_wake_all(&tty->read_waiters);
+            mb_spin_unlock(&tty->lock);
+            return;
+        }
     }
 
     if ((t.c_lflag & MB_ICANON) == 0U) {
         /* Raw / non-canonical mode: deliver byte immediately. */
         inq_push_locked(tty, ch);
         if ((t.c_lflag & MB_ECHO) != 0U) {
-            tty_emit_out(&t, ch);
+            tty_emit_out(tty, &t, ch);
         }
         mb_wait_wake_all(&tty->read_waiters);
         mb_spin_unlock(&tty->lock);
@@ -132,9 +223,9 @@ static void tty_input_byte_defer_sig(mb_tty_t *MB_NONNULL tty, uint8_t ch,
         if (tty->line_len > 0U) {
             tty->line_len--;
             if ((t.c_lflag & (MB_ECHO | MB_ECHOE)) == (MB_ECHO | MB_ECHOE)) {
-                tty_emit_raw('\b');
-                tty_emit_raw(' ');
-                tty_emit_raw('\b');
+                tty_emit_raw(tty, '\b');
+                tty_emit_raw(tty, ' ');
+                tty_emit_raw(tty, '\b');
             }
         }
         mb_spin_unlock(&tty->lock);
@@ -145,9 +236,9 @@ static void tty_input_byte_defer_sig(mb_tty_t *MB_NONNULL tty, uint8_t ch,
         while (tty->line_len > 0U) {
             tty->line_len--;
             if ((t.c_lflag & (MB_ECHO | MB_ECHOE)) == (MB_ECHO | MB_ECHOE)) {
-                tty_emit_raw('\b');
-                tty_emit_raw(' ');
-                tty_emit_raw('\b');
+                tty_emit_raw(tty, '\b');
+                tty_emit_raw(tty, ' ');
+                tty_emit_raw(tty, '\b');
             }
         }
         mb_spin_unlock(&tty->lock);
@@ -172,7 +263,7 @@ static void tty_input_byte_defer_sig(mb_tty_t *MB_NONNULL tty, uint8_t ch,
         tty->line[tty->line_len++] = ch;
     }
     if ((t.c_lflag & MB_ECHO) != 0U) {
-        tty_emit_out(&t, ch);
+        tty_emit_out(tty, &t, ch);
     }
 
     if (ch == '\n' || (t.c_cc[MB_VEOL] != 0xffU && ch == t.c_cc[MB_VEOL])) {
@@ -238,7 +329,9 @@ mb_errno_t mb_tty_read(mb_tty_t *MB_NONNULL tty, void *MB_NONNULL buf, size_t le
     uint8_t *dst = (uint8_t *)buf;
 
     for (;;) {
-        mb_tty_poll_rx();
+        if (tty->is_console) {
+            mb_tty_poll_rx();
+        }
 
         mb_spin_lock(&tty->lock);
         if (tty->inq_len > 0U) {
@@ -255,6 +348,11 @@ mb_errno_t mb_tty_read(mb_tty_t *MB_NONNULL tty, void *MB_NONNULL buf, size_t le
             }
             mb_spin_unlock(&tty->lock);
             *out_read = got;
+            return MB_OK;
+        }
+        if (tty->hung_up) {
+            mb_spin_unlock(&tty->lock);
+            *out_read = 0U;
             return MB_OK;
         }
         if (tty->eof_markers > 0U) {
@@ -276,7 +374,8 @@ mb_errno_t mb_tty_read(mb_tty_t *MB_NONNULL tty, void *MB_NONNULL buf, size_t le
         if (step == 0ULL) {
             step = 1000ULL;
         }
-        mb_wait_sleep(&tty->lock, &tty->read_waiters, arch_ticks_now() + step, ctx);
+        uint64_t wake_at = tty->is_console ? (arch_ticks_now() + step) : 0ULL;
+        mb_wait_sleep(&tty->lock, &tty->read_waiters, wake_at, ctx);
         mb_spin_unlock(&tty->lock);
     }
 }
@@ -284,13 +383,20 @@ mb_errno_t mb_tty_read(mb_tty_t *MB_NONNULL tty, void *MB_NONNULL buf, size_t le
 mb_errno_t mb_tty_write(mb_tty_t *MB_NONNULL tty, const void *MB_NONNULL buf, size_t len,
                         size_t *MB_NONNULL out_written) {
     const uint8_t *src = (const uint8_t *)buf;
-    mb_spin_lock(&tty->lock);
-    mb_termios_t t = tty->termios;
-    mb_spin_unlock(&tty->lock);
-
-    for (size_t i = 0U; i < len; i++) {
-        tty_emit_out(&t, src[i]);
-        if ((i & 7U) == 7U) {
+    size_t i = 0U;
+    while (i < len) {
+        size_t chunk = len - i;
+        if (chunk > 128U) {
+            chunk = 128U;
+        }
+        mb_spin_lock(&tty->lock);
+        mb_termios_t t = tty->termios;
+        for (size_t j = 0U; j < chunk; j++) {
+            tty_emit_out(tty, &t, src[i + j]);
+        }
+        mb_spin_unlock(&tty->lock);
+        i += chunk;
+        if (tty->is_console) {
             mb_tty_poll_rx();
         }
     }
@@ -299,11 +405,17 @@ mb_errno_t mb_tty_write(mb_tty_t *MB_NONNULL tty, const void *MB_NONNULL buf, si
 }
 
 uint16_t mb_tty_poll(mb_tty_t *MB_NONNULL tty, uint16_t events) {
-    mb_tty_poll_rx();
+    if (tty->is_console) {
+        mb_tty_poll_rx();
+    }
     uint16_t rev = 0U;
     mb_spin_lock(&tty->lock);
-    if ((events & MB_POLLIN) != 0U && (tty->inq_len > 0U || tty->eof_markers > 0U)) {
+    if ((events & MB_POLLIN) != 0U &&
+        (tty->inq_len > 0U || tty->eof_markers > 0U || tty->hung_up)) {
         rev |= MB_POLLIN;
+    }
+    if (tty->hung_up) {
+        rev |= MB_POLLHUP;
     }
     if ((events & MB_POLLOUT) != 0U) {
         rev |= MB_POLLOUT;

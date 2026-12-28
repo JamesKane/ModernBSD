@@ -345,32 +345,157 @@ static size_t append_str(char *MB_NONNULL buf, size_t cap, size_t pos, const cha
     return pos;
 }
 
+static const char *part_kind_str(enum mb_part_kind k) {
+    switch (k) {
+    case MB_PKIND_EFI:
+        return "efi";
+    case MB_PKIND_FREEBSD_UFS:
+        return "freebsd-ufs";
+    case MB_PKIND_FREEBSD_BOOT:
+        return "freebsd-boot";
+    case MB_PKIND_FREEBSD_SWAP:
+        return "freebsd-swap";
+    case MB_PKIND_FREEBSD_ZFS:
+        return "freebsd-zfs";
+    case MB_PKIND_MSDOS:
+        return "ms-basic-data";
+    case MB_PKIND_UNKNOWN:
+        return "freebsd-data";
+    }
+    return "freebsd-data";
+}
+
 size_t mb_geom_format_confxml(char *MB_NONNULL buf, size_t cap) MB_REQUIRES(!&g_geom_lock) {
     size_t pos = 0U;
     pos = append_str(buf, cap, pos, "<mesh>\n");
-    static const char *const k_cls_names[4] = { "DISK", "PART", "LABEL", "MD" };
-    for (uint8_t c = 0U; c < 4U; c++) {
-        pos = append_str(buf, cap, pos, "  <class><name>");
-        pos = append_str(buf, cap, pos, k_cls_names[c]);
-        pos = append_str(buf, cap, pos, "</name>\n");
-        mb_spin_lock(&g_geom_lock);
-        for (size_t i = 0U; i < GEOM_MAX_PROVIDERS; i++) {
-            const mb_geom_provider_t *pp = &g_providers[i];
-            if (!pp->active || pp->orphaned || (uint8_t)pp->cls != c) {
+
+    mb_spin_lock(&g_geom_lock);
+
+    /* 1. DISK class */
+    pos = append_str(buf, cap, pos, "  <class id=\"0x1\"><name>DISK</name>\n");
+    for (size_t i = 0U; i < GEOM_MAX_PROVIDERS; i++) {
+        const mb_geom_provider_t *pp = &g_providers[i];
+        if (!pp->active || pp->orphaned || pp->cls != MB_GEOM_DISK) {
+            continue;
+        }
+        char line[256];
+        mb_snprintf(line, sizeof(line),
+                    "    <geom id=\"0x10%zu\"><class ref=\"0x1\"/><name>%s</name><rank>1</rank>\n"
+                    "      <provider id=\"0x20%zu\"><geom ref=\"0x10%zu\"/><mode>r1w1e1</mode>"
+                    "<name>%s</name><mediasize>%llu</mediasize><sectorsize>%u</sectorsize>"
+                    "</provider>\n    </geom>\n",
+                    i, pp->name, i, i, pp->name, (unsigned long long)pp->media_size,
+                    (unsigned int)pp->sector_size);
+        pos = append_str(buf, cap, pos, line);
+    }
+    pos = append_str(buf, cap, pos, "  </class>\n");
+
+    /* 2. PART class: one <geom> per parent disk containing its GPT <provider> entries */
+    pos = append_str(buf, cap, pos, "  <class id=\"0x2\"><name>PART</name>\n");
+    for (size_t d = 0U; d < GEOM_MAX_PROVIDERS; d++) {
+        const mb_geom_provider_t *disk = &g_providers[d];
+        if (!disk->active || disk->orphaned || disk->cls != MB_GEOM_DISK) {
+            continue;
+        }
+        bool has_parts = false;
+        for (size_t p = 0U; p < GEOM_MAX_PROVIDERS; p++) {
+            if (g_providers[p].active && !g_providers[p].orphaned &&
+                g_providers[p].cls == MB_GEOM_PART && g_providers[p].parent == disk) {
+                has_parts = true;
+                break;
+            }
+        }
+        if (!has_parts) {
+            continue;
+        }
+        uint64_t secs = (disk->sector_size > 0U) ? (disk->media_size / disk->sector_size) : 0ULL;
+        uint64_t last_lba = (secs > 40ULL) ? (secs - 34ULL) : 40ULL;
+        char hdr[320];
+        mb_snprintf(hdr, sizeof(hdr),
+                    "    <geom id=\"0x30%zu\"><class ref=\"0x2\"/><name>%s</name><rank>2</rank>\n"
+                    "      <config><scheme>GPT</scheme><entries>128</entries>"
+                    "<first>40</first><last>%llu</last><modified>false</modified>"
+                    "<state>OK</state></config>\n",
+                    d, disk->name, (unsigned long long)last_lba);
+        pos = append_str(buf, cap, pos, hdr);
+        for (size_t p = 0U; p < GEOM_MAX_PROVIDERS; p++) {
+            const mb_geom_provider_t *pp = &g_providers[p];
+            if (!pp->active || pp->orphaned || pp->cls != MB_GEOM_PART || pp->parent != disk) {
                 continue;
             }
-            char line[160];
-            mb_snprintf(line, sizeof(line),
-                        "    <geom><name>%s</name><provider><name>%s</name>"
+            uint64_t ssz = (pp->sector_size > 0U) ? pp->sector_size : 512ULL;
+            uint64_t start_lba = pp->byte_offset / ssz;
+            uint64_t nsec = pp->media_size / ssz;
+            uint64_t end_lba = (nsec > 0ULL) ? (start_lba + nsec - 1ULL) : start_lba;
+            char pline[768];
+            mb_snprintf(pline, sizeof(pline),
+                        "      <provider id=\"0x40%zu\"><geom ref=\"0x30%zu\"/>"
+                        "<mode>r1w1e1</mode><name>%s</name>"
                         "<mediasize>%llu</mediasize><sectorsize>%u</sectorsize>"
-                        "</provider></geom>\n",
-                        pp->name, pp->name, (unsigned long long)pp->media_size,
-                        (unsigned int)pp->sector_size);
-            pos = append_str(buf, cap, pos, line);
+                        "<stripesize>0</stripesize><stripeoffset>0</stripeoffset>"
+                        "<config><start>%llu</start><end>%llu</end>"
+                        "<index>%u</index><type>%s</type><rawtype>0</rawtype><label>%s</label>"
+                        "<offset>%llu</offset><length>%llu</length></config></provider>\n",
+                        p, d, pp->name, (unsigned long long)pp->media_size,
+                        (unsigned int)pp->sector_size, (unsigned long long)start_lba,
+                        (unsigned long long)end_lba, (unsigned int)pp->part_index,
+                        part_kind_str(pp->part_kind), pp->name, (unsigned long long)pp->byte_offset,
+                        (unsigned long long)pp->media_size);
+            pos = append_str(buf, cap, pos, pline);
         }
-        mb_spin_unlock(&g_geom_lock);
-        pos = append_str(buf, cap, pos, "  </class>\n");
+        char cons[160];
+        mb_snprintf(cons, sizeof(cons),
+                    "      <consumer id=\"0x50%zu\"><geom ref=\"0x30%zu\"/>"
+                    "<provider ref=\"0x20%zu\"/><mode>r1w1e1</mode></consumer>\n"
+                    "    </geom>\n",
+                    d, d, d);
+        pos = append_str(buf, cap, pos, cons);
     }
+    pos = append_str(buf, cap, pos, "  </class>\n");
+
+    /* 3. LABEL class */
+    pos = append_str(buf, cap, pos, "  <class id=\"0x3\"><name>LABEL</name>\n");
+    for (size_t i = 0U; i < GEOM_MAX_PROVIDERS; i++) {
+        const mb_geom_provider_t *pp = &g_providers[i];
+        if (!pp->active || pp->orphaned || pp->cls != MB_GEOM_LABEL) {
+            continue;
+        }
+        size_t pidx = GEOM_MAX_PROVIDERS;
+        if (pp->parent != nullptr) {
+            for (size_t j = 0U; j < GEOM_MAX_PROVIDERS; j++) {
+                if (&g_providers[j] == pp->parent) {
+                    pidx = j;
+                    break;
+                }
+            }
+        }
+        char line[768];
+        if (pidx < GEOM_MAX_PROVIDERS) {
+            mb_snprintf(line, sizeof(line),
+                        "    <geom id=\"0x60%zu\"><class ref=\"0x3\"/><name>%s</name><rank>3</rank>\n"
+                        "      <provider id=\"0x70%zu\"><geom ref=\"0x60%zu\"/><mode>r1w1e1</mode>"
+                        "<name>%s</name><mediasize>%llu</mediasize><sectorsize>%u</sectorsize>"
+                        "<stripesize>0</stripesize><stripeoffset>0</stripeoffset></provider>\n"
+                        "      <consumer id=\"0x80%zu\"><geom ref=\"0x60%zu\"/>"
+                        "<provider ref=\"0x40%zu\"/><mode>r1w1e1</mode></consumer>\n"
+                        "    </geom>\n",
+                        i, pp->parent->name, i, i, pp->name, (unsigned long long)pp->media_size,
+                        (unsigned int)pp->sector_size, i, i, pidx);
+        } else {
+            mb_snprintf(line, sizeof(line),
+                        "    <geom id=\"0x60%zu\"><class ref=\"0x3\"/><name>%s</name><rank>3</rank>\n"
+                        "      <provider id=\"0x70%zu\"><geom ref=\"0x60%zu\"/><mode>r1w1e1</mode>"
+                        "<name>%s</name><mediasize>%llu</mediasize><sectorsize>%u</sectorsize>"
+                        "<stripesize>0</stripesize><stripeoffset>0</stripeoffset></provider>\n"
+                        "    </geom>\n",
+                        i, pp->name, i, i, pp->name, (unsigned long long)pp->media_size,
+                        (unsigned int)pp->sector_size);
+        }
+        pos = append_str(buf, cap, pos, line);
+    }
+    pos = append_str(buf, cap, pos, "  </class>\n");
+
+    mb_spin_unlock(&g_geom_lock);
     pos = append_str(buf, cap, pos, "</mesh>\n");
     return pos;
 }
