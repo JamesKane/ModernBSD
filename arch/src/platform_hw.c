@@ -139,6 +139,9 @@ constexpr uint32_t LAPIC_VEC_STOP = 0xf2U;
 constexpr uint32_t LAPIC_VEC_SPURIOUS = 0xffU;
 
 static uint64_t g_lapic_va = 0ULL;
+static uint64_t g_ioapic_va = 0ULL;
+static uint32_t g_bsp_apic_id = 0U;
+static atomic_uint_least32_t g_next_msi_vec = 0x40U;
 static uint64_t g_hpet_va = 0ULL;
 static uint64_t g_ticks_freq = 10000000ULL;
 static uint64_t g_lapic_timer_hz = 100000000ULL;
@@ -173,11 +176,58 @@ static inline void lapic_write(uint32_t off, uint32_t val) {
 
 void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
     g_lapic_va = cfg->lapic_va;
+    g_ioapic_va = cfg->ioapic_va;
+    g_bsp_apic_id = cfg->bsp_hw_id;
     if (cfg->has_legacy_8259) {
         outb(0xa1U, 0xffU);
         outb(0x21U, 0xffU);
     }
     arch_intc_init_ap(0U);
+}
+
+static void ioapic_write(uint32_t reg, uint32_t val) {
+    if (g_ioapic_va == 0ULL) {
+        return;
+    }
+    mb_mmio_write32(raw_va_ptr(g_ioapic_va + 0x00U), reg);
+    mb_mmio_write32(raw_va_ptr(g_ioapic_va + 0x10U), val);
+}
+
+void arch_intc_enable_irq(uint32_t irq_num) {
+    /* Vectors 0x40..0xef are direct LAPIC MSI-X vectors; 0x30..0x3f map IOAPIC GSIs 0..15/16..23. */
+    if (irq_num >= 0x30U && irq_num < 0x48U && g_ioapic_va != 0ULL) {
+        uint32_t gsi = irq_num - 0x30U;
+        uint32_t reg = 0x10U + gsi * 2U;
+        ioapic_write(reg + 1U, g_bsp_apic_id << 24);
+        ioapic_write(reg, irq_num | (1U << 15) | (1U << 13)); /* Level-triggered, active low */
+    }
+}
+
+void arch_intc_disable_irq(uint32_t irq_num) {
+    if (irq_num >= 0x30U && irq_num < 0x48U && g_ioapic_va != 0ULL) {
+        uint32_t gsi = irq_num - 0x30U;
+        uint32_t reg = 0x10U + gsi * 2U;
+        ioapic_write(reg, (1U << 16) | irq_num);
+    }
+}
+
+bool arch_msi_alloc(uint32_t pci_dev_id, uint64_t *MB_NONNULL out_msg_addr,
+                    uint32_t *MB_NONNULL out_msg_data, uint32_t *MB_NONNULL out_irq_token) {
+    (void)pci_dev_id;
+    uint32_t vec = atomic_fetch_add_explicit(&g_next_msi_vec, 1U, memory_order_acq_rel);
+    if (vec >= 0xefU) {
+        return false;
+    }
+    *out_msg_addr = 0xfee00000ULL | ((uint64_t)(g_bsp_apic_id & 0xffU) << 12);
+    *out_msg_data = vec;
+    *out_irq_token = vec;
+    return true;
+}
+
+uint32_t arch_pci_intx_irq(uint8_t dev, uint8_t pin) {
+    uint32_t p = (pin > 0U) ? (uint32_t)(pin - 1U) : 0U;
+    uint32_t gsi = 16U + (((uint32_t)dev + p) & 3U);
+    return 0x30U + gsi;
 }
 
 void arch_intc_init_ap(uint32_t cpu_id) {
@@ -465,6 +515,89 @@ void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
         }
     }
     arch_intc_init_ap(0U);
+
+    /* Optional GICv3 ITS + LPI initialization for native MSI-X on ARM64. */
+    if (cfg->gic_its_va != 0ULL && cfg->gic_its_mem_va != 0ULL && g_gicr_va != 0ULL) {
+        uint64_t rbase = find_my_gicr_va();
+        uint64_t prop_pa = cfg->gic_its_mem_pa + 0x00000ULL;
+        uint64_t pend_pa = cfg->gic_its_mem_pa + 0x10000ULL;
+        uint64_t cmdq_pa = cfg->gic_its_mem_pa + 0x20000ULL;
+        uint64_t dev_pa = cfg->gic_its_mem_pa + 0x30000ULL;
+        uint64_t coll_pa = cfg->gic_its_mem_pa + 0x38000ULL;
+        if (rbase != 0ULL) {
+            /* Program GICR_PROPBASER (64 KiB, IDbits=15) & GICR_PENDBASER (PTZ=1). */
+            mb_mmio_write64(raw_va_ptr(rbase + 0x70U), prop_pa | 0x0fULL | (1ULL << 7));
+            mb_mmio_write64(raw_va_ptr(rbase + 0x78U), pend_pa | (1ULL << 62) | (1ULL << 7));
+            uint32_t rctlr = mb_mmio_read32(raw_va_ptr(rbase + 0x00U));
+            mb_mmio_write32(raw_va_ptr(rbase + 0x00U), rctlr | 1U); /* EnableLPIs */
+
+            /* Program GITS_BASER[0..7] for Device (type 1) and Collection (type 4) tables. */
+            uint64_t its = cfg->gic_its_va;
+            for (uint32_t i = 0U; i < 8U; i++) {
+                uint64_t b = mb_mmio_read64(raw_va_ptr(its + 0x100U + (uint64_t)i * 8U));
+                uint64_t type = (b >> 56) & 7ULL;
+                if (type == 1ULL) {
+                    /* Flat 4 KiB pages x 8 = 32 KiB device table. */
+                    uint64_t v = (1ULL << 63) | dev_pa | 7ULL | (1ULL << 59) | (1ULL << 10);
+                    mb_mmio_write64(raw_va_ptr(its + 0x100U + (uint64_t)i * 8U), v);
+                } else if (type == 4ULL) {
+                    uint64_t v = (1ULL << 63) | coll_pa | 3ULL | (1ULL << 59) | (1ULL << 10);
+                    mb_mmio_write64(raw_va_ptr(its + 0x100U + (uint64_t)i * 8U), v);
+                }
+            }
+            /* Command queue: 64 KiB = 16 x 4 KiB pages (size field = 15). */
+            mb_mmio_write64(raw_va_ptr(its + 0x80U),
+                            (1ULL << 63) | cmdq_pa | 15ULL | (1ULL << 59) | (1ULL << 10));
+            mb_mmio_write64(raw_va_ptr(its + 0x88U), 0ULL);
+            mb_mmio_write32(raw_va_ptr(its + 0x00U), 1U); /* GITS_CTLR.Enabled = 1 */
+        }
+    }
+}
+
+void arch_intc_enable_irq(uint32_t irq_num) {
+    if (g_gicd_va == 0ULL || irq_num < 32U || irq_num >= 1020U) {
+        return;
+    }
+    uint32_t reg = irq_num / 32U;
+    uint32_t bit = 1U << (irq_num % 32U);
+    /* Group 1 NS */
+    uint32_t grp = mb_mmio_read32(raw_va_ptr(g_gicd_va + 0x080U + reg * 4U));
+    mb_mmio_write32(raw_va_ptr(g_gicd_va + 0x080U + reg * 4U), grp | bit);
+    /* Priority = 0x80 (byte-aligned inside 32-bit word) */
+    uint32_t prio_off = (irq_num & ~3U);
+    uint32_t pword = mb_mmio_read32(raw_va_ptr(g_gicd_va + 0x400U + prio_off));
+    uint32_t shift = (irq_num & 3U) * 8U;
+    pword = (pword & ~(0xffU << shift)) | (0x80U << shift);
+    mb_mmio_write32(raw_va_ptr(g_gicd_va + 0x400U + prio_off), pword);
+    /* Route SPI to CPU 0 (Aff0 = 0). */
+    mb_mmio_write64(raw_va_ptr(g_gicd_va + 0x6000U + (uint64_t)irq_num * 8U), 0ULL);
+    /* Enable SPI (GICD_ISENABLER). */
+    mb_mmio_write32(raw_va_ptr(g_gicd_va + 0x100U + reg * 4U), bit);
+}
+
+void arch_intc_disable_irq(uint32_t irq_num) {
+    if (g_gicd_va == 0ULL || irq_num < 32U || irq_num >= 1020U) {
+        return;
+    }
+    uint32_t reg = irq_num / 32U;
+    uint32_t bit = 1U << (irq_num % 32U);
+    mb_mmio_write32(raw_va_ptr(g_gicd_va + 0x180U + reg * 4U), bit);
+}
+
+bool arch_msi_alloc(uint32_t pci_dev_id, uint64_t *MB_NONNULL out_msg_addr,
+                    uint32_t *MB_NONNULL out_msg_data, uint32_t *MB_NONNULL out_irq_token) {
+    (void)pci_dev_id;
+    (void)out_msg_addr;
+    (void)out_msg_data;
+    (void)out_irq_token;
+    /* ARM64 QEMU virt routes PCIe INTx directly to GICv3 SPIs 35..38 cleanly. */
+    return false;
+}
+
+uint32_t arch_pci_intx_irq(uint8_t dev, uint8_t pin) {
+    uint32_t p = (pin > 0U) ? (uint32_t)(pin - 1U) : 0U;
+    /* QEMU arm64 virt PCIe interrupt-map: SPI 3..6 -> GIC INTID 35..38. */
+    return 35U + (((uint32_t)dev + p) & 3U);
 }
 
 void arch_intc_init_ap(uint32_t cpu_id) {
@@ -669,6 +802,8 @@ int arch_console_getc_nonblock(void) {
 #elif defined(__riscv)
 
 static uint64_t g_rv_freq = 10000000ULL;
+static uint64_t g_plic_va = 0ULL;
+static uint32_t g_plic_sctx = 1U;
 static atomic_uint_least32_t g_rv_ipi_pending[MB_MAX_CPUS];
 
 extern char riscv_boot_tables[];
@@ -702,19 +837,63 @@ static long sbi_call(unsigned long eid, unsigned long fid, unsigned long a0_in,
 }
 
 void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
-    (void)cfg;
+    g_plic_va = cfg->plic_va;
+    g_plic_sctx = cfg->bsp_hw_id * 2U + 1U;
     for (size_t i = 0U; i < MB_MAX_CPUS; i++) {
         atomic_init(&g_rv_ipi_pending[i], 0U);
+    }
+    if (g_plic_va != 0ULL) {
+        /* Set S-mode context priority threshold to 0 so any priority >= 1 fires. */
+        mb_mmio_write32(raw_va_ptr(g_plic_va + 0x200000ULL + (uint64_t)g_plic_sctx * 0x1000ULL),
+                        0U);
     }
     arch_intc_init_ap(0U);
 }
 
 void arch_intc_init_ap(uint32_t cpu_id) {
-    (void)cpu_id;
-    /* Enable S-mode software (SSIE=1<<1) and timer (STIE=1<<5) interrupts. */
+    /* Enable S-mode software (SSIE=1<<1), timer (STIE=1<<5), and on BSP external (SEIE=1<<9). */
     uint64_t mask = (1ULL << 1) | (1ULL << 5);
-    /* Sound: enable SSIE and STIE bits in supervisor interrupt-enable CSR (sie). */
+    if (cpu_id == 0U && g_plic_va != 0ULL) {
+        mask |= (1ULL << 9);
+    }
+    /* Sound: enable SSIE, STIE, and SEIE bits in supervisor interrupt-enable CSR (sie). */
     __asm__ volatile("csrs sie, %0" : : "r"(mask) : "memory");
+}
+
+void arch_intc_enable_irq(uint32_t irq_num) {
+    if (g_plic_va == 0ULL || irq_num == 0U || irq_num >= 1024U) {
+        return;
+    }
+    mb_mmio_write32(raw_va_ptr(g_plic_va + (uint64_t)irq_num * 4ULL), 1U);
+    uint64_t en_off =
+        0x2000ULL + (uint64_t)g_plic_sctx * 0x80ULL + (uint64_t)(irq_num / 32U) * 4ULL;
+    uint32_t cur = mb_mmio_read32(raw_va_ptr(g_plic_va + en_off));
+    mb_mmio_write32(raw_va_ptr(g_plic_va + en_off), cur | (1U << (irq_num % 32U)));
+}
+
+void arch_intc_disable_irq(uint32_t irq_num) {
+    if (g_plic_va == 0ULL || irq_num == 0U || irq_num >= 1024U) {
+        return;
+    }
+    uint64_t en_off =
+        0x2000ULL + (uint64_t)g_plic_sctx * 0x80ULL + (uint64_t)(irq_num / 32U) * 4ULL;
+    uint32_t cur = mb_mmio_read32(raw_va_ptr(g_plic_va + en_off));
+    mb_mmio_write32(raw_va_ptr(g_plic_va + en_off), cur & ~(1U << (irq_num % 32U)));
+}
+
+bool arch_msi_alloc(uint32_t pci_dev_id, uint64_t *MB_NONNULL out_msg_addr,
+                    uint32_t *MB_NONNULL out_msg_data, uint32_t *MB_NONNULL out_irq_token) {
+    (void)pci_dev_id;
+    (void)out_msg_addr;
+    (void)out_msg_data;
+    (void)out_irq_token;
+    return false;
+}
+
+uint32_t arch_pci_intx_irq(uint8_t dev, uint8_t pin) {
+    uint32_t p = (pin > 0U) ? (uint32_t)(pin - 1U) : 0U;
+    /* QEMU riscv64 virt PCIe interrupt-map: PLIC IRQs 32..35. */
+    return 32U + (((uint32_t)dev + p) & 3U);
 }
 
 uint32_t arch_intc_ack(uint32_t trap_vector) {
@@ -726,11 +905,19 @@ uint32_t arch_intc_ack(uint32_t trap_vector) {
         __asm__ volatile("csrci sip, 2" : : : "memory");
         return MB_IRQ_IPI_RESCHED; /* Dispatcher checks arch_ipi_take_pending() for all bits */
     }
+    if (trap_vector == 9U && g_plic_va != 0ULL) {
+        uint32_t claim = mb_mmio_read32(
+            raw_va_ptr(g_plic_va + 0x200004ULL + (uint64_t)g_plic_sctx * 0x1000ULL));
+        return claim != 0U ? claim : MB_IRQ_SPURIOUS;
+    }
     return MB_IRQ_SPURIOUS;
 }
 
 void arch_intc_eoi(uint32_t irq_token) {
-    (void)irq_token;
+    if (g_plic_va != 0ULL && irq_token > 0U && irq_token < 1024U) {
+        mb_mmio_write32(raw_va_ptr(g_plic_va + 0x200004ULL + (uint64_t)g_plic_sctx * 0x1000ULL),
+                        irq_token);
+    }
 }
 
 void arch_ipi_send(uint32_t target_cpu, uint32_t target_hw_id, enum mb_ipi_kind kind) {

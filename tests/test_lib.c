@@ -8,11 +8,37 @@
 
 #include <lib/archive.h>
 #include <lib/elf.h>
+#include <lib/epoch.h>
+#include <lib/geom.h>
+#include <lib/lease.h>
 #include <lib/maps.h>
+#include <lib/msdos.h>
 #include <lib/signals.h>
+#include <lib/ufs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+uint64_t mb_platform_irq_save(void) {
+    return 0ULL;
+}
+void mb_platform_irq_restore(uint64_t saved) {
+    (void)saved;
+}
+void mb_platform_cpu_relax(void) {
+}
+void mb_platform_lock_check_acquire(uint8_t rank) {
+    (void)rank;
+}
+void mb_platform_lock_check_release(uint8_t rank) {
+    (void)rank;
+}
+void mb_platform_post_irq_enable(void) {
+}
+[[noreturn]] void mb_platform_panic(const char *MB_NONNULL msg) {
+    fprintf(stderr, "PANIC: %s\n", msg);
+    abort();
+}
 
 static void check(bool cond, const char *msg) {
     if (!cond) {
@@ -253,11 +279,258 @@ static void test_signals(void) {
     check(st.actions[MB_SIGINT - 1].handler == MB_SIG_DFL, "SA_RESETHAND must reset to DFL");
 }
 
+/* ---- 5. lib/lease gate & ledger tests ---- */
+
+static uint32_t tl_cpu_id(void *ctx) {
+    (void)ctx;
+    return 0U;
+}
+static uint32_t tl_cpu_count(void *ctx) {
+    (void)ctx;
+    return 2U;
+}
+static void tl_noop(void *ctx) {
+    (void)ctx;
+}
+
+static void test_lease(void) {
+    static const mb_lease_world_t w = {
+        .cpu_id = tl_cpu_id,
+        .cpu_count = tl_cpu_count,
+        .wait_step = tl_noop,
+        .wake_drain = tl_noop,
+    };
+    mb_gate_t g;
+    mb_gate_init(&g, &w, nullptr);
+    check(mb_is_ok(mb_gate_enter(&g)), "gate enter");
+    mb_gate_leave(&g);
+    check(mb_gate_drain(&g, 16U), "gate drain");
+    check(mb_gate_enter(&g).code == MB_ENXIO.code, "closed gate returns ENXIO");
+
+    mb_ledger_t l;
+    mb_ledger_init(&l);
+    uint32_t id1 = 0U;
+    uint32_t id2 = 0U;
+    check(mb_is_ok(mb_ledger_add(&l, MB_GRANT_REGS, "bar0", 0x1000ULL, &id1)), "ledger add 1");
+    check(mb_is_ok(mb_ledger_add(&l, MB_GRANT_DMA, "vq0", 0x2000ULL, &id2)), "ledger add 2");
+    check(mb_ledger_count(&l) == 2U, "ledger count 2");
+    mb_grant_entry_t pop = {};
+    check(mb_ledger_pop_kind(&l, MB_GRANT_DMA, &pop) && pop.id == id2, "ledger pop DMA");
+    check(mb_ledger_remove(&l, id1), "ledger remove 1");
+    check(mb_ledger_count(&l) == 0U, "ledger empty");
+}
+
+/* ---- 6. lib/epoch SMR tests ---- */
+
+static size_t g_epoch_freed = 0U;
+static void test_epoch_free_cb(mb_epoch_node_t *MB_NONNULL node) {
+    (void)node;
+    g_epoch_freed++;
+}
+
+static void test_epoch(void) {
+    static const mb_epoch_world_t w = {
+        .cpu_id = tl_cpu_id,
+        .cpu_count = tl_cpu_count,
+        .pin = tl_noop,
+        .unpin = tl_noop,
+    };
+    mb_epoch_t ep;
+    mb_epoch_init(&ep, &w, nullptr);
+    g_epoch_freed = 0U;
+
+    mb_epoch_node_t n1 = {};
+    mb_epoch_enter(&ep);
+    mb_epoch_retire(&ep, &n1, test_epoch_free_cb);
+    check(mb_epoch_poll(&ep) == 0U && g_epoch_freed == 0U, "cannot free while reader active");
+    mb_epoch_exit(&ep);
+    check(mb_epoch_poll(&ep) == 1U && g_epoch_freed == 1U, "freed once reader exited");
+    check(mb_epoch_pending(&ep) == 0U, "epoch pending 0");
+}
+
+/* ---- 7. lib/geom GPT & MBR tests ---- */
+
+static void wr32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+static void wr64le(uint8_t *p, uint64_t v) {
+    wr32le(p, (uint32_t)(v & 0xffffffffULL));
+    wr32le(p + 4U, (uint32_t)(v >> 32));
+}
+
+static void test_geom(void) {
+    uint8_t disk[34 * 512];
+    memset(disk, 0, sizeof(disk));
+    /* Protective MBR */
+    disk[446 + 4] = 0xeeU;
+    wr32le(disk + 446 + 8, 1U);
+    wr32le(disk + 446 + 12, 4095U);
+    disk[510] = 0x55U;
+    disk[511] = 0xaaU;
+
+    /* GPT partition entry 0: FreeBSD UFS labeled "rootfs" */
+    uint8_t *e0 = disk + 2 * 512;
+    static const uint8_t ufs_guid[16] = {
+        0xb6, 0x7c, 0x6e, 0x51, 0xcf, 0x6e, 0xd6, 0x11,
+        0x8f, 0xf8, 0x00, 0x02, 0x2d, 0x09, 0x71, 0x2b,
+    };
+    memcpy(e0, ufs_guid, 16U);
+    e0[16] = 1U;
+    wr64le(e0 + 32, 64ULL);
+    wr64le(e0 + 40, 4000ULL);
+    const char *lbl = "rootfs";
+    for (size_t i = 0U; lbl[i] != '\0'; i++) {
+        e0[56 + i * 2] = (uint8_t)lbl[i];
+    }
+
+    uint32_t arr_crc = mb_crc32_ieee(disk + 2 * 512, 128U * 128U);
+    uint8_t *hdr = disk + 512;
+    memcpy(hdr, "EFI PART", 8U);
+    wr32le(hdr + 12, 92U);
+    wr64le(hdr + 40, 34ULL);
+    wr64le(hdr + 48, 4062ULL);
+    wr64le(hdr + 72, 2ULL);
+    wr32le(hdr + 80, 128U);
+    wr32le(hdr + 84, 128U);
+    wr32le(hdr + 88, arr_crc);
+    wr32le(hdr + 16, mb_crc32_ieee(hdr, 92U));
+
+    mb_part_table_t tbl = {};
+    check(mb_is_ok(mb_part_parse((mb_span_t){ disk, sizeof(disk) }, 512U, 4096ULL, &tbl)),
+          "GPT parse");
+    check(tbl.scheme == MB_PART_GPT && tbl.count == 1U, "GPT 1 entry");
+    check(tbl.entries[0].kind == MB_PKIND_FREEBSD_UFS && tbl.entries[0].start_lba == 64ULL &&
+              tbl.entries[0].sector_count == 3937ULL && strcmp(tbl.entries[0].label, "rootfs") == 0,
+          "GPT entry values");
+
+    /* Corrupt CRC -> rejected */
+    hdr[16] ^= 1U;
+    check(mb_is_err(mb_part_parse((mb_span_t){ disk, sizeof(disk) }, 512U, 4096ULL, &tbl)),
+          "corrupted GPT CRC rejected");
+}
+
+/* ---- 8. lib/ufs UFS2 superblock, CG, dinode, directory, SU+J tests ---- */
+
+static void test_ufs(void) {
+    /* Verify standard Castagnoli CRC32C ("123456789" -> ~0xe3069283 == 0x1cf96d7c raw) */
+    uint32_t c = mb_crc32c_raw(0xffffffffU, (const uint8_t *)"123456789", 9U) ^ 0xffffffffU;
+    check(c == 0xe3069283U, "CRC32C test vector");
+
+    /* Synthetic UFS2 superblock with CK_SUPERBLOCK */
+    uint8_t raw_sb[MB_UFS_SBLOCK_SIZE];
+    memset(raw_sb, 0, sizeof(raw_sb));
+    wr32le(raw_sb + 8, 16U);             /* sblkno */
+    wr32le(raw_sb + 12, 24U);            /* cblkno */
+    wr32le(raw_sb + 16, 32U);            /* iblkno */
+    wr32le(raw_sb + 20, 48U);            /* dblkno */
+    wr32le(raw_sb + 44, 1U);             /* ncg */
+    wr32le(raw_sb + 48, 32768U);         /* bsize */
+    wr32le(raw_sb + 52, 4096U);          /* fsize */
+    wr32le(raw_sb + 56, 8U);             /* frag */
+    wr32le(raw_sb + 80, 15U);            /* bshift */
+    wr32le(raw_sb + 84, 12U);            /* fshift */
+    wr32le(raw_sb + 96, 3U);             /* fragshift */
+    wr32le(raw_sb + 100, 3U);            /* fsbtodb */
+    wr32le(raw_sb + 104, 2048U);         /* sbsize */
+    wr32le(raw_sb + 116, 4096U);         /* nindir */
+    wr32le(raw_sb + 120, 128U);          /* inopb */
+    wr32le(raw_sb + 156, 4096U);         /* cssize */
+    wr32le(raw_sb + 160, 4096U);         /* cgsize */
+    wr32le(raw_sb + 184, 256U);          /* ipg */
+    wr32le(raw_sb + 188, 1024U);         /* fpg */
+    wr64le(raw_sb + 1080, 1024ULL);      /* size */
+    wr64le(raw_sb + 1088, 976ULL);       /* dsize */
+    wr64le(raw_sb + 1096, 48ULL);        /* csaddr */
+    wr32le(raw_sb + 1308, MB_UFS_CK_SUPERBLOCK | MB_UFS_CK_CYLGRP | MB_UFS_CK_INODE);
+    wr32le(raw_sb + 1312, MB_UFS_FLAG_METACKHASH);
+    wr32le(raw_sb + 1320, 120U);         /* maxsymlinklen */
+    wr32le(raw_sb + 1372, MB_UFS2_MAGIC);
+    wr32le(raw_sb + 1304, mb_ufs_sb_calc_ckhash(raw_sb, 2048U));
+
+    mb_ufs_sb_t sb = {};
+    check(mb_is_ok(mb_ufs_sb_parse((mb_span_t){ raw_sb, sizeof(raw_sb) }, &sb)), "UFS2 sb parse");
+    check(sb.bsize == 32768 && sb.fsize == 4096 && sb.inopb == 128U, "UFS2 sb fields");
+
+    /* Directory insert/find/remove round-trip */
+    uint8_t dir[MB_UFS_DIRBLKSIZ];
+    mb_ufs_dir_init_empty(dir, 2U, 2U);
+    check(mb_ufs_dir_insert(dir, sizeof(dir), 42U, 8U, "hello.txt", 9U), "UFS dir insert");
+    mb_ufs_dirent_t de = {};
+    check(mb_is_ok(mb_ufs_dir_find((mb_span_t){ dir, sizeof(dir) }, "hello.txt", 9U, &de)) &&
+              de.ino == 42U && de.type == 8U,
+          "UFS dir find");
+    uint32_t removed_ino = 0U;
+    check(mb_ufs_dir_remove(dir, sizeof(dir), "hello.txt", 9U, &removed_ino) && removed_ino == 42U,
+          "UFS dir remove");
+    check(mb_ufs_dir_find((mb_span_t){ dir, sizeof(dir) }, "hello.txt", 9U, &de).code ==
+              MB_ENOENT.code,
+          "UFS dir removed gone");
+
+    /* Dinode encode/parse with CK_INODE */
+    mb_ufs2_dinode_t ino = { .mode = 0100644U, .nlink = 1U, .size = 1234ULL, .db = { 64 } };
+    uint8_t raw_ino[MB_UFS2_DINODE_SIZE];
+    mb_ufs2_dinode_encode(&sb, &ino, raw_ino, sizeof(raw_ino));
+    mb_ufs2_dinode_t ino2 = {};
+    check(mb_is_ok(mb_ufs2_dinode_parse(&sb, (mb_span_t){ raw_ino, sizeof(raw_ino) }, &ino2)),
+          "UFS2 dinode parse");
+    check(ino2.mode == 0100644U && ino2.size == 1234ULL && ino2.db[0] == 64, "dinode values");
+
+    /* SU+J segment & record parse */
+    uint8_t seg[512];
+    memset(seg, 0, sizeof(seg));
+    wr64le(seg + 0, 10ULL);
+    wr64le(seg + 8, 9ULL);
+    seg[16] = 1U; /* cnt */
+    seg[18] = 1U; /* blocks */
+    wr32le(seg + 32, (uint32_t)MB_UFS_JOP_ADDREF);
+    wr32le(seg + 36, 42U);
+    mb_ufs_jseg_t js = {};
+    mb_ufs_jrec_t jr = {};
+    check(mb_is_ok(mb_ufs_suj_parse_seg((mb_span_t){ seg, sizeof(seg) }, &js)) && js.seq == 10ULL,
+          "SU+J seg parse");
+    check(mb_is_ok(mb_ufs_suj_parse_rec((mb_span_t){ seg + 32, 32U }, &jr)) &&
+              jr.op == MB_UFS_JOP_ADDREF && jr.ino == 42U,
+          "SU+J rec parse");
+}
+
+/* ---- 9. lib/msdos FAT32 BPB & directory tests ---- */
+
+static void test_msdos(void) {
+    uint8_t boot[512];
+    memset(boot, 0, sizeof(boot));
+    boot[11] = 0x00U;
+    boot[12] = 0x02U; /* 512 bps */
+    boot[13] = 1U;    /* 1 sec/clus */
+    boot[14] = 32U;   /* rsvd */
+    boot[16] = 2U;    /* 2 FATs */
+    wr32le(boot + 32, 100000U); /* tot32 -> > 65525 clusters => FAT32 */
+    wr32le(boot + 36, 780U);    /* fatsz32 */
+    wr32le(boot + 44, 2U);      /* root_clus */
+    memcpy(boot + 71, "EFISYS     ", 11U);
+    boot[510] = 0x55U;
+    boot[511] = 0xaaU;
+
+    mb_msdos_bpb_t bpb = {};
+    check(mb_is_ok(mb_msdos_parse_bpb((mb_span_t){ boot, sizeof(boot) }, &bpb)), "FAT32 BPB parse");
+    check(bpb.type == MB_FAT_32 && bpb.root_clus == 2U, "FAT32 type");
+    uint8_t sname[11];
+    check(mb_msdos_format_short_name("loader.efi", sname) && memcmp(sname, "LOADER  EFI", 11U) == 0,
+          "8.3 format");
+}
+
 int main(void) {
     test_maps();
     test_archive();
     test_elf();
     test_signals();
-    printf("test_lib: maps, archive, elf, signals all passed under ASan/UBSan\n");
+    test_lease();
+    test_epoch();
+    test_geom();
+    test_ufs();
+    test_msdos();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos passed\n");
     return 0;
 }

@@ -625,10 +625,11 @@ int cmd_oracle(int argc, char **argv) {
     return 0;
 }
 
-/* Build a 64 MiB FAT32 ESP image containing ModernBSD kernel + loader.efi + mfs_root rootfs.tar. */
-static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb,
-                                         const char *work_dir, const char *script_path,
-                                         bool interactive, char *esp_img_out, size_t esp_img_sz) {
+/* Build a GPT disk image: p1 = FAT32 ESP (36 MiB), p2 = FreeBSD UFS2 rootfs (64 MiB). */
+static bool build_modernbsd_userland_disk(mb_isa_t isa, const freebsd_paths_t *fb,
+                                          const char *work_dir, const char *script_path,
+                                          const char *extra_loader_conf, bool interactive,
+                                          char *disk_img_out, size_t disk_img_sz) {
     char esp[PATH_MAX];
     char efi_dir[PATH_MAX];
     char kern_dir[PATH_MAX];
@@ -638,33 +639,21 @@ static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb
     snprintf(kern_dir, sizeof(kern_dir), "%s/boot/kernel", esp);
     snprintf(rootfs, sizeof(rootfs), "%s/rootfs", work_dir);
 
+    static const char *const k_dirs[] = {
+        "rescue", "bin", "sbin", "etc", "dev", "tmp", "mnt", "mb",
+    };
+    if (!mkdir_p(efi_dir) || !mkdir_p(kern_dir)) {
+        return false;
+    }
     char dir_buf[PATH_MAX];
-    snprintf(dir_buf, sizeof(dir_buf), "%s/rescue", rootfs);
-    if (!mkdir_p(efi_dir) || !mkdir_p(kern_dir) || !mkdir_p(dir_buf)) {
-        return false;
-    }
-    snprintf(dir_buf, sizeof(dir_buf), "%s/bin", rootfs);
-    if (!mkdir_p(dir_buf)) {
-        return false;
-    }
-    snprintf(dir_buf, sizeof(dir_buf), "%s/etc", rootfs);
-    if (!mkdir_p(dir_buf)) {
-        return false;
-    }
-    snprintf(dir_buf, sizeof(dir_buf), "%s/mb", rootfs);
-    if (!mkdir_p(dir_buf)) {
-        return false;
-    }
-    snprintf(dir_buf, sizeof(dir_buf), "%s/dev", rootfs);
-    if (!mkdir_p(dir_buf)) {
-        return false;
-    }
-    snprintf(dir_buf, sizeof(dir_buf), "%s/tmp", rootfs);
-    if (!mkdir_p(dir_buf)) {
-        return false;
+    for (size_t i = 0; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
+        snprintf(dir_buf, sizeof(dir_buf), "%s/%s", rootfs, k_dirs[i]);
+        if (!mkdir_p(dir_buf)) {
+            return false;
+        }
     }
 
-    /* Copy unmodified FreeBSD /rescue/rescue and create hardlinks for base utilities. */
+    /* Copy unmodified FreeBSD /rescue/rescue and create hardlinks for base & storage tools. */
     char src_rescue[PATH_MAX];
     char dst_rescue[PATH_MAX];
     snprintf(src_rescue, sizeof(src_rescue), "%s/root/rescue/rescue", fb->oracle_dir);
@@ -680,7 +669,7 @@ static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb
         "mkdir",    "rmdir",    "ln",       "chmod",    "stty",     "dd",       "head",
         "tail",     "ps",       "sync",     "halt",     "reboot",   "pwd",      "expr",
         "realpath", "chown",    "df",       "hostname", "date",     "kenv",     "sysctl",
-        "tee",      "chgrp",
+        "tee",      "chgrp",    "mount",    "umount",   "mount_msdosfs", "fsck_ffs",
     };
     for (size_t i = 0; i < sizeof(k_rescue_links) / sizeof(k_rescue_links[0]); i++) {
         char link_dst[PATH_MAX];
@@ -756,6 +745,7 @@ static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb
             "printf '===MB_BEGIN===\\n'\n"
             "/rescue/sh /mb/script 2>&1\n"
             "rc=$?\n"
+            "/rescue/sync\n"
             "printf '===MB_END %d===\\n' \"$rc\"\n"
             "exit 0\n";
         char dst_rc[PATH_MAX];
@@ -765,7 +755,7 @@ static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb
         }
     }
 
-    /* Populate ESP: loader.efi, /boot support files, ModernBSD kernel, /boot/rootfs.tar. */
+    /* Populate ESP: loader.efi, /boot support files, ModernBSD kernel, /boot/loader.conf. */
     char src_efi[PATH_MAX];
     char dst_efi[PATH_MAX];
     char src_boot[PATH_MAX];
@@ -785,26 +775,16 @@ static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb
         return false;
     }
 
-    char tar_dst[PATH_MAX];
-    snprintf(tar_dst, sizeof(tar_dst), "%s/boot/rootfs.tar", esp);
-    char tar_cmd[PATH_MAX * 2 + 128];
-    snprintf(tar_cmd, sizeof(tar_cmd), "tar --format=ustar -cf '%s' -C '%s' .", tar_dst, rootfs);
-    if (run_sh(tar_cmd) != 0) {
-        fprintf(stderr, "error: failed to build ustar rootfs.tar\n");
-        return false;
-    }
-
     char lconf_buf[1024];
     snprintf(lconf_buf, sizeof(lconf_buf),
              "autoboot_delay=\"-1\"\n"
              "beastie_disable=\"YES\"\n"
              "loader_color=\"NO\"\n"
              "boot_serial=\"YES\"\n"
-             "rootfs_load=\"YES\"\n"
-             "rootfs_type=\"mfs_root\"\n"
-             "rootfs_name=\"/boot/rootfs.tar\"\n"
-             "%s",
-             interactive ? "modernbsd.interactive=\"1\"\n" : "");
+             "vfs.root.mountfrom=\"ufs:/dev/gpt/rootfs\"\n"
+             "%s%s",
+             interactive ? "modernbsd.interactive=\"1\"\n" : "",
+             extra_loader_conf != nullptr ? extra_loader_conf : "");
     char lconf[PATH_MAX];
     snprintf(lconf, sizeof(lconf), "%s/boot/loader.conf", esp);
     if (!write_file_all(lconf, lconf_buf, strlen(lconf_buf))) {
@@ -812,17 +792,21 @@ static bool build_modernbsd_userland_esp(mb_isa_t isa, const freebsd_paths_t *fb
     }
 
     char esp_part[PATH_MAX];
+    char ufs_part[PATH_MAX];
     snprintf(esp_part, sizeof(esp_part), "%s/esp.img", work_dir);
-    snprintf(esp_img_out, esp_img_sz, "%s/disk.img", work_dir);
-    char mkfs_cmd[PATH_MAX * 4 + 256];
+    snprintf(ufs_part, sizeof(ufs_part), "%s/ufs.img", work_dir);
+    snprintf(disk_img_out, disk_img_sz, "%s/disk.img", work_dir);
+
+    char mkfs_cmd[PATH_MAX * 6 + 384];
     snprintf(mkfs_cmd, sizeof(mkfs_cmd),
-             "{ '%s/makefs' -t msdos -o fat_type=32,sectors_per_cluster=1 -s 48m '%s' '%s' && "
-             "'%s/mkimg' -s gpt -f raw -p efi/esp:='%s' -o '%s' && rm -f '%s'; } "
-             "> '%s/esp.log' 2>&1",
-             fb->host_tools_dir, esp_part, esp, fb->host_tools_dir, esp_part, esp_img_out,
-             esp_part, work_dir);
+             "{ '%s/makefs' -t msdos -o fat_type=32,sectors_per_cluster=1 -s 36m '%s' '%s' && "
+             "'%s/makefs' -t ffs -o version=2,bsize=32768,fsize=4096 -s 64m '%s' '%s' && "
+             "'%s/mkimg' -s gpt -f raw -p efi/esp:='%s' -p freebsd-ufs/rootfs:='%s' -o '%s' && "
+             "rm -f '%s' '%s'; } > '%s/disk.log' 2>&1",
+             fb->host_tools_dir, esp_part, esp, fb->host_tools_dir, ufs_part, rootfs,
+             fb->host_tools_dir, esp_part, ufs_part, disk_img_out, esp_part, ufs_part, work_dir);
     if (run_sh(mkfs_cmd) != 0) {
-        fprintf(stderr, "error: makefs/mkimg failed building ESP image (see %s/esp.log)\n",
+        fprintf(stderr, "error: makefs/mkimg failed building UFS2 GPT disk (see %s/disk.log)\n",
                 work_dir);
         return false;
     }
@@ -848,15 +832,15 @@ static int run_modernbsd_script(mb_isa_t isa, const char *script_path, char **ou
         return 1;
     }
 
-    char esp_img[PATH_MAX];
-    if (!build_modernbsd_userland_esp(isa, &fb, work, script_path, false, esp_img,
-                                      sizeof(esp_img))) {
+    char disk_img[PATH_MAX];
+    if (!build_modernbsd_userland_disk(isa, &fb, work, script_path, nullptr, false, disk_img,
+                                       sizeof(disk_img))) {
         return 1;
     }
 
     char drive[PATH_MAX + 64];
-    snprintf(drive, sizeof(drive), "read-only=on,file='%s'", esp_img);
-    printf("==> running ModernBSD (%s) on %s\n", isa_name(isa), script_path);
+    snprintf(drive, sizeof(drive), "file='%s'", disk_img);
+    printf("==> running ModernBSD (%s, UFS2 root) on %s\n", isa_name(isa), script_path);
 
     char *serial = nullptr;
     int timeout = (isa == ISA_AMD64) ? 90 : 180;
@@ -1015,7 +999,8 @@ static int interactive_one_isa(mb_isa_t isa) {
     }
 
     char esp_img[PATH_MAX];
-    if (!build_modernbsd_userland_esp(isa, &fb, work, nullptr, true, esp_img, sizeof(esp_img))) {
+    if (!build_modernbsd_userland_disk(isa, &fb, work, nullptr, nullptr, true, esp_img,
+                                       sizeof(esp_img))) {
         return 1;
     }
 
@@ -1056,7 +1041,7 @@ static int interactive_one_isa(mb_isa_t isa) {
              "exec %s %s -smp 4 -m 2G -display none -monitor none -no-reboot -net none "
              "-drive if=pflash,format=raw,readonly=on,file='%s' "
              "-drive if=pflash,format=raw,file='%s' "
-             "-drive if=none,id=disk,format=raw,read-only=on,file='%s' "
+             "-drive if=none,id=disk,format=raw,file='%s' "
              "-device virtio-blk-pci,drive=disk,bootindex=0 "
              "-device virtio-rng-pci -serial stdio 2>'%s'",
              qbin, qmach, code_fd, vars_fd, esp_img, qlog_path);
@@ -1098,6 +1083,8 @@ static int interactive_one_isa(mb_isa_t isa) {
         fprintf(stderr, "interactive (%s): did not see # shell prompt\n", isa_name(isa));
         goto done;
     }
+    struct timespec settle_ts = { .tv_sec = 0, .tv_nsec = 80 * 1000 * 1000 };
+    nanosleep(&settle_ts, nullptr);
 
     /* 2. Type uname -s & arithmetic command. */
     mark = len;
@@ -1159,6 +1146,397 @@ done:
     }
     free(log);
     return ok ? 0 : 1;
+}
+
+static int run_oracle_with_extra_disk(mb_isa_t isa, const freebsd_paths_t *fb, const char *work_dir,
+                                      const char *script_body, const char *extra_disk_path,
+                                      char **out_transcript, int *out_status) {
+    static const char k_runner[] =
+        "#!/rescue/sh\n"
+        "export PATH=/rescue:/sbin:/bin:/usr/sbin:/usr/bin\n"
+        "sysctl -q kern.consmute=1 2>/dev/null || true\n"
+        "printf '===MB_BEGIN===\\n'\n"
+        "/rescue/sh /mb/script 2>&1\n"
+        "rc=$?\n"
+        "printf '===MB_END %d===\\n' \"$rc\"\n"
+        "sysctl -q kern.consmute=0 2>/dev/null || true\n"
+        "exit 0\n";
+    char runner_path[PATH_MAX];
+    snprintf(runner_path, sizeof(runner_path), "%s/run.sh", work_dir);
+    if (!write_file_all(runner_path, k_runner, strlen(k_runner))) {
+        return 1;
+    }
+    char script_path[PATH_MAX];
+    snprintf(script_path, sizeof(script_path), "%s/oracle_check.sh", work_dir);
+    if (!write_file_all(script_path, script_body, strlen(script_body))) {
+        return 1;
+    }
+    char odisk[PATH_MAX];
+    if (!make_oracle_disk(isa, fb, work_dir, runner_path, script_path,
+                          "init_shell=\"/rescue/sh\"\n", "10%", nullptr, odisk, sizeof(odisk))) {
+        return 1;
+    }
+    char drive[PATH_MAX + 64];
+    snprintf(drive, sizeof(drive), "snapshot=on,file='%s'", odisk);
+    char extra_q[PATH_MAX + 128];
+    snprintf(extra_q, sizeof(extra_q),
+             "-drive if=none,id=testdisk,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=testdisk",
+             extra_disk_path);
+
+    char *serial = nullptr;
+    int timeout = (isa == ISA_AMD64) ? 120 : 240;
+    bool ok = run_qemu_until(isa, work_dir, drive, extra_q, "===MB_END ", timeout, &serial);
+    if (!ok || serial == nullptr) {
+        if (serial != nullptr) {
+            fprintf(stderr, "--- oracle %s serial ---\n%s\n", isa_name(isa), serial);
+            free(serial);
+        }
+        return 1;
+    }
+    char *body = nullptr;
+    int st = -1;
+    if (!extract_transcript(serial, &body, &st)) {
+        fprintf(stderr, "error: failed to parse oracle transcript on %s\n%s\n", isa_name(isa),
+                serial);
+        free(serial);
+        return 1;
+    }
+    free(serial);
+    *out_transcript = body;
+    *out_status = st;
+    return 0;
+}
+
+static int run_powercut_phase(mb_isa_t isa, const freebsd_paths_t *fb, const char *work_dir) {
+    char pc_dir[PATH_MAX];
+    snprintf(pc_dir, sizeof(pc_dir), "%s/powercut", work_dir);
+    if (!mkdir_p(pc_dir)) {
+        return 1;
+    }
+    static const char k_pc_script[] =
+        "set -e\n"
+        "mkdir -p /pc\n"
+        "echo 'DURABLE_BATCH_1_OK' > /pc/synced.txt\n"
+        "sync\n"
+        "echo 'MB_PC_SYNCED_1'\n"
+        "i=0\n"
+        "while [ $i -lt 40 ]; do\n"
+        "  echo \"churn-$i\" > /pc/f$i.tmp\n"
+        "  mv /pc/f$i.tmp /pc/f$i.dat\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        "echo 'MB_PC_DONE'\n";
+    char pc_script[PATH_MAX];
+    snprintf(pc_script, sizeof(pc_script), "%s/pc.sh", pc_dir);
+    if (!write_file_all(pc_script, k_pc_script, strlen(k_pc_script))) {
+        return 1;
+    }
+    char disk_img[PATH_MAX];
+    if (!build_modernbsd_userland_disk(isa, fb, pc_dir, pc_script, nullptr, false, disk_img,
+                                       sizeof(disk_img))) {
+        return 1;
+    }
+
+    char code_fd[PATH_MAX];
+    char vars_fd[PATH_MAX];
+    if (!prepare_edk2_flash(isa, pc_dir, code_fd, sizeof(code_fd), vars_fd, sizeof(vars_fd))) {
+        return 1;
+    }
+    char serial_path[PATH_MAX];
+    snprintf(serial_path, sizeof(serial_path), "%s/serial.log", pc_dir);
+    write_file_all(serial_path, "", 0);
+
+    const char *qbin = (isa == ISA_AMD64)
+                           ? "qemu-system-x86_64"
+                           : ((isa == ISA_ARM64) ? "qemu-system-aarch64" : "qemu-system-riscv64");
+    const char *qmach = (isa == ISA_AMD64)
+                            ? "-machine q35 -accel kvm -accel tcg -cpu max"
+                            : ((isa == ISA_ARM64)
+                                   ? "-machine virt,gic-version=3 -cpu neoverse-n1"
+                                   : "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0");
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd),
+             "exec %s %s -smp 4 -m 2G -display none -monitor none -no-reboot -net none "
+             "-drive if=pflash,format=raw,readonly=on,file='%s' "
+             "-drive if=pflash,format=raw,file='%s' "
+             "-drive if=none,id=disk,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=disk,bootindex=0 "
+             "-device virtio-rng-pci -serial file:'%s' 2>/dev/null",
+             qbin, qmach, code_fd, vars_fd, disk_img, serial_path);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", cmd, (char *)nullptr);
+        _exit(127);
+    }
+
+    bool saw_sync = false;
+    time_t start = time(nullptr);
+    int timeout = (isa == ISA_AMD64) ? 90 : 180;
+    while (time(nullptr) - start < timeout) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * 1000 * 1000 };
+        nanosleep(&ts, nullptr);
+        char *buf = nullptr;
+        if (read_file_all(serial_path, &buf, nullptr)) {
+            if (strstr(buf, "MB_PC_SYNCED_1") != nullptr) {
+                saw_sync = true;
+                free(buf);
+                break;
+            }
+            free(buf);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            break;
+        }
+    }
+    if (saw_sync) {
+        unsigned int delay_ms =
+            120U + ((unsigned int)(time(nullptr) * 1103515245U + (unsigned)isa) % 300U);
+        struct timespec kts = { .tv_sec = 0, .tv_nsec = (long)delay_ms * 1000000L };
+        nanosleep(&kts, nullptr);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    if (!saw_sync) {
+        fprintf(stderr, "error: power-cut test on %s never reached MB_PC_SYNCED_1\n", isa_name(isa));
+        return 1;
+    }
+
+    char odir[PATH_MAX];
+    snprintf(odir, sizeof(odir), "%s/oracle_pc", work_dir);
+    if (!mkdir_p(odir)) {
+        return 1;
+    }
+    static const char k_pc_check[] =
+        "set -e\n"
+        "fsck_ffs -p /dev/vtbd1p2\n"
+        "fsck_ffs -f -n /dev/vtbd1p2\n"
+        "mount -t tmpfs tmpfs /tmp\n"
+        "mkdir -p /tmp/mnt\n"
+        "mount -o ro /dev/vtbd1p2 /tmp/mnt\n"
+        "cat /tmp/mnt/pc/synced.txt\n"
+        "umount /tmp/mnt\n"
+        "echo 'POWERCUT_FSCK_OK'\n";
+    char *tx = nullptr;
+    int st = -1;
+    if (run_oracle_with_extra_disk(isa, fb, odir, k_pc_check, disk_img, &tx, &st) != 0 || st != 0 ||
+        strstr(tx, "DURABLE_BATCH_1_OK") == nullptr || strstr(tx, "POWERCUT_FSCK_OK") == nullptr) {
+        fprintf(stderr, "error: stock fsck_ffs failed after power-cut on %s (exit=%d):\n%s\n",
+                isa_name(isa), st, tx != nullptr ? tx : "");
+        free(tx);
+        return 1;
+    }
+    free(tx);
+    printf("disktest (%s): power-cut survival + stock fsck_ffs -p/-f -n PASSED\n", isa_name(isa));
+    return 0;
+}
+
+static int disktest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/qemu/disktest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    /* 1. Forced disk unbind under 4-CPU active I/O load + empty lease ledger check. */
+    char udir[PATH_MAX];
+    snprintf(udir, sizeof(udir), "%s/unbind", work);
+    if (!mkdir_p(udir)) {
+        return 1;
+    }
+    char udisk[PATH_MAX];
+    if (!build_modernbsd_userland_disk(isa, &fb, udir, nullptr, "modernbsd.m3_unbind_test=\"1\"\n",
+                                       false, udisk, sizeof(udisk))) {
+        return 1;
+    }
+    char udrive[PATH_MAX + 64];
+    snprintf(udrive, sizeof(udrive), "file='%s'", udisk);
+    printf("==> disktest (%s): forced disk unbind under 4-CPU active I/O\n", isa_name(isa));
+    char *userial = nullptr;
+    int uto = (isa == ISA_AMD64) ? 60 : 120;
+    if (!run_qemu_until(isa, udir, udrive, nullptr, "MB_M3_UNBIND_OK", uto, &userial)) {
+        if (userial != nullptr) {
+            fprintf(stderr, "--- unbind %s serial ---\n%s\n", isa_name(isa), userial);
+            free(userial);
+        }
+        return 1;
+    }
+    free(userial);
+    printf("disktest (%s): forced disk unbind + empty lease ledger + md0 + rng PASSED\n",
+           isa_name(isa));
+
+    /* 2. Bidirectional UFS2 + msdosfs round-trip with stock FreeBSD fsck_ffs. */
+    char rdir[PATH_MAX];
+    snprintf(rdir, sizeof(rdir), "%s/roundtrip", work);
+    if (!mkdir_p(rdir)) {
+        return 1;
+    }
+    static const char k_mb_write_script[] =
+        "set -e\n"
+        "mkdir -p /rt/sub\n"
+        "echo 'hello from ModernBSD UFS2' > /rt/sub/msg.txt\n"
+        "ln /rt/sub/msg.txt /rt/sub/hard.txt\n"
+        "ln -s sub/msg.txt /rt/sym.txt\n"
+        "echo 'temp' > /rt/old.txt\n"
+        "mv /rt/old.txt /rt/renamed.txt\n"
+        "echo 'gone' > /rt/del.txt\n"
+        "rm /rt/del.txt\n"
+        "dd if=/rescue/rescue of=/rt/big.bin bs=4096 count=120 2>/dev/null\n"
+        "chmod 0755 /rt/renamed.txt\n"
+        "sysctl kern.geom.confxml | grep -q 'vtbd0p2'\n"
+        "mount_msdosfs /dev/vtbd0p1 /mnt\n"
+        "test -f /mnt/boot/loader.conf\n"
+        "echo 'ESP_MSDOS_OK' > /mnt/MBTEST.TXT\n"
+        "umount /mnt\n"
+        "sync\n"
+        "echo 'MB_WRITE_OK'\n"
+        "halt\n";
+    char rt_script[PATH_MAX];
+    snprintf(rt_script, sizeof(rt_script), "%s/write.sh", rdir);
+    if (!write_file_all(rt_script, k_mb_write_script, strlen(k_mb_write_script))) {
+        return 1;
+    }
+    char rdisk[PATH_MAX];
+    if (!build_modernbsd_userland_disk(isa, &fb, rdir, rt_script, nullptr, false, rdisk,
+                                       sizeof(rdisk))) {
+        return 1;
+    }
+    char rdrive[PATH_MAX + 64];
+    snprintf(rdrive, sizeof(rdrive), "file='%s'", rdisk);
+    printf("==> disktest (%s): ModernBSD UFS2 + msdosfs write phase\n", isa_name(isa));
+    char *rserial = nullptr;
+    if (!run_qemu_until(isa, rdir, rdrive, nullptr, "MB_BOOT_OK", (isa == ISA_AMD64) ? 90 : 180,
+                        &rserial) ||
+        strstr(rserial, "MB_WRITE_OK") == nullptr) {
+        if (rserial != nullptr) {
+            fprintf(stderr, "--- roundtrip write %s serial ---\n%s\n", isa_name(isa), rserial);
+            free(rserial);
+        }
+        return 1;
+    }
+    free(rserial);
+
+    char odir[PATH_MAX];
+    snprintf(odir, sizeof(odir), "%s/oracle_rt", work);
+    if (!mkdir_p(odir)) {
+        return 1;
+    }
+    static const char k_oracle_verify[] =
+        "set -e\n"
+        "fsck_ffs -f -n /dev/vtbd1p2\n"
+        "mount -t tmpfs tmpfs /tmp\n"
+        "mkdir -p /tmp/mnt /tmp/mnt_esp\n"
+        "mount /dev/vtbd1p2 /tmp/mnt\n"
+        "cat /tmp/mnt/rt/sub/msg.txt\n"
+        "cat /tmp/mnt/rt/sub/hard.txt\n"
+        "cat /tmp/mnt/rt/sym.txt\n"
+        "cat /tmp/mnt/rt/renamed.txt\n"
+        "test ! -e /tmp/mnt/rt/del.txt\n"
+        "test -s /tmp/mnt/rt/big.bin\n"
+        "echo 'WRITTEN_BY_STOCK_FREEBSD' > /tmp/mnt/from_stock.txt\n"
+        "cat <<'EOF' > /tmp/mnt/mb/script\n"
+        "set -e\n"
+        "cat /from_stock.txt\n"
+        "echo 'MB_READ_STOCK_OK'\n"
+        "halt\n"
+        "EOF\n"
+        "umount /tmp/mnt\n"
+        "tunefs -j enable /dev/vtbd1p2\n"
+        "mount_msdosfs /dev/vtbd1p1 /tmp/mnt_esp\n"
+        "cat /tmp/mnt_esp/MBTEST.TXT\n"
+        "umount /tmp/mnt_esp\n"
+        "echo 'ORACLE_RT_OK'\n";
+    char *otx = nullptr;
+    int ost = -1;
+    printf("==> disktest (%s): stock FreeBSD fsck_ffs -f -n & verify phase\n", isa_name(isa));
+    if (run_oracle_with_extra_disk(isa, &fb, odir, k_oracle_verify, rdisk, &otx, &ost) != 0 ||
+        ost != 0 || strstr(otx, "ORACLE_RT_OK") == nullptr ||
+        strstr(otx, "ESP_MSDOS_OK") == nullptr) {
+        fprintf(stderr, "error: stock FreeBSD round-trip check failed on %s (exit=%d):\n%s\n",
+                isa_name(isa), ost, otx != nullptr ? otx : "");
+        free(otx);
+        return 1;
+    }
+    free(otx);
+
+    char vdir[PATH_MAX];
+    snprintf(vdir, sizeof(vdir), "%s/mb_readback", work);
+    if (!mkdir_p(vdir)) {
+        return 1;
+    }
+    printf("==> disktest (%s): ModernBSD read-back of stock-written UFS2 file\n", isa_name(isa));
+    char *vserial = nullptr;
+    if (!run_qemu_until(isa, vdir, rdrive, nullptr, "MB_READ_STOCK_OK",
+                        (isa == ISA_AMD64) ? 90 : 180, &vserial)) {
+        if (vserial != nullptr) {
+            fprintf(stderr, "--- readback %s serial ---\n%s\n", isa_name(isa), vserial);
+            free(vserial);
+        }
+        return 1;
+    }
+    free(vserial);
+    printf("disktest (%s): bidirectional UFS2 + msdosfs + stock fsck_ffs PASSED\n", isa_name(isa));
+
+    /* 3. Random QEMU power-cut survival + stock fsck_ffs recovery. */
+    printf("==> disktest (%s): random QEMU power-cut survival\n", isa_name(isa));
+    return run_powercut_phase(isa, &fb, work);
+}
+
+int cmd_disktest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> disktest: running libFuzzer (50,000 runs, ASan+UBSan) on format parsers\n");
+    if (!mkdir_p("build/host")) {
+        return 1;
+    }
+    if (run_sh("clang -std=c23 -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined "
+               "-I foundation/include -I foundation/generated -I lib/include "
+               "tests/fuzz/fuzz_parsers.c lib/src/geom.c lib/src/ufs.c lib/src/msdos.c "
+               "-o build/host/fuzz_parsers && "
+               "build/host/fuzz_parsers -runs=50000 -max_len=18000 > build/host/fuzz.log 2>&1") !=
+        0) {
+        fprintf(stderr, "error: libFuzzer failed (see build/host/fuzz.log)\n");
+        return 1;
+    }
+    printf("disktest: libFuzzer 50,000 runs PASSED\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (disktest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (disktest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int cmd_interactive(int argc, char **argv) {

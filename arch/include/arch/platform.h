@@ -26,10 +26,16 @@ enum mb_ipi_kind : uint8_t {
 
 typedef struct {
     uint64_t lapic_va;
+    uint64_t ioapic_va;
     uint64_t gicd_va;
     uint64_t gicr_va;
     uint64_t gicr_size;
+    uint64_t gic_its_va;
+    uint64_t gic_its_pa;
+    uint64_t gic_its_mem_va; /* 256 KiB (order 6) physically contiguous zeroed RAM for ITS/LPIs */
+    uint64_t gic_its_mem_pa;
     uint64_t plic_va;
+    uint32_t bsp_hw_id;
     uint32_t timer_irq;
     bool has_legacy_8259;
 } mb_intc_cfg_t;
@@ -45,6 +51,11 @@ typedef void (*mb_ap_entry_fn_t)(uint32_t cpu_id);
 /* Interrupt controller & IPIs. */
 void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg);
 void arch_intc_init_ap(uint32_t cpu_id);
+void arch_intc_enable_irq(uint32_t irq_num);
+void arch_intc_disable_irq(uint32_t irq_num);
+bool arch_msi_alloc(uint32_t pci_dev_id, uint64_t *MB_NONNULL out_msg_addr,
+                    uint32_t *MB_NONNULL out_msg_data, uint32_t *MB_NONNULL out_irq_token);
+uint32_t arch_pci_intx_irq(uint8_t dev, uint8_t pin);
 uint32_t arch_intc_ack(uint32_t trap_vector);
 void arch_intc_eoi(uint32_t irq_token);
 void arch_ipi_send(uint32_t target_cpu, uint32_t target_hw_id, enum mb_ipi_kind kind);

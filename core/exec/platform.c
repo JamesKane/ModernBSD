@@ -13,7 +13,9 @@
 #include <arch/platform.h>
 #include <arch/trap.h>
 #include <core/debug.h>
+#include <core/epoch.h>
 #include <core/exec.h>
+#include <core/lease.h>
 #include <core/mem.h>
 #include <core/vm.h>
 #include <mb/log.h>
@@ -33,6 +35,88 @@ static atomic_uint_least32_t g_cpu_online[MB_MAX_CPUS];
 static atomic_uint_least32_t g_online_count = 1U;
 static uint8_t g_peer_model = 0U;
 static mb_user_hooks_t g_user_hooks = {};
+
+constexpr size_t MB_MAX_EXT_IRQS = 64U;
+typedef struct {
+    bool active;
+    uint32_t irq_num;
+    mb_irq_handler_fn_t MB_NULLABLE fn;
+    void *MB_NULLABLE ctx;
+} mb_ext_irq_slot_t;
+
+static mb_spinlock_t g_ext_irq_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_TIMERS);
+static mb_ext_irq_slot_t g_ext_irqs[MB_MAX_EXT_IRQS] MB_GUARDED_BY(g_ext_irq_lock);
+
+mb_errno_t mb_ext_irq_register(uint32_t irq_num, mb_irq_handler_fn_t MB_NONNULL fn,
+                               void *MB_NULLABLE ctx) MB_REQUIRES(!&g_ext_irq_lock) {
+    mb_spin_lock(&g_ext_irq_lock);
+    for (size_t i = 0U; i < MB_MAX_EXT_IRQS; i++) {
+        if (!g_ext_irqs[i].active) {
+            g_ext_irqs[i].active = true;
+            g_ext_irqs[i].irq_num = irq_num;
+            g_ext_irqs[i].fn = fn;
+            g_ext_irqs[i].ctx = ctx;
+            mb_spin_unlock(&g_ext_irq_lock);
+            arch_intc_enable_irq(irq_num);
+            return MB_OK;
+        }
+    }
+    mb_spin_unlock(&g_ext_irq_lock);
+    return MB_ENOMEM;
+}
+
+void mb_ext_irq_unregister(uint32_t irq_num, mb_irq_handler_fn_t MB_NONNULL fn,
+                           void *MB_NULLABLE ctx) MB_REQUIRES(!&g_ext_irq_lock) {
+    bool any_left = false;
+    mb_spin_lock(&g_ext_irq_lock);
+    for (size_t i = 0U; i < MB_MAX_EXT_IRQS; i++) {
+        if (g_ext_irqs[i].active && g_ext_irqs[i].irq_num == irq_num) {
+            if (g_ext_irqs[i].fn == fn && g_ext_irqs[i].ctx == ctx) {
+                g_ext_irqs[i].active = false;
+                g_ext_irqs[i].fn = nullptr;
+                g_ext_irqs[i].ctx = nullptr;
+            } else {
+                any_left = true;
+            }
+        }
+    }
+    mb_spin_unlock(&g_ext_irq_lock);
+    if (!any_left) {
+        arch_intc_disable_irq(irq_num);
+    }
+}
+
+bool mb_ext_irq_dispatch(uint32_t irq_num) MB_REQUIRES(!&g_ext_irq_lock) {
+    mb_irq_handler_fn_t fns[8];
+    void *ctxs[8];
+    size_t n = 0U;
+    mb_spin_lock(&g_ext_irq_lock);
+    for (size_t i = 0U; i < MB_MAX_EXT_IRQS && n < 8U; i++) {
+        if (g_ext_irqs[i].active && g_ext_irqs[i].irq_num == irq_num &&
+            g_ext_irqs[i].fn != nullptr) {
+            fns[n] = g_ext_irqs[i].fn;
+            ctxs[n] = g_ext_irqs[i].ctx;
+            n++;
+        }
+    }
+    mb_spin_unlock(&g_ext_irq_lock);
+    bool handled = false;
+    for (size_t i = 0U; i < n; i++) {
+        if (fns[i](ctxs[i])) {
+            handled = true;
+        }
+    }
+    return handled;
+}
+
+bool mb_bus_msi_alloc(uint32_t pci_dev_id, uint64_t *MB_NONNULL out_msg_addr,
+                      uint32_t *MB_NONNULL out_msg_data, uint32_t *MB_NONNULL out_irq_token) {
+    return arch_msi_alloc(pci_dev_id, out_msg_addr, out_msg_data, out_irq_token);
+}
+
+uint32_t mb_bus_pci_intx_irq(uint8_t dev, uint8_t pin) {
+    return arch_pci_intx_irq(dev, pin);
+}
 
 void mb_exec_set_user_hooks(const mb_user_hooks_t *MB_NONNULL hooks) {
     g_user_hooks = *hooks;
@@ -68,7 +152,8 @@ void mb_stop_other_cpus(void) {
     }
 }
 
-static void handle_irq(uint32_t vector, mb_trapframe_t *MB_NONNULL tf) {
+static void handle_irq(uint32_t vector, mb_trapframe_t *MB_NONNULL tf)
+    MB_REQUIRES(!&g_ext_irq_lock) {
     (void)tf;
     uint32_t tok = arch_intc_ack(vector);
     if (tok == MB_IRQ_SPURIOUS) {
@@ -105,6 +190,7 @@ static void handle_irq(uint32_t vector, mb_trapframe_t *MB_NONNULL tf) {
         mb_sched_request_resched(cid);
         return;
     }
+    (void)mb_ext_irq_dispatch(tok);
     arch_intc_eoi(tok);
 }
 
@@ -233,7 +319,10 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
     mb_debug_set_hooks(mb_sched_ps_snapshot, mb_stop_other_cpus);
 
     /* 2. Walk machine graph in start_order[] to map hardware MMIO windows. */
-    mb_intc_cfg_t icfg = { .has_legacy_8259 = g->has_legacy_8259 };
+    mb_intc_cfg_t icfg = {
+        .bsp_hw_id = (uint32_t)g->boot_hw_cpu_id,
+        .has_legacy_8259 = g->has_legacy_8259,
+    };
     mb_timer_cfg_t tcfg = {};
 
     for (uint16_t s = 0U; s < g->start_count; s++) {
@@ -247,6 +336,19 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
                 if (!mb_is_err(mb_kmap_device((mb_paddr_t){ r0->base }, r0->size, MB_MEM_DEVICE,
                                               &va))) {
                     icfg.lapic_va = va.raw;
+                }
+            } else if (b->sub_model == MB_INTC_IOAPIC && r0 != nullptr) {
+                mb_kvaddr_t va = {};
+                if (!mb_is_err(mb_kmap_device((mb_paddr_t){ r0->base }, r0->size, MB_MEM_DEVICE,
+                                              &va))) {
+                    icfg.ioapic_va = va.raw;
+                }
+            } else if (b->sub_model == MB_INTC_PLIC && r0 != nullptr) {
+                uint64_t map_sz = r0->size > 0x400000ULL ? 0x400000ULL : r0->size;
+                mb_kvaddr_t va = {};
+                if (!mb_is_err(mb_kmap_device((mb_paddr_t){ r0->base }, map_sz, MB_MEM_DEVICE,
+                                              &va))) {
+                    icfg.plic_va = va.raw;
                 }
             } else if (b->sub_model == MB_INTC_GICV3_DIST && r0 != nullptr) {
                 mb_kvaddr_t va = {};
@@ -358,6 +460,7 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
     };
     arch_set_trap_handlers(&th);
     mb_vm_init();
+    mb_kern_epoch_init();
 
     arch_intc_init_bsp(&icfg);
     arch_timer_init_bsp(&tcfg);

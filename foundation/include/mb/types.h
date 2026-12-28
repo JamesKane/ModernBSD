@@ -168,7 +168,41 @@ typedef struct MB_CAPABILITY("power") {
     size_t size;
 } mb_live_regs_t;
 
+static inline void mb_live_regs_acquire(const mb_live_regs_t *MB_NONNULL live)
+    MB_ACQUIRE(live) MB_NO_THREAD_SAFETY_ANALYSIS {
+    (void)live;
+}
+
+static inline void mb_live_regs_release(const mb_live_regs_t *MB_NONNULL live)
+    MB_RELEASE(live) MB_NO_THREAD_SAFETY_ANALYSIS {
+    (void)live;
+}
+
 /* Typed register offset descriptors encoding width and read/write direction. */
+typedef struct {
+    uint32_t offset;
+} mb_reg_ro8_t;
+
+typedef struct {
+    uint32_t offset;
+} mb_reg_wo8_t;
+
+typedef struct {
+    uint32_t offset;
+} mb_reg_rw8_t;
+
+typedef struct {
+    uint32_t offset;
+} mb_reg_ro16_t;
+
+typedef struct {
+    uint32_t offset;
+} mb_reg_wo16_t;
+
+typedef struct {
+    uint32_t offset;
+} mb_reg_rw16_t;
+
 typedef struct {
     uint32_t offset;
 } mb_reg_ro32_t;

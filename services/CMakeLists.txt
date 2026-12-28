@@ -4,7 +4,11 @@ mb_c_module(services
   LAYER 5
   PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
   SOURCES
+    fs/ufs.c
+    fs/msdos.c
+    geom/geom.c
     vfs/vnode.c
+    vfs/namecache.c
     vfs/fdtable.c
     vfs/tmpfs.c
     vfs/devfs.c
@@ -14,5 +18,5 @@ mb_c_module(services
     proc/proc.c
     proc/exec.c
     proc/signal.c
-  DEPS foundation arch lib_core machine core
+  DEPS foundation arch lib_core machine core drivers
 )

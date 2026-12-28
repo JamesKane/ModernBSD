@@ -8,6 +8,8 @@
 
 #include <check/checker.h>
 #include <core/mem.h>
+#include <lib/epoch.h>
+#include <lib/lease.h>
 #include <mb/log.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1104,6 +1106,315 @@ static bool run_proc_exit_wait_model(bool bug) {
     return ok;
 }
 
+/* =========================================================================
+ * Model 10: M3 Real lib/src/lease.c mb_gate_t (enter/leave vs close/drain)
+ * ========================================================================= */
+
+static bool g_m10_bug = false;
+
+typedef struct {
+    chk_engine_t *eng;
+    mb_gate_t gate;
+    uint32_t w_in_driver;
+    uint32_t w_freed;
+    uint32_t w_uaf;
+} m10_gate_t;
+
+static uint32_t m10_cpu_id(void *ctx) {
+    m10_gate_t *c = (m10_gate_t *)ctx;
+    return chk_current_cpu(c->eng);
+}
+static uint32_t m10_cpu_count(void *ctx) {
+    (void)ctx;
+    return 3U;
+}
+static void m10_wait_step(void *ctx) {
+    m10_gate_t *c = (m10_gate_t *)ctx;
+    chk_yield(c->eng);
+}
+static void m10_wake_drain(void *ctx) {
+    m10_gate_t *c = (m10_gate_t *)ctx;
+    chk_unblock(c->eng, 2U);
+}
+
+static const mb_lease_world_t g_m10_world = {
+    .cpu_id = m10_cpu_id,
+    .cpu_count = m10_cpu_count,
+    .wait_step = m10_wait_step,
+    .wake_drain = m10_wake_drain,
+};
+
+static void m10_init(chk_engine_t *eng, void *raw) {
+    m10_gate_t *c = (m10_gate_t *)raw;
+    memset(c, 0, sizeof(*c));
+    c->eng = eng;
+    g_active_eng = eng;
+    mb_gate_init(&c->gate, &g_m10_world, c);
+    c->gate.bug_read_entered_first = g_m10_bug;
+    c->w_in_driver = chk_word_alloc(eng, 0ULL);
+    c->w_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m10_caller(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m10_gate_t *c = (m10_gate_t *)raw;
+    if (mb_is_ok(mb_gate_enter(&c->gate))) {
+        chk_word_store(eng, c->w_in_driver, 1ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+        chk_word_store(eng, c->w_in_driver, 0ULL, CHK_MO_SEQ_CST);
+        mb_gate_leave(&c->gate);
+    }
+}
+
+static void m10_bouncer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)eng;
+    (void)aid;
+    m10_gate_t *c = (m10_gate_t *)raw;
+    if (mb_is_ok(mb_gate_enter(&c->gate))) {
+        mb_gate_leave(&c->gate);
+    }
+}
+
+static void m10_drainer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m10_gate_t *c = (m10_gate_t *)raw;
+    if (mb_gate_drain(&c->gate, 32U)) {
+        chk_word_store(eng, c->w_freed, 1ULL, CHK_MO_SEQ_CST);
+        if (chk_word_load(eng, c->w_in_driver, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+}
+
+static void m10_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m10_gate_t *c = (m10_gate_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "lease gate drained and freed state while caller was inside driver");
+}
+
+static bool run_lease_gate_model(bool bug) {
+    g_m10_bug = bug;
+    chk_actor_spec_t actors[3] = {
+        { .name = "caller", .fn = m10_caller, .cpu = 0U, .is_irq = false },
+        { .name = "bouncer", .fn = m10_bouncer, .cpu = 1U, .is_irq = false },
+        { .name = "drainer", .fn = m10_drainer, .cpu = 2U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "lease-gate-ending",
+        .state_size = sizeof(m10_gate_t),
+        .init_fn = m10_init,
+        .invariant_fn = m10_inv,
+        .actors = actors,
+        .actor_count = 3U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 3000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "lease-gate failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    g_active_eng = nullptr;
+    return ok;
+}
+
+/* =========================================================================
+ * Model 11: M3 Real lib/src/epoch.c SMR (reader vs retire + poll)
+ * ========================================================================= */
+
+static bool g_m11_bug = false;
+
+typedef struct {
+    chk_engine_t *eng;
+    mb_epoch_t ep;
+    mb_epoch_node_t node;
+    uint32_t w_published;
+    uint32_t w_freed;
+    uint32_t w_uaf;
+} m11_epoch_t;
+
+static m11_epoch_t *g_m11_ctx = nullptr;
+
+static uint32_t m11_cpu_id(void *ctx) {
+    m11_epoch_t *c = (m11_epoch_t *)ctx;
+    return chk_current_cpu(c->eng);
+}
+static uint32_t m11_cpu_count(void *ctx) {
+    (void)ctx;
+    return 2U;
+}
+static void m11_noop(void *ctx) {
+    (void)ctx;
+}
+static void m11_free_cb(mb_epoch_node_t *MB_NONNULL n) {
+    (void)n;
+    if (g_m11_ctx != nullptr) {
+        chk_word_store(g_m11_ctx->eng, g_m11_ctx->w_freed, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static const mb_epoch_world_t g_m11_world = {
+    .cpu_id = m11_cpu_id,
+    .cpu_count = m11_cpu_count,
+    .pin = m11_noop,
+    .unpin = m11_noop,
+};
+
+static void m11_init(chk_engine_t *eng, void *raw) {
+    m11_epoch_t *c = (m11_epoch_t *)raw;
+    memset(c, 0, sizeof(*c));
+    c->eng = eng;
+    g_active_eng = eng;
+    g_m11_ctx = c;
+    mb_epoch_init(&c->ep, &g_m11_world, c);
+    c->ep.bug_reclaim_inclusive = g_m11_bug;
+    c->w_published = chk_word_alloc(eng, 1ULL);
+    c->w_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m11_reader(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m11_epoch_t *c = (m11_epoch_t *)raw;
+    mb_epoch_enter(&c->ep);
+    uint64_t seen = chk_word_load(eng, c->w_published, CHK_MO_ACQUIRE);
+    chk_yield(eng);
+    if (seen != 0ULL) {
+        if (chk_word_load(eng, c->w_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+    mb_epoch_exit(&c->ep);
+}
+
+static void m11_writer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m11_epoch_t *c = (m11_epoch_t *)raw;
+    /* Unlink visible before epoch advance (seq_cst fence in mb_epoch_retire). */
+    chk_word_store(eng, c->w_published, 0ULL, CHK_MO_SEQ_CST);
+    mb_epoch_retire(&c->ep, &c->node, m11_free_cb);
+    chk_yield(eng);
+    (void)mb_epoch_poll(&c->ep);
+}
+
+static void m11_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m11_epoch_t *c = (m11_epoch_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "epoch SMR freed object while reader still in critical section");
+}
+
+static bool run_epoch_smr_model(bool bug) {
+    g_m11_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "reader", .fn = m11_reader, .cpu = 0U, .is_irq = false },
+        { .name = "writer", .fn = m11_writer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "epoch-smr",
+        .state_size = sizeof(m11_epoch_t),
+        .init_fn = m11_init,
+        .invariant_fn = m11_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    bool ok = chk_run(&cfg, &rep);
+    if (!ok && !bug) {
+        fprintf(stderr, "epoch-smr failure: %s (runs=%llu steps=%u)\n", rep.failure_msg,
+                (unsigned long long)rep.runs_explored, rep.trace_len);
+    }
+    g_active_eng = nullptr;
+    g_m11_ctx = nullptr;
+    return ok;
+}
+
+/* =========================================================================
+ * Model 12: M3 DMA Settle Order (Step 5/6 isolate+settle before Step 7 fail)
+ * ========================================================================= */
+
+static bool g_m12_bug = false;
+
+typedef struct {
+    uint32_t w_isolated;
+    uint32_t w_buf_reused;
+    uint32_t w_dma_corrupt;
+} m12_dma_t;
+
+static void m12_init(chk_engine_t *eng, void *raw) {
+    m12_dma_t *c = (m12_dma_t *)raw;
+    c->w_isolated = chk_word_alloc(eng, 0ULL);
+    c->w_buf_reused = chk_word_alloc(eng, 0ULL);
+    c->w_dma_corrupt = chk_word_alloc(eng, 0ULL);
+}
+
+static void m12_teardown(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m12_dma_t *c = (m12_dma_t *)raw;
+    if (g_m12_bug) {
+        /* BUG: fail request (returning buffer to caller) BEFORE isolating DMA! */
+        chk_word_store(eng, c->w_buf_reused, 1ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_isolated, 1ULL, CHK_MO_SEQ_CST);
+    } else {
+        /* CLEAN: Step 5/6 isolate & settle DMA strictly BEFORE Step 7 fails request. */
+        chk_word_store(eng, c->w_isolated, 1ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_buf_reused, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m12_rogue_device(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m12_dma_t *c = (m12_dma_t *)raw;
+    if (chk_word_load(eng, c->w_buf_reused, CHK_MO_SEQ_CST) != 0ULL) {
+        if (chk_word_load(eng, c->w_isolated, CHK_MO_SEQ_CST) == 0ULL) {
+            chk_word_store(eng, c->w_dma_corrupt, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+}
+
+static void m12_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m12_dma_t *c = (m12_dma_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_dma_corrupt) == 0ULL,
+               "rogue DMA wrote into caller-reused buffer before hardware isolation");
+}
+
+static bool run_dma_settle_model(bool bug) {
+    g_m12_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "teardown", .fn = m12_teardown, .cpu = 0U, .is_irq = false },
+        { .name = "device-dma", .fn = m12_rogue_device, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "dma-settle-order",
+        .state_size = sizeof(m12_dma_t),
+        .init_fn = m12_init,
+        .invariant_fn = m12_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = false,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -1144,6 +1455,18 @@ int main(void) {
     must(run_proc_exit_wait_model(false), "clean proc exit/wait must pass");
     must(!run_proc_exit_wait_model(true), "planted bug: wake before ZOMBIE must be caught");
 
-    printf("test_models: 9 kernel models passed, 12/12 planted bugs caught by check/\n");
+    /* 10. M3 Real lib/src/lease.c mb_gate_t enter/leave vs close/drain */
+    must(run_lease_gate_model(false), "clean lease gate drain must pass");
+    must(!run_lease_gate_model(true), "planted bug: read entered before left must be caught");
+
+    /* 11. M3 Real lib/src/epoch.c SMR under weak memory */
+    must(run_epoch_smr_model(false), "clean epoch SMR must pass");
+    must(!run_epoch_smr_model(true), "planted bug: inclusive epoch reclaim must be caught");
+
+    /* 12. M3 DMA isolation/settle before request fail ordering */
+    must(run_dma_settle_model(false), "clean DMA settle order must pass");
+    must(!run_dma_settle_model(true), "planted bug: fail before isolate must be caught");
+
+    printf("test_models: 12 kernel models passed, 15/15 planted bugs caught by check/\n");
     return 0;
 }

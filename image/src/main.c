@@ -17,7 +17,12 @@
 #include <contract/syscall.h>
 #include <core/debug.h>
 #include <core/exec.h>
+#include <core/lease.h>
 #include <core/mem.h>
+#include <drivers/pci.h>
+#include <drivers/rng.h>
+#include <services/fs.h>
+#include <services/geom.h>
 #include <services/proc.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -565,26 +570,182 @@ static void run_m1_smp_tests(void) {
 
 static mb_boot_info_t g_boot_info;
 
-static void boot_userland_from_mfs_root(const mb_boot_info_t *MB_NONNULL info) {
+static void init_pci_and_geom(void) {
+    mb_geom_init();
+    const mb_block_t *pci_blk = mb_graph_find_first(&g_machine_graph, MB_BLK_PCI_HOST, 0U);
+    if (pci_blk != nullptr) {
+        const mb_reg_range_t *r0 = mb_graph_block_range(&g_machine_graph, pci_blk, 0U);
+        if (r0 != nullptr) {
+            mb_errno_t perr = mb_pci_init((mb_paddr_t){ r0->base }, r0->size);
+            if (mb_is_err(perr)) {
+                mb_logf("  pci: init failed (%s)\n", mb_errno_name(perr));
+            }
+        }
+    }
+}
+
+/* M3 4-CPU forced disk unbind under active I/O load test. */
+static atomic_uint_least32_t g_unbind_io_started = 0U;
+static atomic_uint_least32_t g_unbind_io_enxio = 0U;
+static atomic_uint_least32_t g_unbind_stop = 0U;
+
+static void unbind_io_worker(void *MB_NULLABLE arg) {
+    mb_geom_provider_t *gp = (mb_geom_provider_t *)arg;
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+    uint8_t *buf = (uint8_t *)mb_kmalloc(4096U, 64U);
+    if (buf != nullptr) {
+        for (uint32_t i = 0U; i < 400U; i++) {
+            mb_errno_t err = mb_geom_io(gp, MB_BIO_READ, (uint64_t)(i & 15U) * 4096ULL, buf, 4096U,
+                                        &can_sleep);
+            if (mb_is_ok(err)) {
+                atomic_fetch_add_explicit(&g_unbind_io_started, 1U, memory_order_acq_rel);
+            } else {
+                atomic_fetch_add_explicit(&g_unbind_io_enxio, 1U, memory_order_acq_rel);
+                if (atomic_load_explicit(&g_unbind_stop, memory_order_acquire) != 0U) {
+                    break;
+                }
+            }
+        }
+        mb_kfree(buf, 4096U, 64U);
+    }
+    mb_sleepable_release(&can_sleep);
+}
+
+static void run_m3_unbind_test(void) {
     mb_tty_init();
     mb_vfs_init();
-    mb_syscall_init(info);
-
-    mb_mount_t *root_mnt = nullptr;
-    if (mb_is_err(mb_tmpfs_mount(nullptr, "/", &root_mnt)) || root_mnt == nullptr) {
-        mb_platform_panic("tmpfs root mount failed");
-    }
-    mb_vfs_set_root(root_mnt);
+    init_pci_and_geom();
 
     mb_sleepable_t can_sleep = {};
     mb_sleepable_acquire(&can_sleep);
 
-    mb_span_t tar = mb_mem_mfs_root_span(info);
-    mb_logf("  rootfs: unpacking mfs_root (%zu bytes) into tmpfs...\n", tar.len);
-    mb_errno_t err = mb_tmpfs_unpack_tar(root_mnt, tar, &can_sleep);
-    if (mb_is_err(err)) {
-        mb_logf("  rootfs: unpack failed (%s)\n", mb_errno_name(err));
-        mb_platform_panic("mfs_root tar unpack failed");
+    /* 1. Test md0 memory disk create, write, read, and orphan cleanup. */
+    mb_geom_provider_t *md0 = nullptr;
+    if (mb_is_err(mb_geom_md_create("md0", 65536U, &md0)) || md0 == nullptr) {
+        mb_platform_panic("md0 create failed");
+    }
+    uint8_t pat[512];
+    uint8_t rdb[512];
+    memset(pat, 0x5a, sizeof(pat));
+    memset(rdb, 0, sizeof(rdb));
+    if (mb_is_err(mb_geom_io(md0, MB_BIO_WRITE, 512ULL, pat, sizeof(pat), &can_sleep)) ||
+        mb_is_err(mb_geom_io(md0, MB_BIO_READ, 512ULL, rdb, sizeof(rdb), &can_sleep)) ||
+        memcmp(pat, rdb, sizeof(pat)) != 0) {
+        mb_platform_panic("md0 read/write mismatch");
+    }
+    mb_geom_orphan(md0);
+    if (mb_geom_find("md0") != nullptr) {
+        mb_platform_panic("md0 not removed after orphan");
+    }
+
+    /* 2. Test virtio-rng entropy read if attached. */
+    if (mb_rng_is_ready()) {
+        uint8_t ent[32] = {};
+        if (mb_is_err(mb_rng_fill(ent, sizeof(ent), &can_sleep))) {
+            mb_platform_panic("virtio-rng fill failed");
+        }
+    }
+
+    /* 3. Verify GPT tasting & msdosfs mount on ESP (vtbd0p1). */
+    mb_geom_provider_t *esp = mb_geom_find("vtbd0p1");
+    if (esp != nullptr) {
+        mb_mount_t *esp_mnt = nullptr;
+        if (mb_is_ok(mb_msdos_mount(esp, nullptr, "/esp", true, &esp_mnt)) && esp_mnt != nullptr) {
+            mb_vnode_t *boot_dir = nullptr;
+            if (mb_is_ok(mb_vfs_lookup_at(esp_mnt->root, "boot", true, &boot_dir)) &&
+                boot_dir != nullptr) {
+                mb_vnode_release(boot_dir);
+            }
+            (void)esp_mnt->unmount(esp_mnt, true, &can_sleep);
+            mb_vnode_release(esp_mnt->root);
+            mb_kfree(esp_mnt, sizeof(mb_mount_t), alignof(mb_mount_t));
+        }
+    }
+
+    /* 4. Hammer vtbd0 from 4 concurrent threads and force-unbind mid-I/O! */
+    mb_geom_provider_t *vtbd0 = mb_geom_find("vtbd0");
+    if (vtbd0 == nullptr) {
+        mb_platform_panic("m3 unbind test: vtbd0 not found");
+    }
+
+    mb_thread_t *workers[4] = {};
+    for (uint32_t i = 0U; i < 4U; i++) {
+        if (mb_is_err(mb_thread_spawn("blkio", unbind_io_worker, vtbd0, MB_PRIO_NORMAL, i,
+                                      &workers[i]))) {
+            mb_platform_panic("spawn unbind_io_worker failed");
+        }
+    }
+    /* Wait until real I/Os are actively completing on vtbd0. */
+    while (atomic_load_explicit(&g_unbind_io_started, memory_order_acquire) < 8U) {
+        mb_sleep_ms(2U, &can_sleep);
+    }
+
+    atomic_store_explicit(&g_unbind_stop, 1U, memory_order_release);
+    uint32_t ledger_rem = 999U;
+    mb_errno_t uerr = mb_pci_force_unbind_blk(0U, &ledger_rem);
+    if (mb_is_err(uerr) || ledger_rem != 0U) {
+        mb_logf("m3 unbind FAILED: err=%s ledger_rem=%u\n", mb_errno_name(uerr),
+                (unsigned int)ledger_rem);
+        mb_platform_panic("forced disk unbind did not empty lease ledger");
+    }
+
+    for (uint32_t i = 0U; i < 4U; i++) {
+        mb_thread_join(workers[i], &can_sleep);
+    }
+    if (mb_geom_find("vtbd0") != nullptr || mb_geom_find("vtbd0p2") != nullptr) {
+        mb_platform_panic("GEOM providers survived forced disk unbind");
+    }
+
+    mb_logf("  m3-unbind: io_ok=%u io_enxio=%u ledger_rem=%u geom_orphaned=OK md0=OK rng=%s\n",
+            (unsigned int)atomic_load_explicit(&g_unbind_io_started, memory_order_acquire),
+            (unsigned int)atomic_load_explicit(&g_unbind_io_enxio, memory_order_acquire),
+            (unsigned int)ledger_rem, mb_rng_is_ready() ? "OK" : "none");
+    mb_logf("MB_M3_UNBIND_OK\n");
+    mb_sleepable_release(&can_sleep);
+    mb_stop_other_cpus();
+    arch_halt_forever();
+}
+
+static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_NULLABLE root_from) {
+    mb_tty_init();
+    mb_vfs_init();
+    init_pci_and_geom();
+    mb_syscall_init(info);
+
+    mb_sleepable_t can_sleep = {};
+    mb_sleepable_acquire(&can_sleep);
+
+    mb_mount_t *root_mnt = nullptr;
+    if (root_from != nullptr && strncmp(root_from, "ufs:", 4U) == 0) {
+        const char *dev_spec = root_from + 4;
+        mb_geom_provider_t *gp = mb_geom_find(dev_spec);
+        if (gp == nullptr) {
+            gp = mb_geom_find_by_kind(MB_PKIND_FREEBSD_UFS);
+        }
+        if (gp == nullptr) {
+            mb_logf("  rootfs: UFS provider '%s' not found\n", dev_spec);
+            mb_platform_panic("UFS root device not found");
+        }
+        mb_errno_t uerr = mb_ufs_mount(gp, nullptr, "/", false, &root_mnt);
+        if (mb_is_err(uerr) || root_mnt == nullptr) {
+            mb_logf("  rootfs: UFS mount failed (%s)\n", mb_errno_name(uerr));
+            mb_platform_panic("UFS root mount failed");
+        }
+        mb_vfs_set_root(root_mnt);
+    } else {
+        if (mb_is_err(mb_tmpfs_mount(nullptr, "/", &root_mnt)) || root_mnt == nullptr) {
+            mb_platform_panic("tmpfs root mount failed");
+        }
+        mb_vfs_set_root(root_mnt);
+
+        mb_span_t tar = mb_mem_mfs_root_span(info);
+        mb_logf("  rootfs: unpacking mfs_root (%zu bytes) into tmpfs...\n", tar.len);
+        mb_errno_t err = mb_tmpfs_unpack_tar(root_mnt, tar, &can_sleep);
+        if (mb_is_err(err)) {
+            mb_logf("  rootfs: unpack failed (%s)\n", mb_errno_name(err));
+            mb_platform_panic("mfs_root tar unpack failed");
+        }
     }
 
     /* Ensure /dev exists and mount devfs there. */
@@ -627,7 +788,8 @@ static void boot_userland_from_mfs_root(const mb_boot_info_t *MB_NONNULL info) {
     };
 
     mb_logf("  userland: launching PID 1 (%s%s)\n", init_path, single_user ? " -s" : "");
-    err = mb_proc_spawn_init(init_path, single_user ? argv_single : argv_multi, envp, nullptr);
+    mb_errno_t err =
+        mb_proc_spawn_init(init_path, single_user ? argv_single : argv_multi, envp, nullptr);
     mb_sleepable_release(&can_sleep);
     if (mb_is_err(err)) {
         mb_logf("  userland: spawn_init failed (%s)\n", mb_errno_name(err));
@@ -654,14 +816,27 @@ static void boot_userland_from_mfs_root(const mb_boot_info_t *MB_NONNULL info) {
     run_arch_core_self_tests();
     run_memory_and_machine_tests(&g_boot_info);
 
-    if (g_boot_info.has_mfs_root) {
+    const char *unbind_env = arch_boot_kenv_find(&g_boot_info, "modernbsd.m3_unbind_test");
+    const char *root_from = arch_boot_kenv_find(&g_boot_info, "vfs.root.mountfrom");
+
+    if (unbind_env != nullptr && unbind_env[0] == '1') {
         if (mb_is_err(mb_exec_init(&g_machine_graph))) {
             mb_platform_panic("mb_exec_init failed");
         }
         if (mb_is_err(mb_smp_start_all(&g_machine_graph))) {
             mb_platform_panic("mb_smp_start_all failed");
         }
-        boot_userland_from_mfs_root(&g_boot_info);
+        run_m3_unbind_test();
+    }
+
+    if (g_boot_info.has_mfs_root || root_from != nullptr) {
+        if (mb_is_err(mb_exec_init(&g_machine_graph))) {
+            mb_platform_panic("mb_exec_init failed");
+        }
+        if (mb_is_err(mb_smp_start_all(&g_machine_graph))) {
+            mb_platform_panic("mb_smp_start_all failed");
+        }
+        boot_userland(&g_boot_info, root_from);
     }
 
     run_m1_smp_tests();

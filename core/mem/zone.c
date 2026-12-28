@@ -480,10 +480,19 @@ static mb_zone_t *MB_NULLABLE pick_kmalloc_zone(size_t size, size_t align) {
 
 void *MB_NULLABLE mb_kmalloc(size_t size, size_t align) {
     mb_zone_t *z = pick_kmalloc_zone(size, align);
-    if (z == nullptr) {
+    if (z != nullptr) {
+        return mb_zone_alloc(z);
+    }
+    size_t need = size > align ? size : align;
+    if (need == 0U || need > (4096U << MB_BUDDY_MAX_ORDER)) {
         return nullptr;
     }
-    return mb_zone_alloc(z);
+    size_t pages = (need + 4095U) >> 12;
+    void *p = kz_alloc_pages(nullptr, pages);
+    if (p != nullptr) {
+        memset(p, 0, pages * 4096U);
+    }
+    return p;
 }
 
 void mb_kfree(void *MB_NULLABLE ptr, size_t size, size_t align) {
@@ -491,10 +500,16 @@ void mb_kfree(void *MB_NULLABLE ptr, size_t size, size_t align) {
         return;
     }
     mb_zone_t *z = pick_kmalloc_zone(size, align);
-    if (z == nullptr) {
+    if (z != nullptr) {
+        mb_zone_free(z, ptr);
+        return;
+    }
+    size_t need = size > align ? size : align;
+    if (need == 0U || need > (4096U << MB_BUDDY_MAX_ORDER)) {
         mb_platform_panic("mb_kfree: invalid size/align");
     }
-    mb_zone_free(z, ptr);
+    size_t pages = (need + 4095U) >> 12;
+    kz_free_pages(nullptr, ptr, pages);
 }
 
 #endif /* MB_KERNEL */

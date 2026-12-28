@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-27.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M3 (Disks and files). M2 (First program) completed on 2026-12-27: unmodified FreeBSD `/rescue/init`, `/rescue/sh`, and dynamic ELF binaries (`/libexec/ld-elf.so.1`, `/usr/bin/uname`, `/usr/bin/grep`) execute scripts (`tests/oracle/shell.sh`, `tests/oracle/diff_calls.sh`) with byte-for-byte oracle parity and automated interactive typed TTY sessions (`./mb interactive` with backspace editing and `Ctrl-C` `SIGINT`) on 4 CPUs across all three ISAs (`amd64`, `arm64`, `riscv64`); `check/` stateless model checker verifies 9 kernel concurrency models and catches 12/12 planted bugs; zero raw-boundary lines in `lib/`, `machine/`, `services/`, and `contract/syscall/`.**
+**Now: M4 (Multi-user). M3 (Disks and files) completed on 2026-12-27: zero-raw drivers (`drivers/`: PCIe ECAM, Virtio 1.0 modern PCI with MSI-X + INTx fallback, `virtio-blk`, `virtio-rng`) operate under L3 leases (`mb_gate_t`, ledger, 10-step ending) and L3 DMA (`mb_dma_map_t`, bounce buffers, quarantine), feeding GEOM (`DISK`/`PART`/`LABEL`/`MD`, GPT+MBR tasting, `kern.geom.confxml`), L3 unified page cache & epoch-reclaimed name cache, crash-consistent FreeBSD 16 UFS2 (CRC32C check-hashes, exact fragment accounting, ordered writes with `FLUSH` barriers, SU+J inspection), and `msdosfs`. Across `amd64`, `arm64`, and `riscv64` on 4 CPUs, ModernBSD boots directly from GPT + UFS2 root (`vfs.root.mountfrom="ufs:..."`), matches stock FreeBSD 16.0-CURRENT byte-for-byte on `shell.sh`/`diff_calls.sh` and interactive TTY sessions, passes bidirectional UFS2 + SU+J + `msdosfs` + stock `fsck_ffs -f -n` round-trips and random QEMU power-cut recovery, drains the lease ledger to 0 grants on forced `vtbd0` unbind under 4-CPU active I/O, verifies 12 `check/` concurrency models (15/15 planted bugs caught), and passes 50,000 `libFuzzer` + ASan/UBSan runs over GPT/MBR, UFS2, and FAT parsers.**
 
 ## How to read this
 
@@ -75,11 +75,11 @@ flowchart LR
 
 ## Decisions due
 
-D1–D5, D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
+D1–D5, D6 (first half: UFS2 first), D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
 
 | Before | Settle | Reason |
 |---|---|---|
-| M3 starts | D6 first half (UFS first) | Second half (ZFS approach) settled in Z0 |
+| Z1 starts | D6 second half (ZFS approach) | Decided after Z0 format/cost study |
 | M6 starts | D7 (native C23 AML vs ACPICA), D12 (performance bar) | First real ACPI bytecode and hardware benchmarks |
 | G1 starts | D14 (native DRM & GPU drivers) | Shapes L5 accel and L4 graphics |
 | G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
@@ -134,17 +134,17 @@ D1–D5, D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
 
 **Goal.** First zero-raw drivers under leases and a crash-consistent UFS2 root filesystem.
 
-| Work | LLD first? |
-|---|---|
-| Leases, `mb_gate_t`, ledger, ten-step ending (built and model-checked before first driver) | ✎ **`leases`** (I, C) |
-| Device memory views, `mb_dma_map_t`, bounce buffers, quarantine | ✎ **`device-memory`** (I, D) |
-| PCI, MSI/MSI-X, virtio-blk, virtio-rng | — |
-| Storage graph (GEOM): tasting, GPT/MBR, labels, `md`, orphan/spoil | ✎ **`storage-graph`** (I, C) |
-| Page cache, read-ahead, write-back, `fsync`, page daemon shrinkers | ✎ **`page-cache`** (C, D) |
-| Epoch/SMR lock-free reclamation and name cache | ✎ **`reclamation`** (I, C) |
-| UFS2 (format in `lib/fs-ufs`, soft updates + journal) and `msdosfs` | ✎ **`ufs`** (D, P) |
+| Work | LLD first? | Status |
+|---|---|---|
+| Leases, `mb_gate_t`, ledger, ten-step ending (built and model-checked before first driver) | ✎ [**`leases`**](lld/leases.md) (I, C) | **Done (2026-12-27)** |
+| Device memory views, `mb_dma_map_t`, bounce buffers, quarantine | ✎ [**`device-memory`**](lld/device-memory.md) (I, D) | **Done (2026-12-27)** |
+| PCI, MSI/MSI-X + INTx fallback, `virtio-blk`, `virtio-rng` | — | **Done (2026-12-27)** |
+| Storage graph (GEOM): tasting, GPT/MBR, labels, `md`, orphan/spoil, `kern.geom.confxml` | ✎ [**`storage-graph`**](lld/storage-graph.md) (I, C) | **Done (2026-12-27)** |
+| Page cache, read-ahead, write-back, `fsync`, page daemon shrinkers | ✎ [**`page-cache`**](lld/page-cache.md) (C, D) | **Done (2026-12-27)** |
+| Epoch/SMR lock-free reclamation and name cache | ✎ [**`reclamation`**](lld/reclamation.md) (I, C) | **Done (2026-12-27)** |
+| UFS2 (format in `lib/ufs`, ordered metadata + CRC32C check-hashes + exact frags + SU+J) and `msdosfs` | ✎ [**`ufs`**](lld/ufs.md) (D, P) | **Done (2026-12-27)** |
 
-**Exit test.** Root on UFS2 over virtio-blk on 3 ISAs; bidirectional disk round-trips with stock pass `fsck_ffs` including after random QEMU power cuts; forced disk unbind under load empties the lease ledger; format parsers survive `libFuzzer`.
+**Exit test.** *Passed on 2026-12-27:* `./mb check` (zero raw-boundary lines in `lib/`, `machine/`, `drivers/`, `services/`, `contract/syscall/`), `./mb test` (8/8 host ASan/UBSan suites including 12 `check/` models catching 15/15 planted bugs), `./mb boot`, `./mb compare tests/oracle/shell.sh`, `./mb compare tests/oracle/diff_calls.sh`, `./mb interactive` (all running off GPT+UFS2 root on `virtio-blk` across `amd64`, `arm64`, `riscv64`), and `./mb disktest` on all 3 ISAs (50,000 `libFuzzer` + ASan/UBSan parser runs; 4-CPU forced `vtbd0` unbind under active I/O emptying the lease ledger + `md0` + `virtio-rng`; bidirectional UFS2 + SU+J + `msdosfs` + stock FreeBSD `fsck_ffs -f -n` round-trip; random QEMU power-cut survival passing stock `fsck_ffs -p` and `fsck_ffs -f -n`).
 
 ## M4: Multi-user
 

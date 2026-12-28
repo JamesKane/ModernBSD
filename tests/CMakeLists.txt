@@ -118,6 +118,8 @@ add_executable(test_models
   test_models.c
   "${PROJECT_SOURCE_DIR}/core/mem/shootdown.c"
   "${PROJECT_SOURCE_DIR}/core/mem/zone.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/lease.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/epoch.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
@@ -128,6 +130,7 @@ target_include_directories(test_models PRIVATE
   "${PROJECT_SOURCE_DIR}/arch/include"
   "${PROJECT_SOURCE_DIR}/machine/include"
   "${PROJECT_SOURCE_DIR}/core/include"
+  "${PROJECT_SOURCE_DIR}/lib/include"
   "${PROJECT_SOURCE_DIR}/check/include"
 )
 target_compile_definitions(test_models PRIVATE MB_DEBUG=1)
@@ -144,6 +147,12 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/archive.c"
   "${PROJECT_SOURCE_DIR}/lib/src/elf.c"
   "${PROJECT_SOURCE_DIR}/lib/src/signals.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/lease.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/epoch.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/geom.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/ufs.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/msdos.c"
+  "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE
   "${PROJECT_SOURCE_DIR}/foundation/include"
@@ -153,6 +162,7 @@ target_include_directories(test_lib PRIVATE
 target_compile_options(test_lib PRIVATE
   -std=c23 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef
   -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes
+  -Wthread-safety -Wthread-safety-negative
   -Wnullability-completeness -fsanitize=address,undefined
 )
 target_link_options(test_lib PRIVATE -fsanitize=address,undefined)

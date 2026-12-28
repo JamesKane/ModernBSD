@@ -707,7 +707,9 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
         return true;
 
     case SYS_reboot:
+        mb_vfs_shutdown_clean(ctx);
         mb_logf("MB_BOOT_OK\n");
+        mb_stop_other_cpus();
         arch_halt_forever();
 
     default:

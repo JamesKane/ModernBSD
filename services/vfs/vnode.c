@@ -33,6 +33,114 @@ void mb_vfs_register_mount(mb_vnode_t *MB_NONNULL covered, mb_mount_t *MB_NONNUL
             .child_mnt = mnt,
         };
     }
+    mb_nc_purge_vnode(covered);
+}
+
+void mb_vfs_unregister_mount(mb_mount_t *MB_NONNULL mnt) {
+    if (mnt->covered != nullptr && mnt->covered->mounted_here == mnt) {
+        mnt->covered->mounted_here = nullptr;
+    }
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        if (g_mount_edges[i].child_mnt == mnt) {
+            g_mount_edges[i] = g_mount_edges[g_mount_edge_count - 1U];
+            g_mount_edge_count--;
+            break;
+        }
+    }
+    mb_nc_purge_mount(mnt);
+}
+
+void mb_vfs_sync_all(mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    if (g_root_mount != nullptr && g_root_mount->sync != nullptr) {
+        (void)g_root_mount->sync(g_root_mount, ctx);
+    }
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        mb_mount_t *m = g_mount_edges[i].child_mnt;
+        if (m != nullptr && m->sync != nullptr) {
+            (void)m->sync(m, ctx);
+        }
+    }
+}
+
+void mb_vfs_shutdown_clean(mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    mb_vfs_sync_all(ctx);
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        mb_mount_t *m = g_mount_edges[i].child_mnt;
+        if (m != nullptr && m->unmount != nullptr) {
+            (void)m->unmount(m, true, ctx);
+        }
+    }
+    if (g_root_mount != nullptr && g_root_mount->unmount != nullptr) {
+        (void)g_root_mount->unmount(g_root_mount, true, ctx);
+    }
+}
+
+static bool parse_fsid_arg(const char *MB_NONNULL s, uint64_t *MB_NONNULL out_fsid) {
+    if (strncmp(s, "FSID:", 5U) != 0) {
+        return false;
+    }
+    const char *p = s + 5U;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    uint64_t val = 0ULL;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10ULL + (uint64_t)(*p - '0');
+        p++;
+    }
+    *out_fsid = val;
+    return true;
+}
+
+mb_errno_t mb_vfs_unmount(const char *MB_NONNULL mountpoint, bool force,
+                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    uint64_t target_fsid = 0ULL;
+    bool by_fsid = parse_fsid_arg(mountpoint, &target_fsid);
+
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        mb_mount_t *m = g_mount_edges[i].child_mnt;
+        if (m == nullptr) {
+            continue;
+        }
+        bool match = by_fsid ? (m->fsid == target_fsid) : (strcmp(m->mountpoint, mountpoint) == 0);
+        if (match) {
+            if (m->sync != nullptr) {
+                (void)m->sync(m, ctx);
+            }
+            mb_vfs_unregister_mount(m);
+            mb_errno_t err = (m->unmount != nullptr) ? m->unmount(m, force, ctx) : MB_OK;
+            if (m->root != nullptr) {
+                mb_vnode_release(m->root);
+                m->root = nullptr;
+            }
+            if (m->covered != nullptr) {
+                mb_vnode_release(m->covered);
+                m->covered = nullptr;
+            }
+            mb_kfree(m, sizeof(mb_mount_t), alignof(mb_mount_t));
+            return err;
+        }
+    }
+    return MB_EINVAL;
+}
+
+size_t mb_vfs_list_mounts(mb_mount_t *MB_NULLABLE *MB_NONNULL out, size_t max_out) {
+    size_t n = 0U;
+    if (g_root_mount != nullptr) {
+        if (n < max_out) {
+            out[n] = g_root_mount;
+        }
+        n++;
+    }
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        if (g_mount_edges[i].child_mnt != nullptr) {
+            if (n < max_out) {
+                out[n] = g_mount_edges[i].child_mnt;
+            }
+            n++;
+        }
+    }
+    return n;
 }
 
 void mb_vfs_set_sigpipe_cb(void (*MB_NULLABLE cb)(void)) {
@@ -58,6 +166,7 @@ void mb_vfs_init(void) {
     if (g_vnode_zone == nullptr) {
         g_vnode_zone = mb_zone_create("vnode", sizeof(mb_vnode_t), alignof(mb_vnode_t));
     }
+    mb_nc_init();
 }
 
 void mb_vfs_set_root(mb_mount_t *MB_NONNULL mnt) {
@@ -96,6 +205,22 @@ mb_vnode_t *MB_NULLABLE mb_vnode_alloc(mb_mount_t *MB_NONNULL mnt, enum mb_vtype
 
 void mb_vnode_retain(mb_vnode_t *MB_NONNULL vp) {
     mb_ref_acquire(&vp->refs);
+}
+
+bool mb_vnode_retain_unless_dead(mb_vnode_t *MB_NONNULL vp) {
+    enum mb_vstate st = (enum mb_vstate)atomic_load_explicit(&vp->state, memory_order_acquire);
+    if (st == MB_VSTATE_RECLAIMING || st == MB_VSTATE_DEAD) {
+        return false;
+    }
+    if (!mb_ref_acquire_unless_zero(&vp->refs)) {
+        return false;
+    }
+    st = (enum mb_vstate)atomic_load_explicit(&vp->state, memory_order_acquire);
+    if (st == MB_VSTATE_RECLAIMING || st == MB_VSTATE_DEAD) {
+        mb_vnode_release(vp);
+        return false;
+    }
+    return true;
 }
 
 void mb_vnode_release(mb_vnode_t *MB_NONNULL vp) {
@@ -210,11 +335,16 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
             mb_vnode_release(cur);
             return MB_ENOTDIR;
         }
-        mb_vnode_t *next = nullptr;
-        mb_errno_t err = cur->ops->lookup(cur, comp, &next);
-        if (mb_is_err(err) || next == nullptr) {
-            mb_vnode_release(cur);
-            return mb_is_err(err) ? err : MB_ENOENT;
+        mb_vnode_t *next = mb_nc_lookup(cur, comp);
+        if (next == nullptr) {
+            mb_errno_t err = cur->ops->lookup(cur, comp, &next);
+            if (mb_is_err(err) || next == nullptr) {
+                mb_vnode_release(cur);
+                return mb_is_err(err) ? err : MB_ENOENT;
+            }
+            if (next->vtype != MB_VLNK) {
+                mb_nc_enter(cur, comp, next);
+            }
         }
         next = cross_mounts_down(next);
 
@@ -226,7 +356,7 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
                 mb_vnode_release(cur);
                 return MB_EINVAL;
             }
-            err = next->ops->readlink(next, target, sizeof(target) - 1U, &tlen);
+            mb_errno_t err = next->ops->readlink(next, target, sizeof(target) - 1U, &tlen);
             mb_vnode_release(next);
             if (mb_is_err(err)) {
                 mb_vnode_release(cur);

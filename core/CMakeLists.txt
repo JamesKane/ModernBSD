@@ -5,15 +5,19 @@ mb_c_module(core
   PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
   SOURCES
     debug/debug.c
+    exec/epoch.c
     exec/platform.c
     exec/rank.c
     exec/sched.c
     exec/sleeplock.c
     exec/wait.c
+    lease/lease.c
     mem/boot_memory.c
     mem/buddy.c
+    mem/dma.c
     mem/walker.c
     mem/frames.c
+    mem/page_cache.c
     mem/shootdown.c
     mem/zone.c
     mem/kspace.c

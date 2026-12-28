@@ -135,13 +135,26 @@ mb_errno_t mb_vm_obj_create(uint64_t pages, enum mb_vm_obj_kind kind,
     obj->pages = pages;
     obj->root = nullptr;
     obj->height = 0U;
+    obj->last_read_pgoff = UINT64_MAX;
+    obj->dirty_pages = 0ULL;
+    obj->sticky_err = MB_OK;
     mb_spin_unlock(&obj->lock);
     obj->kind = kind;
     obj->backing = nullptr;
     obj->backing_offset = 0ULL;
+    obj->pager = nullptr;
+    obj->pager_ctx = nullptr;
     atomic_init(&obj->shadow_children, 0U);
     *out = obj;
     return MB_OK;
+}
+
+void mb_vm_obj_set_pager(mb_vm_object_t *MB_NONNULL obj, const mb_pager_ops_t *MB_NULLABLE pager,
+                         void *MB_NULLABLE ctx) {
+    mb_spin_lock(&obj->lock);
+    obj->pager = pager;
+    obj->pager_ctx = ctx;
+    mb_spin_unlock(&obj->lock);
 }
 
 mb_errno_t mb_vm_obj_create_shadow(mb_vm_object_t *MB_NONNULL backing, uint64_t backing_offset,
@@ -175,9 +188,16 @@ void mb_vm_obj_release(mb_vm_object_t *MB_NONNULL obj) {
         mb_spin_lock(&obj->lock);
         mb_radix_node_t *root = obj->root;
         uint8_t height = obj->height;
+        const mb_pager_ops_t *pager = obj->pager;
+        void *pager_ctx = obj->pager_ctx;
         obj->root = nullptr;
+        obj->pager = nullptr;
+        obj->pager_ctx = nullptr;
         mb_spin_unlock(&obj->lock);
         radix_free_subtree(root, height);
+        if (pager != nullptr && pager->release_ctx != nullptr) {
+            pager->release_ctx(pager_ctx);
+        }
         mb_zone_free(g_obj_zone, obj);
         obj = next;
     }
@@ -211,7 +231,14 @@ static bool lookup_shadow_source(mb_vm_object_t *MB_NONNULL obj, uint64_t pgoff,
         for (;;) {
             uint64_t *slot = radix_slot_ptr(cur, off, false);
             if (slot == nullptr) {
+                const mb_pager_ops_t *p = cur->pager;
                 mb_spin_unlock(&cur->lock);
+                if (p != nullptr) {
+                    bool w = false;
+                    if (mb_is_ok(mb_vm_obj_get_page(cur, off, false, false, out_pa, &w, ctx))) {
+                        return true;
+                    }
+                }
                 break;
             }
             enum mb_slot_state st = mb_slot_get_state(*slot);
@@ -221,7 +248,14 @@ static bool lookup_shadow_source(mb_vm_object_t *MB_NONNULL obj, uint64_t pgoff,
                 return true;
             }
             if (st == MB_SLOT_EMPTY) {
+                const mb_pager_ops_t *p = cur->pager;
                 mb_spin_unlock(&cur->lock);
+                if (p != nullptr) {
+                    bool w = false;
+                    if (mb_is_ok(mb_vm_obj_get_page(cur, off, false, false, out_pa, &w, ctx))) {
+                        return true;
+                    }
+                }
                 break;
             }
             mb_wait_sleep(&cur->lock, &cur->changed, 0ULL, ctx);
@@ -307,7 +341,20 @@ mb_errno_t mb_vm_obj_get_page(mb_vm_object_t *MB_NONNULL obj, uint64_t pgoff, bo
 
         void *dst_va = mb_mem_phys_to_va(new_pa);
         mb_paddr_t src_pa = {};
-        if (obj->backing != nullptr && lookup_shadow_source(obj, pgoff, &src_pa, ctx)) {
+        if (obj->pager != nullptr) {
+            mb_errno_t perr = obj->pager->page_in(obj->pager_ctx, pgoff, new_pa, ctx);
+            if (mb_is_err(perr)) {
+                mb_spin_lock(&obj->lock);
+                uint64_t *s2 = radix_slot_ptr(obj, pgoff, false);
+                if (s2 != nullptr) {
+                    *s2 = (uint64_t)MB_SLOT_EMPTY;
+                }
+                mb_wait_wake_all(&obj->changed);
+                mb_spin_unlock(&obj->lock);
+                mb_frame_free(new_pa, MB_USE_USER);
+                return perr;
+            }
+        } else if (obj->backing != nullptr && lookup_shadow_source(obj, pgoff, &src_pa, ctx)) {
             memcpy(dst_va, mb_mem_phys_to_va(src_pa), 4096U);
         } else {
             memset(dst_va, 0, 4096U);
@@ -320,7 +367,12 @@ mb_errno_t mb_vm_obj_get_page(mb_vm_object_t *MB_NONNULL obj, uint64_t pgoff, bo
             mb_frame_free(new_pa, MB_USE_USER);
             return MB_ENOMEM;
         }
-        *s2 = mb_slot_make_resident(new_pa);
+        uint64_t w = mb_slot_make_resident(new_pa);
+        if (for_write && obj->pager != nullptr) {
+            w |= MB_SLOT_DIRTY_BIT;
+            obj->dirty_pages++;
+        }
+        *s2 = w;
         bool can_write =
             shared || (atomic_load_explicit(&obj->shadow_children, memory_order_acquire) == 0U);
         mb_wait_wake_all(&obj->changed);
@@ -347,7 +399,9 @@ mb_errno_t mb_vm_obj_read(mb_vm_object_t *MB_NONNULL obj, uint64_t byte_off, voi
 
         mb_paddr_t pa = {};
         bool found = false;
+        const mb_pager_ops_t *pager = nullptr;
         mb_spin_lock(&obj->lock);
+        pager = obj->pager;
         uint64_t *slot = radix_slot_ptr(obj, pgoff, false);
         if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_RESIDENT) {
             pa = mb_slot_get_pa(*slot);
@@ -355,7 +409,14 @@ mb_errno_t mb_vm_obj_read(mb_vm_object_t *MB_NONNULL obj, uint64_t byte_off, voi
         }
         mb_spin_unlock(&obj->lock);
 
-        if (!found && obj->backing != nullptr) {
+        if (!found && pager != nullptr) {
+            bool w = false;
+            mb_errno_t perr = mb_vm_obj_get_page(obj, pgoff, false, false, &pa, &w, ctx);
+            if (mb_is_err(perr)) {
+                return perr;
+            }
+            found = true;
+        } else if (!found && obj->backing != nullptr) {
             found = lookup_shadow_source(obj, pgoff, &pa, ctx);
         }
 
@@ -392,7 +453,122 @@ mb_errno_t mb_vm_obj_write(mb_vm_object_t *MB_NONNULL obj, uint64_t byte_off,
         }
         uint8_t *dst_va = (uint8_t *)mb_mem_phys_to_va(pa);
         memcpy(dst_va + in_pg, in + done, chunk);
+        if (obj->pager != nullptr) {
+            mb_spin_lock(&obj->lock);
+            uint64_t *slot = radix_slot_ptr(obj, pgoff, false);
+            if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_RESIDENT &&
+                !mb_slot_is_dirty(*slot)) {
+                *slot |= MB_SLOT_DIRTY_BIT;
+                obj->dirty_pages++;
+            }
+            mb_spin_unlock(&obj->lock);
+        }
         done += chunk;
     }
     return MB_OK;
+}
+
+mb_errno_t mb_vm_obj_sync(mb_vm_object_t *MB_NONNULL obj, uint64_t start_pg, uint64_t end_pg,
+                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    if (obj->pager == nullptr || obj->pager->page_out == nullptr) {
+        return MB_OK;
+    }
+    mb_errno_t first_err = MB_OK;
+    mb_spin_lock(&obj->lock);
+    uint64_t limit = obj->pages;
+    if (end_pg < limit) {
+        limit = end_pg;
+    }
+    mb_spin_unlock(&obj->lock);
+
+    for (uint64_t pg = start_pg; pg < limit; pg++) {
+        mb_paddr_t pa = {};
+        bool need_io = false;
+        mb_spin_lock(&obj->lock);
+        uint64_t *slot = radix_slot_ptr(obj, pg, false);
+        if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_RESIDENT &&
+            mb_slot_is_dirty(*slot)) {
+            pa = mb_slot_get_pa(*slot);
+            *slot = (*slot & ~MB_SLOT_DIRTY_BIT) | MB_SLOT_WRITEBACK_BIT;
+            if (obj->dirty_pages > 0ULL) {
+                obj->dirty_pages--;
+            }
+            need_io = true;
+        }
+        mb_spin_unlock(&obj->lock);
+
+        if (need_io) {
+            mb_errno_t err = obj->pager->page_out(obj->pager_ctx, pg, pa, ctx);
+            mb_spin_lock(&obj->lock);
+            uint64_t *s2 = radix_slot_ptr(obj, pg, false);
+            if (s2 != nullptr && mb_slot_get_state(*s2) == MB_SLOT_RESIDENT) {
+                *s2 &= ~MB_SLOT_WRITEBACK_BIT;
+                if (mb_is_err(err)) {
+                    *s2 |= MB_SLOT_DIRTY_BIT;
+                    obj->dirty_pages++;
+                }
+            }
+            if (mb_is_err(err)) {
+                if (mb_is_ok(obj->sticky_err)) {
+                    obj->sticky_err = err;
+                }
+                if (mb_is_ok(first_err)) {
+                    first_err = err;
+                }
+            }
+            mb_wait_wake_all(&obj->changed);
+            mb_spin_unlock(&obj->lock);
+        }
+    }
+    return first_err;
+}
+
+mb_errno_t mb_vm_obj_take_error(mb_vm_object_t *MB_NONNULL obj) {
+    mb_spin_lock(&obj->lock);
+    mb_errno_t err = obj->sticky_err;
+    obj->sticky_err = MB_OK;
+    mb_spin_unlock(&obj->lock);
+    return err;
+}
+
+void mb_vm_obj_invalidate(mb_vm_object_t *MB_NONNULL obj, uint64_t from_pgoff) {
+    mb_spin_lock(&obj->lock);
+    uint64_t limit = obj->pages;
+    for (uint64_t pg = from_pgoff; pg < limit; pg++) {
+        uint64_t *slot = radix_slot_ptr(obj, pg, false);
+        if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_RESIDENT) {
+            if (mb_slot_is_dirty(*slot) && obj->dirty_pages > 0ULL) {
+                obj->dirty_pages--;
+            }
+            mb_paddr_t pa = mb_slot_get_pa(*slot);
+            *slot = (uint64_t)MB_SLOT_EMPTY;
+            mb_frame_free(pa, MB_USE_USER);
+        }
+    }
+    mb_wait_wake_all(&obj->changed);
+    mb_spin_unlock(&obj->lock);
+}
+
+size_t mb_vm_obj_reclaim_clean(mb_vm_object_t *MB_NONNULL obj, size_t target_pages) {
+    if (target_pages == 0U) {
+        return 0U;
+    }
+    if (atomic_load_explicit(&obj->shadow_children, memory_order_acquire) != 0U) {
+        return 0U;
+    }
+    size_t freed = 0U;
+    mb_spin_lock(&obj->lock);
+    uint64_t limit = obj->pages;
+    for (uint64_t pg = 0ULL; pg < limit && freed < target_pages; pg++) {
+        uint64_t *slot = radix_slot_ptr(obj, pg, false);
+        if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_RESIDENT &&
+            !mb_slot_is_dirty(*slot) && ((*slot & MB_SLOT_WRITEBACK_BIT) == 0ULL)) {
+            mb_paddr_t pa = mb_slot_get_pa(*slot);
+            *slot = (uint64_t)MB_SLOT_EMPTY;
+            mb_frame_free(pa, MB_USE_USER);
+            freed++;
+        }
+    }
+    mb_spin_unlock(&obj->lock);
+    return freed;
 }

@@ -11,5 +11,5 @@ arch/src/user.c	8
 core/debug/debug.c	1
 core/mem/kspace.c	1
 core/mem/zone.c	1
-foundation/include/mb/mmio.h	4
+foundation/include/mb/mmio.h	8
 foundation/src/sync.c	1

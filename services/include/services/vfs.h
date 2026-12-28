@@ -150,6 +150,7 @@ typedef struct mb_vops {
                                     size_t *MB_NONNULL out_written,
                                     mb_sleepable_t *MB_NONNULL ctx);
     mb_errno_t (*MB_NULLABLE truncate)(mb_vnode_t *MB_NONNULL vp, uint64_t new_size);
+    mb_errno_t (*MB_NULLABLE fsync)(mb_vnode_t *MB_NONNULL vp, mb_sleepable_t *MB_NONNULL ctx);
     mb_errno_t (*MB_NULLABLE getattr)(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNULL out);
     mb_errno_t (*MB_NULLABLE setattr)(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode);
     mb_errno_t (*MB_NULLABLE readdir)(mb_vnode_t *MB_NONNULL dir, uint64_t index,
@@ -178,9 +179,16 @@ struct mb_mount {
     char fstype[16];
     char mountpoint[128];
     uint64_t fsid;
+    bool read_only;
     mb_vnode_t *MB_NULLABLE root;
     mb_vnode_t *MB_NULLABLE covered;
     void *MB_NULLABLE priv;
+    mb_errno_t (*MB_NULLABLE sync)(mb_mount_t *MB_NONNULL mnt, mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE unmount)(mb_mount_t *MB_NONNULL mnt, bool force,
+                                      mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE statfs)(mb_mount_t *MB_NONNULL mnt, uint64_t *MB_NONNULL bsize,
+                                     uint64_t *MB_NONNULL blocks, uint64_t *MB_NONNULL bfree,
+                                     uint64_t *MB_NONNULL files, uint64_t *MB_NONNULL ffree);
 };
 
 /* ---------------- Open File Descriptions & FD Table ---------------- */
@@ -223,11 +231,31 @@ void mb_vfs_init(void);
 mb_vnode_t *MB_NULLABLE mb_vfs_root(void);
 void mb_vfs_set_root(mb_mount_t *MB_NONNULL mnt);
 void mb_vfs_register_mount(mb_vnode_t *MB_NONNULL covered, mb_mount_t *MB_NONNULL mnt);
+void mb_vfs_unregister_mount(mb_mount_t *MB_NONNULL mnt);
+void mb_vfs_sync_all(mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+void mb_vfs_shutdown_clean(mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_vfs_unmount(const char *MB_NONNULL mountpoint, bool force,
+                                        mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+size_t mb_vfs_list_mounts(mb_mount_t *MB_NULLABLE *MB_NONNULL out, size_t max_out);
+
+/* Dynamic devfs GEOM device registration (called by services/geom). */
+void mb_devfs_register_geom(const char *MB_NONNULL name, void *MB_NONNULL geom_provider);
+void mb_devfs_unregister_geom(const char *MB_NONNULL name);
+
+/* Lock-free epoch-reclaimed VFS name cache (services/vfs/namecache.c). */
+void mb_nc_init(void);
+mb_vnode_t *MB_NULLABLE mb_nc_lookup(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name);
+void mb_nc_enter(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name,
+                 mb_vnode_t *MB_NULLABLE target);
+void mb_nc_purge_entry(mb_vnode_t *MB_NONNULL parent, const char *MB_NONNULL name);
+void mb_nc_purge_vnode(mb_vnode_t *MB_NONNULL vp);
+void mb_nc_purge_mount(mb_mount_t *MB_NONNULL mnt);
 
 mb_vnode_t *MB_NULLABLE mb_vnode_alloc(mb_mount_t *MB_NONNULL mnt, enum mb_vtype vtype,
                                        uint64_t ino, const mb_vops_t *MB_NONNULL ops,
                                        void *MB_NULLABLE priv);
 void mb_vnode_retain(mb_vnode_t *MB_NONNULL vp);
+[[nodiscard]] bool mb_vnode_retain_unless_dead(mb_vnode_t *MB_NONNULL vp);
 void mb_vnode_release(mb_vnode_t *MB_NONNULL vp);
 
 /* Path lookup: follows mount points and up to 8 symlinks. */

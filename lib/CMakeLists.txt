@@ -8,5 +8,10 @@ mb_c_module(lib_core
     src/archive.c
     src/elf.c
     src/signals.c
+    src/lease.c
+    src/epoch.c
+    src/geom.c
+    src/ufs.c
+    src/msdos.c
   DEPS foundation
 )

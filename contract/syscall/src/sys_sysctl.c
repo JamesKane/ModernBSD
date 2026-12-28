@@ -12,7 +12,10 @@
 #include <arch/platform.h>
 #include <arch/user.h>
 #include <core/mem.h>
+#include <drivers/pci.h>
+#include <drivers/rng.h>
 #include <mb/mem.h>
+#include <services/geom.h>
 
 /* ---------------- Sysctl Tree & Name-to-OID ---------------- */
 
@@ -53,38 +56,70 @@ static mb_errno_t sysctl_out_u64(uint64_t oldp, uint64_t oldlenp, uint64_t v) {
     return sysctl_out_bytes(oldp, oldlenp, &v, sizeof(v));
 }
 
+constexpr uint32_t MB_CTLTYPE_INT = 2U;
+constexpr uint32_t MB_CTLTYPE_STRING = 3U;
+constexpr uint32_t MB_CTLTYPE_OPAQUE = 5U;
+constexpr uint32_t MB_CTLTYPE_U64 = 9U;
+constexpr uint32_t MB_CTLFLAG_RD = 0x80000000U;
+constexpr uint32_t MB_CTLFLAG_WR = 0x40000000U;
+constexpr int32_t MB_CTL_SYSCTL_NAME = 1;
+constexpr int32_t MB_CTL_SYSCTL_OIDFMT = 4;
+
 typedef struct {
     const char *MB_NONNULL name;
     int32_t oid[4];
     uint32_t len;
+    uint32_t kind;
+    const char *MB_NONNULL fmt;
 } sysctl_name_entry_t;
 
 static const sysctl_name_entry_t g_sysctl_names[] = {
-    { "kern.ostype", { CTL_KERN, KERN_OSTYPE }, 2U },
-    { "kern.osrelease", { CTL_KERN, KERN_OSRELEASE }, 2U },
-    { "kern.osrev", { CTL_KERN, KERN_OSREV }, 2U },
-    { "kern.version", { CTL_KERN, KERN_VERSION }, 2U },
-    { "kern.hostname", { CTL_KERN, KERN_HOSTNAME }, 2U },
-    { "kern.argmax", { CTL_KERN, KERN_ARGMAX }, 2U },
-    { "kern.ngroups", { CTL_KERN, KERN_NGROUPS }, 2U },
-    { "kern.osreldate", { CTL_KERN, KERN_OSRELDATE }, 2U },
-    { "kern.securelevel", { CTL_KERN, KERN_SECURELVL }, 2U },
-    { "kern.usrstack", { CTL_KERN, KERN_USRSTACK }, 2U },
-    { "kern.arnd", { CTL_KERN, KERN_ARND }, 2U },
-    { "kern.console", { CTL_KERN, 9001 }, 2U },
-    { "kern.init_path", { CTL_KERN, 9002 }, 2U },
-    { "hw.machine", { CTL_HW, HW_MACHINE }, 2U },
-    { "hw.model", { CTL_HW, HW_MODEL }, 2U },
-    { "hw.ncpu", { CTL_HW, HW_NCPU }, 2U },
-    { "hw.pagesize", { CTL_HW, HW_PAGESIZE }, 2U },
-    { "hw.physmem", { CTL_HW, HW_PHYSMEM }, 2U },
-    { "hw.usermem", { CTL_HW, HW_USERMEM }, 2U },
-    { "hw.machine_arch", { CTL_HW, HW_MACHINE_ARCH }, 2U },
-    { "hw.availpages", { CTL_HW, 9003 }, 2U },
-    { "hw.pagesizes", { CTL_HW, 9004 }, 2U },
-    { "vm.overcommit", { CTL_VM, 9005 }, 2U },
-    { "user.cs_path", { CTL_USER, USER_CS_PATH }, 2U },
+    { "kern.ostype", { CTL_KERN, KERN_OSTYPE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "kern.osrelease", { CTL_KERN, KERN_OSRELEASE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "kern.osrev", { CTL_KERN, KERN_OSREV }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "kern.version", { CTL_KERN, KERN_VERSION }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "kern.hostname",
+      { CTL_KERN, KERN_HOSTNAME },
+      2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
+      "A" },
+    { "kern.argmax", { CTL_KERN, KERN_ARGMAX }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "kern.ngroups", { CTL_KERN, KERN_NGROUPS }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "kern.osreldate", { CTL_KERN, KERN_OSRELDATE }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "kern.securelevel", { CTL_KERN, KERN_SECURELVL }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "kern.usrstack", { CTL_KERN, KERN_USRSTACK }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU" },
+    { "kern.arnd", { CTL_KERN, KERN_ARND }, 2U, MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD, "S" },
+    { "kern.console", { CTL_KERN, 9001 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "kern.init_path", { CTL_KERN, 9002 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "kern.geom.confxml", { CTL_KERN, 9006 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "debug.mb.force_unbind_blk",
+      { CTL_DEBUG, 9007 },
+      2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
+      "I" },
+    { "hw.machine", { CTL_HW, HW_MACHINE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "hw.model", { CTL_HW, HW_MODEL }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "hw.ncpu", { CTL_HW, HW_NCPU }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "hw.pagesize", { CTL_HW, HW_PAGESIZE }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "hw.physmem", { CTL_HW, HW_PHYSMEM }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU" },
+    { "hw.usermem", { CTL_HW, HW_USERMEM }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU" },
+    { "hw.machine_arch", { CTL_HW, HW_MACHINE_ARCH }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
+    { "hw.availpages", { CTL_HW, 9003 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU" },
+    { "hw.pagesizes", { CTL_HW, 9004 }, 2U, MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD, "S" },
+    { "vm.overcommit", { CTL_VM, 9005 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I" },
+    { "user.cs_path", { CTL_USER, USER_CS_PATH }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A" },
 };
+
+static const sysctl_name_entry_t *MB_NULLABLE sysctl_find_by_oid(const int32_t *MB_NONNULL oid,
+                                                                 uint32_t oidlen) {
+    for (size_t i = 0U; i < MB_ARRAY_LEN(g_sysctl_names); i++) {
+        if (g_sysctl_names[i].len == oidlen &&
+            memcmp(g_sysctl_names[i].oid, oid, oidlen * sizeof(int32_t)) == 0) {
+            return &g_sysctl_names[i];
+        }
+    }
+    return nullptr;
+}
 
 static char g_hostname[64] = "modernbsd";
 static atomic_uint_least64_t g_rand_seed = 0x9e3779b97f4a7c15ULL;
@@ -130,6 +165,34 @@ static mb_errno_t sysctl_eval_oid(const int32_t *MB_NONNULL oid, uint32_t oidlen
         return MB_ENOENT;
     }
 
+    /* CTL_SYSCTL (0) -> name (1) */
+    if (oid[0] == CTL_SYSCTL && oid[1] == MB_CTL_SYSCTL_NAME) {
+        if (oidlen <= 2U) {
+            return MB_ENOENT;
+        }
+        const sysctl_name_entry_t *e = sysctl_find_by_oid(&oid[2], oidlen - 2U);
+        if (e == nullptr) {
+            return MB_ENOENT;
+        }
+        return sysctl_out_str(oldp, oldlenp, e->name);
+    }
+
+    /* CTL_SYSCTL (0) -> oidfmt (4): uint32_t kind + NUL-terminated format string */
+    if (oid[0] == CTL_SYSCTL && oid[1] == MB_CTL_SYSCTL_OIDFMT) {
+        if (oidlen <= 2U) {
+            return MB_ENOENT;
+        }
+        const sysctl_name_entry_t *e = sysctl_find_by_oid(&oid[2], oidlen - 2U);
+        if (e == nullptr) {
+            return MB_ENOENT;
+        }
+        uint8_t buf[32] = {};
+        memcpy(buf, &e->kind, sizeof(e->kind));
+        size_t flen = strnlen(e->fmt, sizeof(buf) - sizeof(e->kind) - 1U);
+        memcpy(buf + sizeof(e->kind), e->fmt, flen + 1U);
+        return sysctl_out_bytes(oldp, oldlenp, buf, sizeof(e->kind) + flen + 1U);
+    }
+
     if (oid[0] == CTL_KERN) {
         switch (oid[1]) {
         case KERN_OSTYPE:
@@ -172,9 +235,36 @@ static mb_errno_t sysctl_eval_oid(const int32_t *MB_NONNULL oid, uint32_t oidlen
             return sysctl_out_str(oldp, oldlenp, "ttyu0,/");
         case 9002: /* kern.init_path */
             return sysctl_out_str(oldp, oldlenp, "/rescue/init:/sbin/init");
+        case 9006: { /* kern.geom.confxml */
+            char *xml = (char *)mb_kmalloc(4096U, 64U);
+            if (xml == nullptr) {
+                return MB_ENOMEM;
+            }
+            size_t len = mb_geom_format_confxml(xml, 4096U);
+            mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, xml, len + 1U);
+            mb_kfree(xml, 4096U, 64U);
+            return err;
+        }
         default:
             return MB_ENOENT;
         }
+    }
+
+    if (oid[0] == CTL_DEBUG && oid[1] == 9007) { /* debug.mb.force_unbind_blk */
+        int32_t unit = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &unit, sizeof(unit));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            uint32_t rem = 999U;
+            err = mb_pci_force_unbind_blk((uint32_t)unit, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            return sysctl_out_i32(oldp, oldlenp, (int32_t)rem);
+        }
+        return sysctl_out_i32(oldp, oldlenp, 0);
     }
 
     if (oid[0] == CTL_HW) {
@@ -357,7 +447,9 @@ bool mb_sys_dispatch_sysctl(mb_proc_t *MB_NONNULL p, uint32_t num,
             len = 256U;
         }
         uint8_t buf[256];
-        fill_random_bytes(buf, len);
+        if (!mb_rng_is_ready() || mb_is_err(mb_rng_fill(buf, len, ctx))) {
+            fill_random_bytes(buf, len);
+        }
         *out_err = arch_copyout(buf, buf_ua, len);
         ret->r0 = len;
         return true;

@@ -25,6 +25,7 @@ static uint64_t g_frame_count = 0ULL;
 static mb_spinlock_t g_frame_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_FRAMES);
 static uint32_t g_buddy_heads[MB_BUDDY_MAX_ORDER + 1U] MB_GUARDED_BY(g_frame_lock);
 static uint64_t g_free_frames MB_GUARDED_BY(g_frame_lock) = 0ULL;
+static atomic_uint_least64_t g_quarantined_frames = 0ULL;
 static pcpu_frame_cache_t g_pcpu_cache[MB_MAX_CPUS];
 
 static void frame_state_cas(uint64_t idx, enum mb_frame_kind expected_kind, uint64_t new_state,
@@ -294,4 +295,49 @@ void mb_frame_free_order(mb_paddr_t pa, uint32_t order, enum mb_frame_use expect
 
 void mb_frame_free(mb_paddr_t pa, enum mb_frame_use expected_use) MB_REQUIRES(!&g_frame_lock) {
     mb_frame_free_order(pa, 0U, expected_use);
+}
+
+bool mb_frame_alloc_lent(uint32_t order, mb_paddr_t *MB_NONNULL out_pa)
+    MB_REQUIRES(!&g_frame_lock) {
+    if (!mb_frame_alloc_order(order, MB_USE_DMA, out_pa)) {
+        return false;
+    }
+    uint64_t idx = (out_pa->raw - g_min_ram) / 4096ULL;
+    uint64_t count = 1ULL << order;
+    uint64_t exp = mb_frame_pack_state(MB_FRAME_KERNEL, MB_USE_DMA);
+    uint64_t lent = mb_frame_pack_state(MB_FRAME_LENT, order);
+    for (uint64_t i = 0ULL; i < count; i++) {
+        frame_state_cas(idx + i, MB_FRAME_KERNEL, lent, true, exp);
+    }
+    return true;
+}
+
+void mb_frame_return_lent(mb_paddr_t pa, uint32_t order, bool isolated)
+    MB_REQUIRES(!&g_frame_lock) {
+    if (g_frames == nullptr || pa.raw < g_min_ram || (pa.raw & 4095ULL) != 0ULL) {
+        mb_platform_panic("mb_frame_return_lent: invalid physical address");
+    }
+    uint64_t idx = (pa.raw - g_min_ram) / 4096ULL;
+    uint64_t count = 1ULL << order;
+    if (idx + count > g_frame_count) {
+        mb_platform_panic("mb_frame_return_lent: frame index out of range");
+    }
+    uint64_t exp = mb_frame_pack_state(MB_FRAME_LENT, order);
+    if (!isolated) {
+        uint64_t q = mb_frame_pack_state(MB_FRAME_QUARANTINED, order);
+        for (uint64_t i = 0ULL; i < count; i++) {
+            frame_state_cas(idx + i, MB_FRAME_LENT, q, true, exp);
+        }
+        atomic_fetch_add_explicit(&g_quarantined_frames, count, memory_order_relaxed);
+        return;
+    }
+    uint64_t kern = mb_frame_pack_state(MB_FRAME_KERNEL, MB_USE_DMA);
+    for (uint64_t i = 0ULL; i < count; i++) {
+        frame_state_cas(idx + i, MB_FRAME_LENT, kern, true, exp);
+    }
+    mb_frame_free_order(pa, order, MB_USE_DMA);
+}
+
+uint64_t mb_frame_quarantined_count(void) {
+    return atomic_load_explicit(&g_quarantined_frames, memory_order_relaxed);
 }

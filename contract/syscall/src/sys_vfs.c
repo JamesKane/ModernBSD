@@ -9,6 +9,8 @@
 #include <arch/platform.h>
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/fs.h>
+#include <services/geom.h>
 
 static mb_errno_t resolve_dirfd(mb_proc_t *MB_NONNULL p, int dirfd, const char *MB_NONNULL path,
                                 mb_vnode_t *MB_NULLABLE *MB_NONNULL out_dir) {
@@ -144,6 +146,19 @@ static void fill_statfs(const mb_mount_t *MB_NULLABLE mnt, struct statfs *MB_NON
     sf->f_ffree = 32768;
     sf->f_namemax = 255U;
     if (mnt != nullptr) {
+        if (mnt->statfs != nullptr) {
+            uint64_t bsz = 4096ULL, blks = 65536ULL, bfree = 32768ULL, files = 65536ULL,
+                     ffree = 32768ULL;
+            if (mb_is_ok(mnt->statfs((mb_mount_t *)mnt, &bsz, &blks, &bfree, &files, &ffree))) {
+                sf->f_bsize = bsz;
+                sf->f_iosize = bsz;
+                sf->f_blocks = blks;
+                sf->f_bfree = bfree;
+                sf->f_bavail = (int64_t)bfree;
+                sf->f_files = files;
+                sf->f_ffree = (int64_t)ffree;
+            }
+        }
         sf->f_fsid.val[0] = (int32_t)mnt->fsid;
         size_t fl = strnlen(mnt->fstype, sizeof(sf->f_fstypename) - 1U);
         memcpy(sf->f_fstypename, mnt->fstype, fl);
@@ -622,6 +637,10 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, mb_file_t *MB_NONNULL f, uin
     if (!mb_is_err(err) && odir != nullptr && ndir != nullptr) {
         err = (odir->ops->rename != nullptr) ? odir->ops->rename(odir, oleaf, ndir, nleaf)
                                              : MB_EROFS;
+        if (mb_is_ok(err)) {
+            mb_nc_purge_entry(odir, oleaf);
+            mb_nc_purge_entry(ndir, nleaf);
+        }
     }
     if (os != nullptr) {
         mb_vnode_release(os);
@@ -680,6 +699,73 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, mb_file_t *MB_NONNULL f, uin
     if (dir != nullptr) {
         mb_vnode_release(dir);
     }
+    return err;
+}
+
+[[gnu::noinline]] static mb_errno_t do_nmount(uint64_t iovp, uint32_t iovcnt, uint32_t mflags) {
+    if (iovcnt == 0U || (iovcnt & 1U) != 0U || iovcnt > 32U) {
+        return MB_EINVAL;
+    }
+    char fstype[32] = {};
+    char fspath[128] = {};
+    char from[128] = {};
+    bool is_update = (mflags & 0x00010000U) != 0U; /* MNT_UPDATE */
+    bool is_ro = (mflags & 0x00000001U) != 0U;     /* MNT_RDONLY */
+    for (uint32_t i = 0U; i < iovcnt; i += 2U) {
+        struct iovec kv[2] = {};
+        mb_errno_t err = arch_copyin(iovp + (uint64_t)i * sizeof(struct iovec), kv, sizeof(kv));
+        if (mb_is_err(err)) {
+            return err;
+        }
+        char key[32] = {};
+        if (kv[0].iov_base == nullptr || kv[0].iov_len == 0U || kv[0].iov_len > sizeof(key)) {
+            continue;
+        }
+        if (mb_is_err(arch_copyin((uint64_t)(uintptr_t)kv[0].iov_base, key, kv[0].iov_len))) {
+            continue;
+        }
+        key[sizeof(key) - 1U] = '\0';
+        if (strcmp(key, "update") == 0) {
+            is_update = true;
+        } else if (strcmp(key, "ro") == 0) {
+            is_ro = true;
+        } else if (strcmp(key, "fstype") == 0 && kv[1].iov_base != nullptr && kv[1].iov_len > 0U &&
+                   kv[1].iov_len <= sizeof(fstype)) {
+            (void)arch_copyin((uint64_t)(uintptr_t)kv[1].iov_base, fstype, kv[1].iov_len);
+            fstype[sizeof(fstype) - 1U] = '\0';
+        } else if (strcmp(key, "fspath") == 0 && kv[1].iov_base != nullptr && kv[1].iov_len > 0U &&
+                   kv[1].iov_len <= sizeof(fspath)) {
+            (void)arch_copyin((uint64_t)(uintptr_t)kv[1].iov_base, fspath, kv[1].iov_len);
+            fspath[sizeof(fspath) - 1U] = '\0';
+        } else if (strcmp(key, "from") == 0 && kv[1].iov_base != nullptr && kv[1].iov_len > 0U &&
+                   kv[1].iov_len <= sizeof(from)) {
+            (void)arch_copyin((uint64_t)(uintptr_t)kv[1].iov_base, from, kv[1].iov_len);
+            from[sizeof(from) - 1U] = '\0';
+        }
+    }
+    if (is_update && strcmp(fspath, "/") == 0) {
+        return MB_OK;
+    }
+    mb_vnode_t *cov = nullptr;
+    mb_errno_t err = mb_vfs_lookup_at(nullptr, fspath, true, &cov);
+    if (mb_is_err(err) || cov == nullptr) {
+        return mb_is_err(err) ? err : MB_ENOENT;
+    }
+    mb_mount_t *mnt = nullptr;
+    if (strcmp(fstype, "ufs") == 0) {
+        mb_geom_provider_t *gp = mb_geom_find(from);
+        err = (gp != nullptr) ? mb_ufs_mount(gp, cov, fspath, is_ro, &mnt) : MB_ENOENT;
+    } else if (strcmp(fstype, "msdosfs") == 0) {
+        mb_geom_provider_t *gp = mb_geom_find(from);
+        err = (gp != nullptr) ? mb_msdos_mount(gp, cov, fspath, is_ro, &mnt) : MB_ENOENT;
+    } else if (strcmp(fstype, "tmpfs") == 0) {
+        err = mb_tmpfs_mount(cov, fspath, &mnt);
+    } else if (strcmp(fstype, "devfs") == 0) {
+        err = mb_devfs_mount(cov, fspath, &mnt);
+    } else {
+        err = MB_ENODEV;
+    }
+    mb_vnode_release(cov);
     return err;
 }
 
@@ -1294,6 +1380,9 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             } else {
                 err = (dir->ops->unlink != nullptr) ? dir->ops->unlink(dir, leaf) : MB_EROFS;
             }
+            if (mb_is_ok(err)) {
+                mb_nc_purge_entry(dir, leaf);
+            }
             mb_vnode_release(dir);
         }
         *out_err = err;
@@ -1570,7 +1659,82 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
     }
 
     case SYS_fsync:
+    case SYS_fdatasync: {
+        if (p->fds == nullptr) {
+            *out_err = MB_EBADF;
+            return true;
+        }
+        mb_file_t *f = nullptr;
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_FSYNC, &f);
+        if (mb_is_err(err) || f == nullptr) {
+            *out_err = mb_is_err(err) ? err : MB_EBADF;
+            return true;
+        }
+        if (f->vnode != nullptr && f->vnode->ops->fsync != nullptr) {
+            err = f->vnode->ops->fsync(f->vnode, ctx);
+        }
+        mb_file_release(f);
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
     case SYS_sync:
+        mb_vfs_sync_all(ctx);
+        ret->r0 = 0ULL;
+        return true;
+
+    case SYS_nmount:
+        *out_err = do_nmount(args[0], (uint32_t)args[1], (uint32_t)args[2]);
+        ret->r0 = 0ULL;
+        return true;
+
+    case SYS_unmount: {
+        char path[128] = {};
+        mb_errno_t err = arch_copyinstr(args[0], path, sizeof(path), nullptr);
+        if (mb_is_ok(err)) {
+            bool force = ((uint32_t)args[1] & 0x00080000U) != 0U; /* MNT_FORCE */
+            err = mb_vfs_unmount(path, force, ctx);
+        }
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_getfsstat: {
+        uint64_t buf_ua = args[0];
+        int64_t bufsize = (int64_t)args[1];
+        mb_mount_t *mounts[16] = {};
+        size_t total = mb_vfs_list_mounts(mounts, MB_ARRAY_LEN(mounts));
+        if (buf_ua == 0ULL) {
+            ret->r0 = total;
+            return true;
+        }
+        if (bufsize < 0) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        size_t max_entries = (size_t)bufsize / sizeof(struct statfs);
+        size_t ncopy = (total < max_entries) ? total : max_entries;
+        struct statfs *sf = (struct statfs *)mb_kmalloc(sizeof(*sf), alignof(struct statfs));
+        if (sf == nullptr) {
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        mb_errno_t err = MB_OK;
+        for (size_t i = 0U; i < ncopy; i++) {
+            fill_statfs(mounts[i], sf);
+            err = arch_copyout(sf, buf_ua + i * sizeof(struct statfs), sizeof(*sf));
+            if (mb_is_err(err)) {
+                break;
+            }
+        }
+        mb_kfree(sf, sizeof(*sf), alignof(struct statfs));
+        *out_err = err;
+        ret->r0 = mb_is_ok(err) ? ncopy : 0ULL;
+        return true;
+    }
+
     case SYS_revoke:
     case SYS_utimensat:
     case SYS_futimens:

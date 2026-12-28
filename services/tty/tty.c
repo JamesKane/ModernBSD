@@ -79,9 +79,10 @@ static void inq_push_locked(mb_tty_t *MB_NONNULL tty, uint8_t ch) MB_REQUIRES(tt
     }
 }
 
-void mb_tty_input_byte(mb_tty_t *MB_NONNULL tty, uint8_t ch) {
-    int sig_to_send = 0;
-    int32_t target_pgrp = 0;
+static void tty_input_byte_defer_sig(mb_tty_t *MB_NONNULL tty, uint8_t ch,
+                                     int *MB_NONNULL out_sig, int32_t *MB_NONNULL out_pgrp) {
+    *out_sig = 0;
+    *out_pgrp = 0;
 
     mb_spin_lock(&tty->lock);
     mb_termios_t t = tty->termios;
@@ -93,8 +94,8 @@ void mb_tty_input_byte(mb_tty_t *MB_NONNULL tty, uint8_t ch) {
     /* Signal generation (Ctrl-C -> SIGINT, Ctrl-\ -> SIGQUIT). */
     if ((t.c_lflag & MB_ISIG) != 0U) {
         if (ch != 0xffU && ch == t.c_cc[MB_VINTR]) {
-            sig_to_send = MB_SIGINT;
-            target_pgrp = tty->fg_pgrp;
+            *out_sig = MB_SIGINT;
+            *out_pgrp = tty->fg_pgrp;
             tty->line_len = 0U;
             if ((t.c_lflag & MB_ECHO) != 0U) {
                 tty_emit_raw('^');
@@ -103,20 +104,14 @@ void mb_tty_input_byte(mb_tty_t *MB_NONNULL tty, uint8_t ch) {
             }
             mb_wait_wake_all(&tty->read_waiters);
             mb_spin_unlock(&tty->lock);
-            if (g_sig_cb != nullptr && target_pgrp > 0) {
-                g_sig_cb(target_pgrp, sig_to_send);
-            }
             return;
         }
         if (ch != 0xffU && ch == t.c_cc[MB_VQUIT]) {
-            sig_to_send = MB_SIGQUIT;
-            target_pgrp = tty->fg_pgrp;
+            *out_sig = MB_SIGQUIT;
+            *out_pgrp = tty->fg_pgrp;
             tty->line_len = 0U;
             mb_wait_wake_all(&tty->read_waiters);
             mb_spin_unlock(&tty->lock);
-            if (g_sig_cb != nullptr && target_pgrp > 0) {
-                g_sig_cb(target_pgrp, sig_to_send);
-            }
             return;
         }
     }
@@ -190,6 +185,15 @@ void mb_tty_input_byte(mb_tty_t *MB_NONNULL tty, uint8_t ch) {
     mb_spin_unlock(&tty->lock);
 }
 
+void mb_tty_input_byte(mb_tty_t *MB_NONNULL tty, uint8_t ch) {
+    int sig = 0;
+    int32_t pgrp = 0;
+    tty_input_byte_defer_sig(tty, ch, &sig, &pgrp);
+    if (sig != 0 && g_sig_cb != nullptr && pgrp > 0) {
+        g_sig_cb(pgrp, sig);
+    }
+}
+
 void mb_tty_poll_rx(void) {
     if (!g_tty_ready) {
         return;
@@ -201,20 +205,26 @@ void mb_tty_poll_rx(void) {
         mb_platform_irq_restore(irq);
         return;
     }
-    uint8_t batch[64];
-    size_t n = 0U;
-    while (n < sizeof(batch)) {
+    int pending_sig = 0;
+    int32_t pending_pgrp = 0;
+    for (size_t i = 0U; i < 64U; i++) {
         int c = arch_console_getc_nonblock();
         if (c < 0) {
             break;
         }
-        batch[n++] = (uint8_t)c;
+        int sig = 0;
+        int32_t pgrp = 0;
+        tty_input_byte_defer_sig(&g_console_tty, (uint8_t)c, &sig, &pgrp);
+        if (sig != 0) {
+            pending_sig = sig;
+            pending_pgrp = pgrp;
+        }
     }
     atomic_store_explicit(&g_rx_busy, 0U, memory_order_release);
     mb_platform_irq_restore(irq);
 
-    for (size_t i = 0U; i < n; i++) {
-        mb_tty_input_byte(&g_console_tty, batch[i]);
+    if (pending_sig != 0 && g_sig_cb != nullptr && pending_pgrp > 0) {
+        g_sig_cb(pending_pgrp, pending_sig);
     }
 }
 

@@ -26,10 +26,16 @@ enum mb_slot_state : uint64_t {
 };
 
 constexpr uint64_t MB_SLOT_STATE_MASK = 3ULL;
+constexpr uint64_t MB_SLOT_DIRTY_BIT = 1ULL << 2;
+constexpr uint64_t MB_SLOT_WRITEBACK_BIT = 1ULL << 3;
 constexpr uint64_t MB_SLOT_PA_MASK = 0x000ffffffffff000ULL;
 
 static inline enum mb_slot_state mb_slot_get_state(uint64_t word) {
     return (enum mb_slot_state)(word & MB_SLOT_STATE_MASK);
+}
+
+static inline bool mb_slot_is_dirty(uint64_t word) {
+    return (word & MB_SLOT_DIRTY_BIT) != 0ULL;
 }
 
 static inline mb_paddr_t mb_slot_get_pa(uint64_t word) {
@@ -39,6 +45,18 @@ static inline mb_paddr_t mb_slot_get_pa(uint64_t word) {
 static inline uint64_t mb_slot_make_resident(mb_paddr_t pa) {
     return (pa.raw & MB_SLOT_PA_MASK) | (uint64_t)MB_SLOT_RESIDENT;
 }
+
+typedef struct {
+    [[nodiscard]] mb_errno_t (*MB_NONNULL page_in)(void *MB_NULLABLE ctx, uint64_t pgoff,
+                                                   mb_paddr_t dst_pa,
+                                                   mb_sleepable_t *MB_NONNULL sleep_ctx)
+        MB_REQUIRES(sleep_ctx);
+    [[nodiscard]] mb_errno_t (*MB_NULLABLE page_out)(void *MB_NULLABLE ctx, uint64_t pgoff,
+                                                     mb_paddr_t src_pa,
+                                                     mb_sleepable_t *MB_NONNULL sleep_ctx)
+        MB_REQUIRES(sleep_ctx);
+    void (*MB_NULLABLE release_ctx)(void *MB_NULLABLE ctx);
+} mb_pager_ops_t;
 
 /* ---------------- VM Object ---------------- */
 
@@ -61,9 +79,23 @@ typedef struct mb_vm_object {
     struct mb_vm_object *MB_NULLABLE backing;
     uint64_t backing_offset;
     atomic_uint_least32_t shadow_children;
+    const mb_pager_ops_t *MB_NULLABLE pager;
+    void *MB_NULLABLE pager_ctx;
+    uint64_t last_read_pgoff MB_GUARDED_BY(lock);
+    uint64_t dirty_pages MB_GUARDED_BY(lock);
+    mb_errno_t sticky_err MB_GUARDED_BY(lock);
     mb_radix_node_t *MB_NULLABLE root MB_GUARDED_BY(lock);
     uint8_t height MB_GUARDED_BY(lock);
 } mb_vm_object_t;
+
+void mb_vm_obj_set_pager(mb_vm_object_t *MB_NONNULL obj, const mb_pager_ops_t *MB_NULLABLE pager,
+                         void *MB_NULLABLE ctx);
+[[nodiscard]] mb_errno_t mb_vm_obj_sync(mb_vm_object_t *MB_NONNULL obj, uint64_t start_pg,
+                                        uint64_t end_pg, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+mb_errno_t mb_vm_obj_take_error(mb_vm_object_t *MB_NONNULL obj);
+void mb_vm_obj_invalidate(mb_vm_object_t *MB_NONNULL obj, uint64_t from_pgoff);
+size_t mb_vm_obj_reclaim_clean(mb_vm_object_t *MB_NONNULL obj, size_t target_pages);
 
 [[nodiscard]] mb_errno_t mb_vm_obj_create(uint64_t pages, enum mb_vm_obj_kind kind,
                                           mb_vm_object_t *MB_NULLABLE *MB_NONNULL out);

@@ -24,3 +24,9 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M2 | [`address-spaces`](address-spaces.md) | Accepted & implemented (2026-12-27) |
 | M2 | [`process-lifecycle`](process-lifecycle.md) | Accepted & implemented (2026-12-27) |
 | M2 | [`vnode-layer`](vnode-layer.md) | Accepted & implemented (2026-12-27) |
+| M3 | [`leases`](leases.md) | Accepted & implemented (2026-12-27) |
+| M3 | [`device-memory`](device-memory.md) | Accepted & implemented (2026-12-27) |
+| M3 | [`storage-graph`](storage-graph.md) | Accepted & implemented (2026-12-27) |
+| M3 | [`page-cache`](page-cache.md) | Accepted & implemented (2026-12-27) |
+| M3 | [`reclamation`](reclamation.md) | Accepted & implemented (2026-12-27) |
+| M3 | [`ufs`](ufs.md) | Accepted & implemented (2026-12-27) |

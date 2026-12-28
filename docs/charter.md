@@ -129,7 +129,7 @@ Decisions settled by the owner (baseline carried from KaneBSD plus ModernBSD C23
 | D3 | **Settled.** No 32-bit FreeBSD programs (`COMPAT_FREEBSD32`) on any ISA | Keep 32-bit compatibility on x86-64/ARM64 |
 | D4 | **Settled.** Keep compatibility syscalls back to FreeBSD 14; drop FreeBSD 4–13 | Keep all `GENERIC` compat syscalls |
 | D5 | **Settled (2026-12-27).** Language is ISO C23 (`-std=c23`) compiled with pinned Clang 23 and LLD 23, with `-Wall -Wextra -Werror -Wswitch-enum -Wthread-safety -Wthread-safety-negative -Wnullability-completeness -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero`. Compiler attributes are wrapped in `foundation/include/mb/c23.h` so GCC 16+ remains a secondary portability check | Pure ISO C23 without Clang capability/nullability static checks, or C++23 |
-| D6 | **Proposed.** UFS is the first root filesystem. ZFS direction (native clean-room C23 ZFS vs OpenZFS C module under CDDL) is decided in Z0 | OpenZFS as a foreign C module immediately |
+| D6 | **First half settled (2026-12-27).** UFS2 is the first persistent root filesystem (M3–M6). ZFS direction (native clean-room C23 ZFS vs OpenZFS C module under CDDL) remains deferred to Track Z0 | OpenZFS as a foreign C module immediately |
 | D7 | **Proposed.** Native C23 ACPI table and AML interpreter in L2, tested differentially against ACPICA on the host | Link ACPICA directly (permissive C, faster bring-up, carries its own OS-layer abstractions) |
 | D8 | **Settled.** Crash dumps use our own format with our own reader; `kvm(3)` on a live kernel is not supported | FreeBSD minidump format |
 | D9 | **Settled.** DTrace and `bhyve` kernel support come after the contract holds on real hardware, with hooks designed in from the start | Omit permanently or build early |

@@ -68,6 +68,7 @@ int cmd_boot(int argc, char **argv);
 int cmd_oracle(int argc, char **argv);
 int cmd_compare(int argc, char **argv);
 int cmd_interactive(int argc, char **argv);
+int cmd_disktest(int argc, char **argv);
 int cmd_measure(int argc, char **argv);
 
 /* abi.c */

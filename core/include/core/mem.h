@@ -108,6 +108,8 @@ enum mb_frame_kind : uint8_t {
     MB_FRAME_KERNEL = 3,
     MB_FRAME_SLAB = 4,
     MB_FRAME_OBJECT = 5,
+    MB_FRAME_LENT = 6,
+    MB_FRAME_QUARANTINED = 7,
 };
 
 enum mb_frame_use : uint8_t {
@@ -118,6 +120,7 @@ enum mb_frame_use : uint8_t {
     MB_USE_SLAB = 4,
     MB_USE_DUMP = 5,
     MB_USE_USER = 6,
+    MB_USE_DMA = 7,
 };
 
 typedef struct {
@@ -145,6 +148,9 @@ static inline enum mb_frame_kind mb_frame_kind_of(uint64_t state) {
                                         mb_paddr_t *MB_NONNULL out_pa);
 void mb_frame_free(mb_paddr_t pa, enum mb_frame_use expected_use);
 void mb_frame_free_order(mb_paddr_t pa, uint32_t order, enum mb_frame_use expected_use);
+[[nodiscard]] bool mb_frame_alloc_lent(uint32_t order, mb_paddr_t *MB_NONNULL out_pa);
+void mb_frame_return_lent(mb_paddr_t pa, uint32_t order, bool isolated);
+uint64_t mb_frame_quarantined_count(void);
 mb_frame_t *MB_NULLABLE mb_frame_of(mb_paddr_t pa);
 uint64_t mb_frame_free_count(void);
 

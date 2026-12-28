@@ -9,5 +9,5 @@ mb_c_module(syscall_contract
     src/sys_proc.c
     src/sys_vfs.c
     src/sys_sysctl.c
-  DEPS foundation arch lib_core core services abi_freebsd
+  DEPS foundation arch lib_core core drivers services abi_freebsd
 )
