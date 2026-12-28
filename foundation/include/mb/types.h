@@ -8,31 +8,7 @@
 #define MB_FOUNDATION_TYPES_H
 
 #include <mb/c23.h>
-
-/* FreeBSD-compatible error number wrapped in a distinct type so raw ints cannot mix. */
-typedef struct {
-    int32_t code;
-} mb_errno_t;
-
-constexpr mb_errno_t MB_OK = { .code = 0 };
-constexpr mb_errno_t MB_EPERM = { .code = 1 };
-constexpr mb_errno_t MB_ENOENT = { .code = 2 };
-constexpr mb_errno_t MB_EIO = { .code = 5 };
-constexpr mb_errno_t MB_ENXIO = { .code = 6 };
-constexpr mb_errno_t MB_ENOMEM = { .code = 12 };
-constexpr mb_errno_t MB_EACCES = { .code = 13 };
-constexpr mb_errno_t MB_EFAULT = { .code = 14 };
-constexpr mb_errno_t MB_EBUSY = { .code = 16 };
-constexpr mb_errno_t MB_EINVAL = { .code = 22 };
-constexpr mb_errno_t MB_ENOSYS = { .code = 78 };
-
-static inline bool mb_is_ok(mb_errno_t err) {
-    return err.code == 0;
-}
-
-static inline bool mb_is_err(mb_errno_t err) {
-    return err.code != 0;
-}
+#include <mb_errno.h>
 
 /* Strongly distinct address spaces: physical, kernel virtual, user virtual, DMA bus. */
 typedef struct {
@@ -99,6 +75,21 @@ typedef struct {
 typedef struct {
     uint32_t id;
 } mb_lease_id_t;
+
+/* Type-safe 32-bit flag wrapper generator (prevents mixing unrelated flag words). */
+#define MB_DEFINE_FLAGS32(name)                                                                    \
+    typedef struct {                                                                               \
+        uint32_t bits;                                                                             \
+    } name##_t;                                                                                    \
+    [[maybe_unused]] static inline name##_t name##_or(name##_t a, name##_t b) {                    \
+        return (name##_t){ .bits = a.bits | b.bits };                                              \
+    }                                                                                              \
+    [[maybe_unused]] static inline name##_t name##_and(name##_t a, name##_t b) {                   \
+        return (name##_t){ .bits = a.bits & b.bits };                                              \
+    }                                                                                              \
+    [[maybe_unused]] static inline bool name##_has(name##_t set, name##_t flag) {                  \
+        return (set.bits & flag.bits) == flag.bits;                                                \
+    }
 
 /*
  * Execution context capability tokens (docs/design/05-execution.md).

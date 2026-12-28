@@ -1,0 +1,102 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Copyright (c) 2026, James R Kane */
+/*
+ * L0 synchronization, reference counting, and explicit boot-time globals
+ * (docs/lld/foundation.md).
+ */
+
+#ifndef MB_FOUNDATION_SYNC_H
+#define MB_FOUNDATION_SYNC_H
+
+#include <mb/types.h>
+#include <stdatomic.h>
+
+/* Platform hooks implemented by L1 (arch/) in kernel and test harness on host. */
+uint64_t mb_platform_irq_save(void);
+void mb_platform_irq_restore(uint64_t saved);
+void mb_platform_cpu_relax(void);
+[[noreturn]] void mb_platform_panic(const char *MB_NONNULL msg);
+
+/*
+ * Test-and-test-and-set spinlock with local IRQ save/restore.
+ * Annotated with Clang capability("spinlock") so MB_GUARDED_BY fields are
+ * checked at compile time (-Wthread-safety -Werror).
+ */
+typedef struct MB_CAPABILITY("spinlock") {
+    atomic_uint_least32_t locked;
+    uint64_t saved_irq;
+} mb_spinlock_t;
+
+#define MB_SPINLOCK_INIT                                                                           \
+    { .locked = 0U, .saved_irq = 0ULL }
+
+static inline void mb_spin_init(mb_spinlock_t *MB_NONNULL lock) {
+    atomic_init(&lock->locked, 0U);
+    lock->saved_irq = 0ULL;
+}
+
+void mb_spin_lock(mb_spinlock_t *MB_NONNULL lock) MB_ACQUIRE(lock);
+[[nodiscard]] bool mb_spin_trylock(mb_spinlock_t *MB_NONNULL lock) MB_TRY_ACQUIRE(true, lock);
+void mb_spin_unlock(mb_spinlock_t *MB_NONNULL lock) MB_RELEASE(lock);
+
+/* Optional RAII-style scoped spinlock guard using MB_CLEANUP. */
+typedef struct {
+    mb_spinlock_t *MB_NULLABLE lock;
+} mb_spin_guard_t;
+
+static inline mb_spin_guard_t mb_spin_guard_enter(mb_spinlock_t *MB_NONNULL lock)
+    MB_NO_THREAD_SAFETY_ANALYSIS {
+    mb_spin_lock(lock);
+    return (mb_spin_guard_t){ .lock = lock };
+}
+
+static inline void mb_spin_guard_leave(mb_spin_guard_t *MB_NONNULL guard)
+    MB_NO_THREAD_SAFETY_ANALYSIS {
+    if (guard->lock != nullptr) {
+        mb_spinlock_t *l = guard->lock;
+        guard->lock = nullptr;
+        mb_spin_unlock(l);
+    }
+}
+
+#define MB_SPIN_GUARD(var, lock_ptr)                                                               \
+    [[maybe_unused]] MB_CLEANUP(mb_spin_guard_leave) mb_spin_guard_t var =                         \
+        mb_spin_guard_enter(lock_ptr)
+
+/*
+ * 32-bit saturating atomic reference count modeled on FreeBSD refcount(9).
+ * Saturation at 0x80000000U prevents wrap-around use-after-free.
+ */
+constexpr uint32_t MB_REFCOUNT_SATURATED = 0x80000000U;
+
+typedef struct {
+    atomic_uint_least32_t count;
+} mb_refcount_t;
+
+static inline void mb_ref_init(mb_refcount_t *MB_NONNULL rc, uint32_t initial) {
+    atomic_init(&rc->count, initial);
+}
+
+static inline uint32_t mb_ref_load(const mb_refcount_t *MB_NONNULL rc) {
+    return atomic_load_explicit(&rc->count, memory_order_relaxed);
+}
+
+void mb_ref_acquire(mb_refcount_t *MB_NONNULL rc);
+[[nodiscard]] bool mb_ref_acquire_unless_zero(mb_refcount_t *MB_NONNULL rc);
+[[nodiscard]] bool mb_ref_release(mb_refcount_t *MB_NONNULL rc);
+
+/*
+ * Explicit boot-time once-initialized global wrapper (replaces lazy globals).
+ */
+typedef struct {
+    atomic_uintptr_t ptr;
+} mb_late_t;
+
+#define MB_LATE_INIT                                                                               \
+    { .ptr = 0U }
+
+[[nodiscard]] mb_errno_t mb_late_start(mb_late_t *MB_NONNULL slot, void *MB_NONNULL value);
+void *MB_NONNULL mb_late_get(const mb_late_t *MB_NONNULL slot);
+bool mb_late_is_ready(const mb_late_t *MB_NONNULL slot);
+
+#endif /* MB_FOUNDATION_SYNC_H */

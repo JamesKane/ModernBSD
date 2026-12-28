@@ -6,14 +6,25 @@
 # Shell only because something must bootstrap the host C23 tool once.
 set -eu
 cd "$(dirname "$0")"
-mkdir -p build/tools build/tmp
+mkdir -p build/tools build/tmp build/logs
 TMPDIR="${MB_TMPDIR:-$PWD/build/tmp}"
 export TMPDIR
 
 BIN="build/tools/mb"
-SRC="tools/mb/main.c"
-if [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
+NEEDS_BUILD=0
+if [ ! -x "$BIN" ]; then
+    NEEDS_BUILD=1
+else
+    for f in tools/mb/*.c tools/mb/*.h; do
+        if [ "$f" -nt "$BIN" ]; then
+            NEEDS_BUILD=1
+            break
+        fi
+    done
+fi
+
+if [ "$NEEDS_BUILD" -eq 1 ]; then
     clang -std=c23 -O2 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef \
-        -Wstrict-prototypes -Wmissing-prototypes "$SRC" -o "$BIN"
+        -Wstrict-prototypes -Wmissing-prototypes tools/mb/*.c -o "$BIN"
 fi
 exec "$BIN" "$@"

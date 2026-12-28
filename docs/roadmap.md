@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-27.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M0 (Foundations). Step 1 (repository, C23 cross-toolchain, compiler probes, and build checks) is complete across `amd64`, `arm64`, and `riscv64`. Next is M0 Step 2: the `loader.efi` boot experiment on all three ISAs in QEMU.**
+**Now: M1 (Core kernel). M0 (Foundations) completed on 2026-12-27: all exit tests pass on `amd64`, `arm64`, and `riscv64` in QEMU (`loader.efi` boots ModernBSD, prints parsed `mb_boot_info_t`, and passes in-kernel foundation & ABI padding self-tests; stock FreeBSD oracle passes `tests/oracle/shell.sh` on all 3 ISAs; 387 FreeBSD ABI files and 17,800+ layout `static_assert`s verify cleanly; all positive/negative compiler probes and build checks pass).**
 
 ## How to read this
 
@@ -90,15 +90,15 @@ D1–D5, D8–D11, D13, and D16 (out of scope) are settled. Remaining proposals:
 
 | Step | Work | LLD first? | Status |
 |---|---|---|---|
-| 1 | **Repo, C23 cross-toolchain, probes, and build checks.** Clang 23 + LLD + CMake presets for `amd64`, `arm64`, `riscv64`; `mb_c_module` layer isolation; `raw-boundary.tsv`; `./mb` C23 front-door CLI; positive & negative C23 compiler probes proving `-Wthread-safety` locks/contexts/power and nullability | — | **Done (2026-12-27)** |
-| 2 | ⚗ **Loader experiment.** Minimal C23 kernel image booted by stock `loader.efi` under EDK2 in QEMU on all three ISAs, printing parsed `mb_boot_info_t` on serial console | — Experiment answers it | Next |
-| 3 | **Oracle and comparison harness.** `./mb oracle` and `./mb compare` building stock FreeBSD `GENERIC` from `../freebsd-src` and running scripted `/rescue/sh` comparisons on 3 ISAs | — [14](design/14-verification.md) suffices | Pending |
-| 4 | **Measure the contract.** `./mb measure` tracing stock from boot through `pkg install` into `docs/contract/<isa>/` | — Tool + baseline data | Pending |
-| 5 | **ABI module and generators.** Import verbatim FreeBSD ABI headers into `contract/abi/` (`IMPORTS.tsv`), generate `static_assert` layout checks and `syscalls.master` table (`./mb abi`) | ✎ **`abi-import`** (I) | Pending |
-| 6 | **Foundation library.** Typed locks (`mb_mutex_t`, `mb_spinlock_t`), context tokens, `mb_refcount_t`, `mb_span_t`, intrusive lists, ring buffers, bounded stack log formatter, MMIO register-block wrappers, host ASan/UBSan test suite | ✎ **`foundation`** (I) | Pending |
-| 7 | **Negative build-check verification.** Automated tests confirming planted upward `#include`, uncounted raw primitive in L4, missing lock capability, and soft-float symbol each fail `./mb check` / `./mb build` | — [01](design/01-c23.md) lists them | Pending |
+| 1 | **Repo, C23 cross-toolchain, probes, and build checks.** Clang 23 + LLD + CMake presets for `amd64`, `arm64`, `riscv64`; `mb_c_module` layer isolation; `raw-boundary.tsv`; `./mb` C23 front-door CLI; positive & negative C23 compiler probes | — | **Done (2026-12-27)** |
+| 2 | ⚗ **Loader experiment.** Minimal C23 kernel image booted by stock `loader.efi` under EDK2 in QEMU on all three ISAs (`amd64`, `arm64`, `riscv64`), printing parsed `mb_boot_info_t` on serial console | — Experiment answered it | **Done (2026-12-27)** |
+| 3 | **Oracle and comparison harness.** `./mb oracle` and `./mb compare` supporting shared read-only FreeBSD cache + full from-source `../freebsd-src` build, passing `tests/oracle/shell.sh` on 3 ISAs | — [14](design/14-verification.md) | **Done (2026-12-27)** |
+| 4 | **Measure the contract.** `./mb measure` DTrace harness verified live in QEMU; `4ae5cb639ea4` baselines in [`docs/contract/`](contract/README.md) | — Tool + baseline data | **Done (2026-12-27)** |
+| 5 | **ABI module and generators.** `./mb abi` & `./mb abi --check`: 377 verbatim FreeBSD headers in `contract/abi/freebsd/` (`IMPORTS.tsv`), 17,800+ FreeBSD-target `static_assert`s (`layout-{CLoader,CFreeBSD,CNetlink}.c`), `foundation/generated/mb_errno.h`, `contract/abi/generated/syscalls.{h,c}` (492 calls, D4 FreeBSD 14 cutoff), measured `ioctl` coverage check | ✎ [**`abi-import`**](lld/abi-import.md) (I) | **Done (2026-12-27)** |
+| 6 | **Foundation library.** `mb_spinlock_t` (IRQ save/restore, `MB_GUARDED_BY`, `MB_SPIN_GUARD`), `mb_refcount_t`, `mb_late_t`, `mb_list_t`, `mb_ring_t`, bounded stack `mb_logf`, `MB_ABI_ZERO` copyout helper, `mb/mmio.h`, host ASan/UBSan + 4-thread tests, and 3-ISA in-kernel boot self-tests | ✎ [**`foundation`**](lld/foundation.md) (I) | **Done (2026-12-27)** |
+| 7 | **Negative build-check verification.** Automated suite (`tests/test_build_checks.c` + 8 negative compiler probes) proving upward layer deps, zero-ceiling raw primitives, relative `#include`, misplaced `.S`, missing locks/power/contexts, float ops, and forbidden ELF symbols all fail | — [01](design/01-c23.md) | **Done (2026-12-27)** |
 
-**Exit test.** On all three ISAs in QEMU, stock `loader.efi` boots our C23 kernel and prints parsed boot metadata; `./mb oracle` runs `/rescue/sh`; every positive and negative probe and build check passes.
+**Exit test.** *Passed on 2026-12-27:* `./mb test`, `./mb build`, `./mb boot` (all 3 ISAs: `MB_FOUNDATION_OK` + `MB_BOOT_OK`), and `./mb oracle tests/oracle/shell.sh` (all 3 ISAs).
 
 ## M1: Core kernel
 

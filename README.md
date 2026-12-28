@@ -2,7 +2,7 @@
 
 A FreeBSD-compatible kernel in standard modern C23, BSD-2-Clause, for 64-bit UEFI machines. FreeBSD's userland gets what a stock FreeBSD kernel gives it. The inside is redesigned around KaneBSD's architecture: explicit state types, compiler-enforced locking and execution contexts, power-gated hardware access, unified device lifetimes, and first-class heterogeneous compute — written cleanly in ISO C23 without experimental language runtimes.
 
-**Status: M0 setup.** The charter, architecture, fifteen high-level design documents, roadmap, C23 cross-toolchain (`amd64`, `arm64`, `riscv64`), compiler probes, and build checks are in place. Next is the M0 loader experiment and oracle harness.
+**Status: M0 (Foundations) complete (2026-12-27).** On `amd64`, `arm64`, and `riscv64` in QEMU, FreeBSD's unmodified `loader.efi` boots our C23 kernel, prints parsed `mb_boot_info_t`, and passes in-kernel foundation & ABI padding self-tests. The stock FreeBSD oracle runs under the same harness (`./mb oracle`), 377 verbatim FreeBSD headers + 17,800+ layout `static_assert`s are verified by `./mb abi --check`, and all positive/negative compiler probes and layer/raw-boundary checks pass. Next is **M1 (Core kernel)**.
 
 ## Read in this order
 
@@ -34,12 +34,15 @@ A FreeBSD-compatible kernel in standard modern C23, BSD-2-Clause, for 64-bit UEF
 Requires Clang 23 (`clang`, `ld.lld`, `llvm-ar`, `llvm-ranlib`, `llvm-nm`), CMake 3.29 or later, and Ninja. To boot and run the oracle, also QEMU for `amd64`, `arm64`, and `riscv64`, EDK2 firmware in `/usr/share/edk2`, and `../freebsd-src` at the revision pinned in `.freebsd-revision`.
 
 ```sh
-./mb check           # run source-tree layer, header, and raw-boundary checks
-./mb probe           # run C23 positive and negative compiler enforcement probes
-./mb build           # build the kernel for amd64, arm64, and riscv64 into build/<isa>/
-./mb build amd64     # build a single ISA
-./mb test            # run host C23 tests (with ASan/UBSan) and build checks
-./mb help            # list all commands
+./mb check                        # verify SPDX, layer includes, .S rules, raw-boundary.tsv
+./mb abi [--check]                # import verbatim FreeBSD ABI headers & generate C23 files
+./mb probe                        # run C23 positive & negative compiler probes (3 ISAs)
+./mb build [isa...]               # build the kernel for amd64, arm64, riscv64
+./mb boot [isa...]                # build and boot ModernBSD in QEMU via stock loader.efi
+./mb oracle [script] [isa...]     # run script on stock FreeBSD GENERIC oracle in QEMU
+./mb measure [--local] [isa...]   # trace stock FreeBSD contract with DTrace in QEMU
+./mb test                         # run checks, abi --check, probes, host ASan/UBSan & negative checks
+./mb help                         # list all commands
 ```
 
 ## Sources

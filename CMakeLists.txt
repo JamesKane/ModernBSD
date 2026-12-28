@@ -21,6 +21,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(ModernModule)
 
 add_subdirectory(foundation)
+add_subdirectory(contract/abi)
 add_subdirectory(arch)
 add_subdirectory(image)
 mb_write_modules()

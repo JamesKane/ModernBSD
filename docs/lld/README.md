@@ -12,4 +12,7 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 
 ## Index
 
-*M0 LLDs (`abi-import`, `foundation`) will be added as M0 Steps 5 and 6 begin.*
+| Milestone | LLD | Status |
+|---|---|---|
+| M0 | [`abi-import`](abi-import.md) | Accepted & implemented (2026-12-27) |
+| M0 | [`foundation`](foundation.md) | Accepted & implemented (2026-12-27) |

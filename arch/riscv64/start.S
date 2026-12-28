@@ -1,25 +1,115 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Copyright (c) 2026, James R Kane */
 /*
- * Why assembly: kernel ELF entry symbol (_start) called directly by FreeBSD's
- * loader.efi on riscv64; must disable supervisor interrupts, establish a known
- * boot stack, and call C23 kernel_main.
+ * Why assembly: FreeBSD's loader.efi enters riscv64 in S-mode at the physical
+ * load address while passing a0 as a linked high-half metadata address.
+ * Bootstrap Sv39 paging must map both the physical trampoline and high-half
+ * kernel/metadata range before C23 runs at linked addresses.
  */
 
+#define PTE_TABLE   0x01
+#define PTE_LEAF    0xcf
+#define SATP_SV39   (8 << 60)
+
+#define ROOT_OFF    0x0000
+#define USER_L1     0x1000
+#define KERNEL_L1   0x2000
+#define TABLES_SIZE 0x3000
+
 .section .text.boot, "ax", @progbits
-.global _start
+.globl _start
 .type _start, @function
 _start:
+    csrci sstatus, 2
     csrw sie, zero
-    la sp, boot_stack_top
-    call kernel_main
+    lla s0, _start
+    lla s1, kernel_base
+    lla s2, boot_tables
+
+    /* Count 2 MiB blocks from kernel_base through metadata (a0) + 1 extra block. */
+    ld t0, .Lkernel_base
+    sub t0, a0, t0
+    srli t0, t0, 21
+    addi t0, t0, 2
+    li t1, 512
+    bgtu t0, t1, stop
+    srli t1, s0, 38
+    bnez t1, stop
+
+    /* Identity map the 2 MiB block containing _start in the user half of Sv39. */
+    li t1, USER_L1
+    add t1, t1, s2
+    srli t2, t1, 2
+    ori t2, t2, PTE_TABLE
+    srli t3, s0, 30
+    slli t3, t3, 3
+    add t3, t3, s2
+    sd t2, 0(t3)
+    srli t2, s0, 21
+    andi t3, t2, 0x1ff
+    slli t3, t3, 3
+    add t3, t3, t1
+    slli t2, t2, 19
+    ori t2, t2, PTE_LEAF
+    sd t2, 0(t3)
+
+    /* High-half map kernel_base (0xffffffc000000000 -> Sv39 root entry 256). */
+    li t1, KERNEL_L1
+    add t1, t1, s2
+    srli t2, t1, 2
+    ori t2, t2, PTE_TABLE
+    li t3, 0x100 * 8
+    add t3, t3, s2
+    sd t2, 0(t3)
+    srli t2, s1, 2
+    ori t2, t2, PTE_LEAF
+    li t3, 0x200000 >> 2
 1:
+    sd t2, 0(t1)
+    add t2, t2, t3
+    addi t1, t1, 8
+    addi t0, t0, -1
+    bnez t0, 1b
+
+    ld t0, .Llinked
+    csrw stvec, t0
+    srli t1, s2, 12
+    li t2, SATP_SV39
+    or t1, t1, t2
+    sfence.vma
+    csrw satp, t1
+    sfence.vma
+    jr t0
+
+.balign 4
+linked:
+    lla t0, stop
+    csrw stvec, t0
+    lla sp, boot_stack_top
+    addi sp, sp, -16
+    mv fp, zero
+    mv ra, zero
+    li a1, 0
+    mv a2, s1
+    call kernel_main
+.balign 4
+stop:
     wfi
-    j 1b
+    j stop
+.balign 8
+.Lkernel_base:
+    .quad kernel_base
+.Llinked:
+    .quad linked
 .size _start, . - _start
 
 .section .bss.boot, "aw", @nobits
-.align 16
-boot_stack:
-    .space 16384
+.balign 4096
+boot_tables:
+    .skip TABLES_SIZE
+
+.balign 32768
+.skip 16384
+boot_stack_bottom:
+.skip 16384
 boot_stack_top:
