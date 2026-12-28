@@ -1,0 +1,4 @@
+# Exact counts of raw-boundary lines per file (sorted LC_ALL=C, tab-separated).
+# Allowed directories: foundation/, arch/, named core/ primitives, contract/abi/.
+# Zero-ceiling directories: machine/, drivers/, services/, non-ABI contract/.
+foundation/include/mb/mmio.h	4

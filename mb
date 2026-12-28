@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Copyright (c) 2026, James R Kane
+#
+# ModernBSD front-door wrapper: builds the C23 CLI in tools/mb/ and runs it.
+# Shell only because something must bootstrap the host C23 tool once.
+set -eu
+cd "$(dirname "$0")"
+mkdir -p build/tools build/tmp
+TMPDIR="${MB_TMPDIR:-$PWD/build/tmp}"
+export TMPDIR
+
+BIN="build/tools/mb"
+SRC="tools/mb/main.c"
+if [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
+    clang -std=c23 -O2 -Wall -Wextra -Werror -Wswitch-enum -Wshadow -Wundef \
+        -Wstrict-prototypes -Wmissing-prototypes "$SRC" -o "$BIN"
+fi
+exec "$BIN" "$@"

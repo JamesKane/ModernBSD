@@ -1,0 +1,43 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 29, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "kernel-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "${sourceDir}/cmake/toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "MB_ISA": "${presetName}"
+      }
+    },
+    { "name": "amd64", "inherits": "kernel-base" },
+    { "name": "arm64", "inherits": "kernel-base" },
+    { "name": "riscv64", "inherits": "kernel-base" },
+    {
+      "name": "host",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/host",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "/usr/bin/clang",
+        "MB_HOST_BUILD": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "amd64", "configurePreset": "amd64" },
+    { "name": "arm64", "configurePreset": "arm64" },
+    { "name": "riscv64", "configurePreset": "riscv64" },
+    { "name": "host", "configurePreset": "host" }
+  ],
+  "testPresets": [
+    {
+      "name": "host",
+      "configurePreset": "host",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
