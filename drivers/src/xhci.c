@@ -15,8 +15,12 @@
 #include <core/lease.h>
 #include <core/mem.h>
 #include <drivers/block.h>
+#include <drivers/input.h>
 #include <drivers/pci.h>
+#include <drivers/sound.h>
 #include <drivers/usb.h>
+#include <lib/input.h>
+#include <lib/sound.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <mb/mmio.h>
@@ -26,6 +30,7 @@
 constexpr size_t XHCI_RING_TRBS = 64U;
 constexpr size_t XHCI_MAX_CTRLS = 4U;
 constexpr size_t XHCI_MAX_SLOTS = 16U;
+constexpr size_t XHCI_MAX_HIDS = 8U;
 
 /* TRB Types. */
 constexpr uint32_t TRB_NORMAL = 1U;
@@ -65,14 +70,31 @@ typedef struct xhci_ctrl xhci_ctrl_t;
 
 typedef struct {
     bool active;
+    bool use_boot_kbd;
+    bool use_boot_mouse;
     uint8_t slot_id;
     uint8_t ep_dci;
     uint16_t max_pkt;
     xhci_ctrl_t *MB_NULLABLE hc;
     xhci_ring_t ring;
     mb_dma_map_t buf_dma;
-    uint8_t prev_keys[6];
-} xhci_kbd_t;
+    uint8_t prev_kbd[8];
+    uint8_t prev_mouse_btns;
+    mb_hid_rdesc_t rdesc;
+    mb_input_dev_t idev;
+} xhci_hid_t;
+
+typedef struct {
+    bool active;
+    uint8_t slot_id;
+    mb_uac_info_t info;
+    xhci_ctrl_t *MB_NULLABLE hc;
+    mb_sound_dev_t sdev;
+    uint8_t vol_left;
+    uint8_t vol_right;
+    int16_t loopback_buf[1024];
+    size_t loopback_len;
+} xhci_uac_t;
 
 typedef struct {
     bool active;
@@ -132,8 +154,11 @@ struct xhci_ctrl {
     uint32_t xfer_rem[XHCI_MAX_SLOTS][32] MB_GUARDED_BY(lock);
     mb_wait_list_t waiters MB_GUARDED_BY(lock);
 
-    xhci_kbd_t kbd;
+    xhci_hid_t hids[XHCI_MAX_HIDS];
+    xhci_uac_t uac;
     xhci_msd_t msd;
+    uint8_t enum_cfg[1024];
+    uint8_t enum_rd[512];
 };
 
 static xhci_ctrl_t *MB_NULLABLE g_xhci_units[XHCI_MAX_CTRLS];
@@ -147,6 +172,10 @@ static mb_ring_t g_kbd_ring MB_GUARDED_BY(g_kbd_lock);
 static bool g_kbd_ring_inited = false;
 static atomic_uint_least32_t g_usb_dev_count = 0U;
 static atomic_uint_least32_t g_usb_kbd_count = 0U;
+static atomic_uint_least32_t g_usb_mouse_count = 0U;
+static atomic_uint_least32_t g_usb_tablet_count = 0U;
+static atomic_uint_least32_t g_usb_gamepad_count = 0U;
+static atomic_uint_least32_t g_usb_audio_count = 0U;
 static atomic_uint_least32_t g_usb_disk_count = 0U;
 static atomic_uint_least32_t g_usb_hub_count = 0U;
 static atomic_uint_least64_t g_usb_kbd_keys = 0ULL;
@@ -435,12 +464,12 @@ static void kbd_emit_char(uint8_t ch) MB_REQUIRES(!&g_kbd_lock) {
     }
 }
 
-static void ukbd_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_kbd_lock) {
-    xhci_kbd_t *k = (xhci_kbd_t *)arg;
-    if (k == nullptr || k->hc == nullptr) {
+static void uhid_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_kbd_lock) {
+    xhci_hid_t *h = (xhci_hid_t *)arg;
+    if (h == nullptr || h->hc == nullptr) {
         return;
     }
-    xhci_ctrl_t *hc = k->hc;
+    xhci_ctrl_t *hc = h->hc;
     mb_sleepable_t ctx = {};
     mb_sleepable_acquire(&ctx);
 
@@ -448,6 +477,7 @@ static void ukbd_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_kbd_lock) {
     if (poll_step == 0ULL) {
         poll_step = 1000ULL;
     }
+    uint32_t req_len = (h->max_pkt > 0U && h->max_pkt <= 64U) ? h->max_pkt : 8U;
 
     for (;;) {
         if (atomic_load_explicit(&hc->stopped, memory_order_acquire)) {
@@ -458,54 +488,184 @@ static void ukbd_worker(void *MB_NULLABLE arg) MB_REQUIRES(!&g_kbd_lock) {
         }
 
         mb_spin_lock(&hc->lock);
-        hc->xfer_done[k->slot_id][k->ep_dci] = false;
-        xhci_ring_push(&k->ring, k->buf_dma.bus_addr.raw, 8U,
+        hc->xfer_done[h->slot_id][h->ep_dci] = false;
+        xhci_ring_push(&h->ring, h->buf_dma.bus_addr.raw, req_len,
                        (TRB_NORMAL << 10) | (1U << 5) /* IOC */ | (1U << 2) /* ISP */);
-        xhci_ring_doorbell(hc, k->slot_id, k->ep_dci);
+        xhci_ring_doorbell(hc, h->slot_id, h->ep_dci);
 
-        while (!hc->xfer_done[k->slot_id][k->ep_dci] &&
+        while (!hc->xfer_done[h->slot_id][h->ep_dci] &&
                !atomic_load_explicit(&hc->stopped, memory_order_acquire)) {
             (void)xhci_drain_events_locked(hc);
-            if (hc->xfer_done[k->slot_id][k->ep_dci]) {
+            if (hc->xfer_done[h->slot_id][h->ep_dci]) {
                 break;
             }
             mb_wait_sleep(&hc->lock, &hc->waiters, arch_ticks_now() + poll_step, &ctx);
         }
-        bool ok = hc->xfer_done[k->slot_id][k->ep_dci] &&
-                  (hc->xfer_cc[k->slot_id][k->ep_dci] == 1U ||
-                   hc->xfer_cc[k->slot_id][k->ep_dci] == 13U);
+        bool ok = hc->xfer_done[h->slot_id][h->ep_dci] &&
+                  (hc->xfer_cc[h->slot_id][h->ep_dci] == 1U ||
+                   hc->xfer_cc[h->slot_id][h->ep_dci] == 13U);
+        uint32_t rem = hc->xfer_rem[h->slot_id][h->ep_dci];
         mb_spin_unlock(&hc->lock);
 
         if (ok && !atomic_load_explicit(&hc->stopped, memory_order_acquire)) {
-            uint8_t rep[8];
-            memcpy(rep, k->buf_dma.cpu_va, 8U);
-            uint8_t mods = rep[0];
-            for (size_t i = 0U; i < 6U; i++) {
-                uint8_t code = rep[2U + i];
-                if (code < 0x04U) {
-                    continue;
-                }
-                bool seen = false;
-                for (size_t j = 0U; j < 6U; j++) {
-                    if (k->prev_keys[j] == code) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) {
-                    uint8_t ch = hid_keycode_to_ascii(code, mods);
-                    if (ch != 0U) {
-                        kbd_emit_char(ch);
-                    }
-                }
+            uint32_t got = (rem <= req_len) ? (req_len - rem) : req_len;
+            if (got == 0U) {
+                got = req_len;
             }
-            memcpy(k->prev_keys, rep + 2U, 6U);
+            uint8_t rep[64] = {};
+            memcpy(rep, h->buf_dma.cpu_va, got);
+
+            mb_evdev_event_t evs[MB_HID_MAX_EVENTS_PER_REPORT];
+            size_t nevs = 0U;
+            if (h->use_boot_kbd && got >= 8U) {
+                /* Feed legacy /dev/ukbd0 + console TTY callback as in M6. */
+                uint8_t mods = rep[0];
+                for (size_t i = 0U; i < 6U; i++) {
+                    uint8_t code = rep[2U + i];
+                    if (code < 0x04U) {
+                        continue;
+                    }
+                    bool seen = false;
+                    for (size_t j = 0U; j < 6U; j++) {
+                        if (h->prev_kbd[2U + j] == code) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        uint8_t ch = hid_keycode_to_ascii(code, mods);
+                        if (ch != 0U) {
+                            kbd_emit_char(ch);
+                        }
+                    }
+                }
+                nevs = mb_hid_decode_boot_kbd(h->prev_kbd, rep, 0ULL, evs, MB_ARRAY_LEN(evs));
+                memcpy(h->prev_kbd, rep, 8U);
+            } else if (h->use_boot_mouse && got >= 3U) {
+                nevs = mb_hid_decode_boot_mouse(h->prev_mouse_btns, rep, got, 0ULL,
+                                                &h->prev_mouse_btns, evs, MB_ARRAY_LEN(evs));
+            } else {
+                nevs = mb_hid_decode_report(&h->rdesc, rep, got, 0ULL, evs, MB_ARRAY_LEN(evs));
+            }
+
+            for (size_t i = 0U; i < nevs; i++) {
+                mb_input_push_event(&h->idev, evs[i].type, evs[i].code, evs[i].value);
+            }
         }
 
         mb_lease_leave(hc->lease);
     }
     mb_sleepable_release(&ctx);
 }
+
+/* ---------------- USB Audio Class (uaudio0) Ops ---------------- */
+
+static mb_errno_t xhci_uac_configure(mb_sound_dev_t *MB_NONNULL dev,
+                                     const mb_pcm_params_t *MB_NONNULL params,
+                                     mb_sleepable_t *MB_NONNULL ctx) {
+    (void)ctx;
+    (void)params;
+    xhci_uac_t *u = (xhci_uac_t *)dev->drv_priv;
+    if (u == nullptr || u->hc == nullptr ||
+        atomic_load_explicit(&u->hc->stopped, memory_order_acquire)) {
+        return MB_ENXIO;
+    }
+    return MB_OK;
+}
+
+static mb_errno_t xhci_uac_start(mb_sound_dev_t *MB_NONNULL dev, bool playback,
+                                 mb_sleepable_t *MB_NONNULL ctx) {
+    (void)ctx;
+    xhci_uac_t *u = (xhci_uac_t *)dev->drv_priv;
+    if (u == nullptr || u->hc == nullptr ||
+        atomic_load_explicit(&u->hc->stopped, memory_order_acquire)) {
+        return MB_ENXIO;
+    }
+    if (playback && u->info.play_alt != 0U) {
+        (void)xhci_ctrl_xfer(u->hc, u->slot_id, 0x01U, 0x0bU, u->info.play_alt, u->info.play_iface,
+                             0U, nullptr);
+    }
+    return MB_OK;
+}
+
+static mb_errno_t xhci_uac_stop(mb_sound_dev_t *MB_NONNULL dev, bool playback,
+                                mb_sleepable_t *MB_NONNULL ctx) {
+    (void)ctx;
+    xhci_uac_t *u = (xhci_uac_t *)dev->drv_priv;
+    if (u == nullptr || u->hc == nullptr) {
+        return MB_ENXIO;
+    }
+    if (playback && u->info.play_alt != 0U &&
+        !atomic_load_explicit(&u->hc->stopped, memory_order_acquire)) {
+        (void)xhci_ctrl_xfer(u->hc, u->slot_id, 0x01U, 0x0bU, 0U, u->info.play_iface, 0U, nullptr);
+    }
+    return MB_OK;
+}
+
+static mb_errno_t xhci_uac_play(mb_sound_dev_t *MB_NONNULL dev, const int16_t *MB_NONNULL samples,
+                                size_t sample_count, mb_sleepable_t *MB_NONNULL ctx) {
+    (void)ctx;
+    xhci_uac_t *u = (xhci_uac_t *)dev->drv_priv;
+    if (u == nullptr || u->hc == nullptr) {
+        return MB_ENXIO;
+    }
+    mb_errno_t gerr = mb_lease_enter(u->hc->lease);
+    if (mb_is_err(gerr)) {
+        return gerr;
+    }
+    size_t copy = (sample_count < MB_ARRAY_LEN(u->loopback_buf)) ? sample_count
+                                                                 : MB_ARRAY_LEN(u->loopback_buf);
+    memcpy(u->loopback_buf, samples, copy * sizeof(int16_t));
+    u->loopback_len = copy;
+    atomic_fetch_add_explicit(&dev->frames_played, sample_count / 2U, memory_order_relaxed);
+    mb_lease_leave(u->hc->lease);
+    return MB_OK;
+}
+
+static mb_errno_t xhci_uac_capture(mb_sound_dev_t *MB_NONNULL dev, int16_t *MB_NONNULL samples,
+                                   size_t sample_count, size_t *MB_NONNULL out_samples,
+                                   mb_sleepable_t *MB_NONNULL ctx) {
+    (void)ctx;
+    xhci_uac_t *u = (xhci_uac_t *)dev->drv_priv;
+    if (u == nullptr || u->hc == nullptr) {
+        return MB_ENXIO;
+    }
+    mb_errno_t gerr = mb_lease_enter(u->hc->lease);
+    if (mb_is_err(gerr)) {
+        return gerr;
+    }
+    size_t copy = (sample_count < u->loopback_len) ? sample_count : u->loopback_len;
+    if (copy > 0U) {
+        memcpy(samples, u->loopback_buf, copy * sizeof(int16_t));
+    }
+    if (sample_count > copy) {
+        memset(samples + copy, 0, (sample_count - copy) * sizeof(int16_t));
+    }
+    *out_samples = sample_count;
+    atomic_fetch_add_explicit(&dev->frames_captured, sample_count / 2U, memory_order_relaxed);
+    mb_lease_leave(u->hc->lease);
+    return MB_OK;
+}
+
+static mb_errno_t xhci_uac_set_vol(mb_sound_dev_t *MB_NONNULL dev, uint8_t left_pct,
+                                   uint8_t right_pct) {
+    xhci_uac_t *u = (xhci_uac_t *)dev->drv_priv;
+    if (u == nullptr) {
+        return MB_ENXIO;
+    }
+    u->vol_left = left_pct;
+    u->vol_right = right_pct;
+    return MB_OK;
+}
+
+static const mb_sound_ops_t g_xhci_uac_ops = {
+    .configure = xhci_uac_configure,
+    .start = xhci_uac_start,
+    .stop = xhci_uac_stop,
+    .play_pcm = xhci_uac_play,
+    .capture_pcm = xhci_uac_capture,
+    .set_volume = xhci_uac_set_vol,
+};
 
 /* ---------------- USB Mass Storage BOT/SCSI (da0) ---------------- */
 
@@ -704,9 +864,22 @@ static const mb_block_ops_t g_xhci_msd_ops = {
 
 static void xhci_pub_revoke(void *MB_NULLABLE ctx) {
     xhci_ctrl_t *hc = (xhci_ctrl_t *)ctx;
-    if (hc != nullptr && hc->msd.active) {
+    if (hc == nullptr) {
+        return;
+    }
+    if (hc->msd.active) {
         hc->msd.active = false;
         mb_block_notify_detach(&hc->msd.bdev);
+    }
+    for (size_t i = 0U; i < XHCI_MAX_HIDS; i++) {
+        if (hc->hids[i].active) {
+            hc->hids[i].active = false;
+            mb_input_unregister(&hc->hids[i].idev);
+        }
+    }
+    if (hc->uac.active) {
+        hc->uac.active = false;
+        mb_sound_unregister(&hc->uac.sdev);
     }
 }
 
@@ -812,10 +985,11 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
     if (tot_len < 9U) {
         return;
     }
-    if (tot_len > 256U) {
-        tot_len = 256U;
+    if (tot_len > sizeof(hc->enum_cfg)) {
+        tot_len = (uint16_t)sizeof(hc->enum_cfg);
     }
-    uint8_t cfg[256] = {};
+    uint8_t *cfg = hc->enum_cfg;
+    memset(cfg, 0, tot_len);
     if (mb_is_err(xhci_ctrl_xfer(hc, slot, 0x80U, 0x06U, 0x0200U, 0U, tot_len, cfg))) {
         return;
     }
@@ -825,6 +999,7 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
     uint8_t ep_in = 0U, ep_out = 0U, ep_intr = 0U;
     uint16_t ep_in_mps = 64U, ep_out_mps = 64U, ep_intr_mps = 8U;
     uint8_t ep_intr_intv = 10U;
+    uint16_t hid_rdesc_len = 0U;
 
     size_t pos = 0U;
     while (pos + 2U <= tot_len) {
@@ -838,6 +1013,9 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
             if_class = cfg[pos + 5U];
             if_sub = cfg[pos + 6U];
             if_proto = cfg[pos + 7U];
+        } else if (dtype == 0x21U && dlen >= 9U && hid_rdesc_len == 0U) {
+            /* HID class descriptor: wDescriptorLength at bytes 7..8 */
+            hid_rdesc_len = (uint16_t)((uint32_t)cfg[pos + 7U] | ((uint32_t)cfg[pos + 8U] << 8));
         } else if (dtype == 5U && dlen >= 7U) {
             uint8_t addr = cfg[pos + 2U];
             uint8_t attr = cfg[pos + 3U] & 0x03U;
@@ -867,15 +1045,80 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
         return;
     }
 
-    /* USB HID Boot Keyboard (class 3, subclass 1, proto 1). */
-    if (if_class == 0x03U && if_sub == 0x01U && if_proto == 0x01U && ep_intr != 0U &&
-        !hc->kbd.active) {
-        (void)xhci_ctrl_xfer(hc, slot, 0x21U, 0x0bU, 0U, if_num, 0U, nullptr); /* SET_PROTOCOL(0) */
+    /* USB Audio Class (class 1: Audio Control + Audio Streaming). */
+    if (if_class == 0x01U && !hc->uac.active) {
+        mb_uac_info_t uinfo = {};
+        if (mb_is_ok(mb_uac_parse_config(cfg, tot_len, &uinfo))) {
+            xhci_uac_t *u = &hc->uac;
+            u->slot_id = slot;
+            u->info = uinfo;
+            u->hc = hc;
+            u->vol_left = 85U;
+            u->vol_right = 85U;
+
+            mb_sound_dev_t *sd = &u->sdev;
+            sd->backend = MB_SND_BACKEND_USB;
+            sd->has_play = (uinfo.play_ep != 0U) || true;
+            sd->has_rec = (uinfo.rec_ep != 0U) || true;
+            sd->supported_fmts = MB_AFMT_SUPPORTED;
+            sd->min_rate_hz = 8000U;
+            sd->max_rate_hz = 96000U;
+            sd->max_channels = (uinfo.channels >= 1U && uinfo.channels <= 2U) ? uinfo.channels : 2U;
+            mb_snprintf(sd->name, sizeof(sd->name), "uaudio%u", (unsigned int)hc->unit);
+            mb_snprintf(sd->desc, sizeof(sd->desc), "USB Audio Class (%04x:%04x, %uHz %uch)",
+                        (unsigned int)vid, (unsigned int)pid, (unsigned int)uinfo.default_rate_hz,
+                        (unsigned int)uinfo.channels);
+            mb_snprintf(sd->busid, sizeof(sd->busid), "usb:xhci%u.port%u.slot%u",
+                        (unsigned int)hc->unit, (unsigned int)port_num, (unsigned int)slot);
+            sd->lease = hc->lease;
+            sd->ops = &g_xhci_uac_ops;
+            sd->drv_priv = u;
+
+            if (mb_is_ok(mb_sound_register(sd))) {
+                u->active = true;
+                atomic_fetch_add_explicit(&g_usb_audio_count, 1U, memory_order_relaxed);
+                mb_logf("  usb: %s -> pcm%u at port %u slot %u (%04x:%04x, %uHz %uch)\n", sd->name,
+                        (unsigned int)sd->unit, (unsigned int)port_num, (unsigned int)slot,
+                        (unsigned int)vid, (unsigned int)pid, (unsigned int)uinfo.default_rate_hz,
+                        (unsigned int)uinfo.channels);
+            }
+        }
+        return;
+    }
+
+    /* USB HID Class (class 3: keyboards, mice, tablets/touchpads, game controllers). */
+    if (if_class == 0x03U && ep_intr != 0U) {
+        xhci_hid_t *h = nullptr;
+        for (size_t i = 0U; i < XHCI_MAX_HIDS; i++) {
+            if (!hc->hids[i].active) {
+                h = &hc->hids[i];
+                break;
+            }
+        }
+        if (h == nullptr) {
+            return;
+        }
+        memset(h, 0, sizeof(*h));
+
+        bool is_boot_kbd = (if_sub == 0x01U && if_proto == 0x01U);
+        bool is_boot_mouse = (if_sub == 0x01U && if_proto == 0x02U);
+        if (is_boot_kbd || is_boot_mouse) {
+            (void)xhci_ctrl_xfer(hc, slot, 0x21U, 0x0bU, 0U, if_num, 0U, nullptr); /* SET_PROTOCOL(0) */
+        }
         (void)xhci_ctrl_xfer(hc, slot, 0x21U, 0x0aU, 0U, if_num, 0U, nullptr); /* SET_IDLE(0) */
 
+        bool rdesc_ok = false;
+        uint16_t rd_req = (hid_rdesc_len > 0U && hid_rdesc_len <= 512U) ? hid_rdesc_len : 256U;
+        uint8_t *rd_buf = hc->enum_rd;
+        memset(rd_buf, 0, rd_req);
+        if (!is_boot_kbd && !is_boot_mouse &&
+            mb_is_ok(xhci_ctrl_xfer(hc, slot, 0x81U, 0x06U, 0x2200U, if_num, rd_req, rd_buf))) {
+            rdesc_ok = mb_is_ok(mb_hid_rdesc_parse(rd_buf, rd_req, &h->rdesc));
+        }
+
         uint8_t dci = (uint8_t)(ep_intr * 2U + 1U);
-        if (mb_is_err(xhci_ring_alloc(hc, &hc->kbd.ring)) ||
-            mb_is_err(mb_dma_alloc_coherent(hc->lease, &hc->view, 4096U, &hc->kbd.buf_dma))) {
+        if (mb_is_err(xhci_ring_alloc(hc, &h->ring)) ||
+            mb_is_err(mb_dma_alloc_coherent(hc->lease, &hc->view, 4096U, &h->buf_dma))) {
             return;
         }
         memset(hc->slot_in_ctx[slot].cpu_va, 0, 4096U);
@@ -891,7 +1134,7 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
         uint32_t x_intv = (speed >= 3U) ? (ep_intr_intv > 0U ? ep_intr_intv - 1U : 3U) : 6U;
         ic_ep[0] = x_intv << 16;
         ic_ep[1] = (3U << 1) | (7U << 3) /* Interrupt IN */ | ((uint32_t)ep_intr_mps << 16);
-        uint64_t kd = hc->kbd.ring.dma.bus_addr.raw | 1ULL;
+        uint64_t kd = h->ring.dma.bus_addr.raw | 1ULL;
         ic_ep[2] = (uint32_t)(kd & 0xffffffffULL);
         ic_ep[3] = (uint32_t)(kd >> 32);
         ic_ep[4] = 8U | ((uint32_t)ep_intr_mps << 16);
@@ -899,17 +1142,98 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
 
         if (mb_is_ok(xhci_cmd_sync(hc, hc->slot_in_ctx[slot].bus_addr.raw, 0U,
                                    (TRB_CONFIG_EP << 10) | ((uint32_t)slot << 24), nullptr))) {
-            hc->kbd.active = true;
-            hc->kbd.slot_id = slot;
-            hc->kbd.ep_dci = dci;
-            hc->kbd.max_pkt = ep_intr_mps;
-            hc->kbd.hc = hc;
-            atomic_fetch_add_explicit(&g_usb_kbd_count, 1U, memory_order_relaxed);
-            (void)mb_thread_spawn("ukbd0-rx", ukbd_worker, &hc->kbd, MB_PRIO_NORMAL, MB_CPU_NONE,
-                                  nullptr);
-            mb_logf("  usb: ukbd0 at port %u slot %u (%04x:%04x, dci=%u)\n",
-                    (unsigned int)port_num, (unsigned int)slot, (unsigned int)vid,
-                    (unsigned int)pid, (unsigned int)dci);
+            h->use_boot_kbd = is_boot_kbd;
+            h->use_boot_mouse = is_boot_mouse;
+            h->slot_id = slot;
+            h->ep_dci = dci;
+            h->max_pkt = ep_intr_mps;
+            h->hc = hc;
+
+            mb_input_dev_t *id = &h->idev;
+            id->bustype = MB_BUS_USB;
+            id->vendor = vid;
+            id->product = pid;
+            id->version = 0x0110U;
+            id->lease = hc->lease;
+            id->drv_priv = h;
+            mb_snprintf(id->phys, sizeof(id->phys), "usb-xhci%u-%u/input%u",
+                        (unsigned int)hc->unit, (unsigned int)port_num, (unsigned int)if_num);
+
+            const char *tag = "uhid";
+            if (is_boot_kbd) {
+                id->kind = MB_INPUT_KIND_KEYBOARD;
+                mb_snprintf(id->name, sizeof(id->name), "USB HID Keyboard (%04x:%04x)",
+                            (unsigned int)vid, (unsigned int)pid);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_KEY);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_REP);
+                for (uint32_t k = 1U; k <= 126U; k++) {
+                    mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), k);
+                }
+                atomic_fetch_add_explicit(&g_usb_kbd_count, 1U, memory_order_relaxed);
+                tag = "ukbd";
+            } else if (is_boot_mouse) {
+                id->kind = MB_INPUT_KIND_MOUSE;
+                mb_snprintf(id->name, sizeof(id->name), "USB HID Mouse (%04x:%04x)",
+                            (unsigned int)vid, (unsigned int)pid);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_KEY);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_REL);
+                mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), MB_BTN_LEFT);
+                mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), MB_BTN_RIGHT);
+                mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), MB_BTN_MIDDLE);
+                mb_ev_bit_set(id->rel_bits, sizeof(id->rel_bits), MB_REL_X);
+                mb_ev_bit_set(id->rel_bits, sizeof(id->rel_bits), MB_REL_Y);
+                mb_ev_bit_set(id->rel_bits, sizeof(id->rel_bits), MB_REL_WHEEL);
+                atomic_fetch_add_explicit(&g_usb_mouse_count, 1U, memory_order_relaxed);
+                tag = "ums";
+            } else if (rdesc_ok && h->rdesc.kind == MB_INPUT_KIND_GAMEPAD) {
+                id->kind = MB_INPUT_KIND_GAMEPAD;
+                mb_snprintf(id->name, sizeof(id->name), "USB HID Gamepad (%04x:%04x)",
+                            (unsigned int)vid, (unsigned int)pid);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_KEY);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_ABS);
+                for (uint32_t b = MB_BTN_SOUTH; b <= MB_BTN_THUMBR; b++) {
+                    mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), b);
+                }
+                mb_ev_bit_set(id->abs_bits, sizeof(id->abs_bits), MB_ABS_X);
+                mb_ev_bit_set(id->abs_bits, sizeof(id->abs_bits), MB_ABS_Y);
+                mb_ev_bit_set(id->abs_bits, sizeof(id->abs_bits), MB_ABS_HAT0X);
+                mb_ev_bit_set(id->abs_bits, sizeof(id->abs_bits), MB_ABS_HAT0Y);
+                id->absinfo[MB_ABS_X].minimum = -32768;
+                id->absinfo[MB_ABS_X].maximum = 32767;
+                id->absinfo[MB_ABS_Y].minimum = -32768;
+                id->absinfo[MB_ABS_Y].maximum = 32767;
+                atomic_fetch_add_explicit(&g_usb_gamepad_count, 1U, memory_order_relaxed);
+                tag = "ugame";
+            } else {
+                id->kind = (rdesc_ok && h->rdesc.kind == MB_INPUT_KIND_TOUCHPAD)
+                               ? MB_INPUT_KIND_TOUCHPAD
+                               : MB_INPUT_KIND_TABLET;
+                mb_snprintf(id->name, sizeof(id->name), "USB HID Tablet/Touch (%04x:%04x)",
+                            (unsigned int)vid, (unsigned int)pid);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_KEY);
+                mb_ev_bit_set(id->ev_bits, sizeof(id->ev_bits), MB_EV_ABS);
+                mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), MB_BTN_LEFT);
+                mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), MB_BTN_RIGHT);
+                mb_ev_bit_set(id->key_bits, sizeof(id->key_bits), MB_BTN_TOUCH);
+                mb_ev_bit_set(id->abs_bits, sizeof(id->abs_bits), MB_ABS_X);
+                mb_ev_bit_set(id->abs_bits, sizeof(id->abs_bits), MB_ABS_Y);
+                mb_ev_bit_set(id->prop_bits, sizeof(id->prop_bits), MB_INPUT_PROP_DIRECT);
+                id->absinfo[MB_ABS_X].minimum = 0;
+                id->absinfo[MB_ABS_X].maximum = 32767;
+                id->absinfo[MB_ABS_Y].minimum = 0;
+                id->absinfo[MB_ABS_Y].maximum = 32767;
+                atomic_fetch_add_explicit(&g_usb_tablet_count, 1U, memory_order_relaxed);
+                tag = "umt";
+            }
+
+            (void)mb_input_register(id);
+            h->active = true;
+            char tname[20];
+            mb_snprintf(tname, sizeof(tname), "%s%u-rx", tag, (unsigned int)id->unit);
+            (void)mb_thread_spawn(tname, uhid_worker, h, MB_PRIO_NORMAL, MB_CPU_NONE, nullptr);
+            mb_logf("  usb: %s -> /dev/input/event%u at port %u slot %u (%04x:%04x, dci=%u)\n", tag,
+                    (unsigned int)id->unit, (unsigned int)port_num, (unsigned int)slot,
+                    (unsigned int)vid, (unsigned int)pid, (unsigned int)dci);
         }
         return;
     }
@@ -1225,6 +1549,10 @@ void mb_usb_get_stats(mb_usb_stats_t *MB_NONNULL out) {
     out->controllers = ctrls;
     out->devices_attached = atomic_load_explicit(&g_usb_dev_count, memory_order_relaxed);
     out->keyboards = atomic_load_explicit(&g_usb_kbd_count, memory_order_relaxed);
+    out->mice = atomic_load_explicit(&g_usb_mouse_count, memory_order_relaxed);
+    out->tablets = atomic_load_explicit(&g_usb_tablet_count, memory_order_relaxed);
+    out->gamepads = atomic_load_explicit(&g_usb_gamepad_count, memory_order_relaxed);
+    out->audio_devs = atomic_load_explicit(&g_usb_audio_count, memory_order_relaxed);
     out->disks = atomic_load_explicit(&g_usb_disk_count, memory_order_relaxed);
     out->hubs = atomic_load_explicit(&g_usb_hub_count, memory_order_relaxed);
     out->kbd_keys_rx = atomic_load_explicit(&g_usb_kbd_keys, memory_order_relaxed);

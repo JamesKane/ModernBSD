@@ -3006,6 +3006,208 @@ static bool run_m28_hetero_unbind_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 29: Track H1/H2 Evdev EVIOCGRAB exclusive routing vs lease unbind
+ * ========================================================================= */
+
+static bool g_m29_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_grabbed_by; /* 0=none, 1=client1 */
+    uint32_t w_revoked;
+    uint32_t w_c1_got;
+    uint32_t w_c2_got_while_grabbed;
+    uint32_t w_c1_done;
+} m29_evdev_t;
+
+static void m29_lock(chk_engine_t *eng, m29_evdev_t *s) {
+    for (;;) {
+        uint64_t exp = 0ULL;
+        if (chk_word_cas(eng, s->w_lock, &exp, 1ULL, CHK_MO_SEQ_CST)) {
+            return;
+        }
+        chk_block(eng);
+    }
+}
+
+static void m29_unlock(chk_engine_t *eng, m29_evdev_t *s) {
+    chk_word_store(eng, s->w_lock, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m29_init(chk_engine_t *eng, void *raw) {
+    m29_evdev_t *s = (m29_evdev_t *)raw;
+    s->w_lock = chk_word_alloc(eng, 0ULL);
+    s->w_grabbed_by = chk_word_alloc(eng, 1ULL); /* client1 holds EVIOCGRAB */
+    s->w_revoked = chk_word_alloc(eng, 0ULL);
+    s->w_c1_got = chk_word_alloc(eng, 0ULL);
+    s->w_c2_got_while_grabbed = chk_word_alloc(eng, 0ULL);
+    s->w_c1_done = chk_word_alloc(eng, 0ULL);
+}
+
+static void m29_irq_producer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m29_evdev_t *s = (m29_evdev_t *)raw;
+    m29_lock(eng, s);
+    if (chk_word_load(eng, s->w_revoked, CHK_MO_SEQ_CST) == 0ULL) {
+        uint64_t grab = chk_word_load(eng, s->w_grabbed_by, CHK_MO_SEQ_CST);
+        chk_word_store(eng, s->w_c1_got, 1ULL, CHK_MO_SEQ_CST);
+        if (g_m29_bug || grab == 0ULL) {
+            /* BUG: deliver to non-grabbing client2 despite active EVIOCGRAB! */
+            if (grab == 1ULL) {
+                chk_word_store(eng, s->w_c2_got_while_grabbed, 1ULL, CHK_MO_SEQ_CST);
+            }
+        }
+    }
+    m29_unlock(eng, s);
+}
+
+static void m29_unbind_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m29_evdev_t *s = (m29_evdev_t *)raw;
+    m29_lock(eng, s);
+    chk_word_store(eng, s->w_revoked, 1ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, s->w_grabbed_by, 0ULL, CHK_MO_SEQ_CST);
+    m29_unlock(eng, s);
+}
+
+static void m29_reader(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m29_evdev_t *s = (m29_evdev_t *)raw;
+    for (;;) {
+        m29_lock(eng, s);
+        bool got = chk_word_load(eng, s->w_c1_got, CHK_MO_SEQ_CST) != 0ULL;
+        bool rev = chk_word_load(eng, s->w_revoked, CHK_MO_SEQ_CST) != 0ULL;
+        m29_unlock(eng, s);
+        if (got || rev) {
+            chk_word_store(eng, s->w_c1_done, 1ULL, CHK_MO_SEQ_CST);
+            return;
+        }
+        chk_block(eng);
+    }
+}
+
+static void m29_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m29_evdev_t *s = (m29_evdev_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, s->w_c2_got_while_grabbed) == 0ULL,
+               "non-grabbing evdev client received events while EVIOCGRAB active");
+    if (at_end) {
+        CHK_ASSERT(eng, chk_word_peek(eng, s->w_c1_done) == 1ULL,
+                   "evdev reader hung across event/unbind");
+    }
+}
+
+static bool run_m29_evdev_grab_unbind_model(bool bug) {
+    g_m29_bug = bug;
+    chk_actor_spec_t actors[3] = {
+        { .name = "ev_irq", .fn = m29_irq_producer, .cpu = 0U, .is_irq = true },
+        { .name = "ev_unbind", .fn = m29_unbind_actor, .cpu = 1U, .is_irq = false },
+        { .name = "ev_reader", .fn = m29_reader, .cpu = 2U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "evdev_grab_unbind_bug" : "evdev_grab_unbind_clean",
+        .state_size = sizeof(m29_evdev_t),
+        .init_fn = m29_init,
+        .invariant_fn = m29_inv,
+        .actors = actors,
+        .actor_count = 3U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 30: Track H3 Sound vchan writer + DMA IRQ vs forced lease unbind
+ * ========================================================================= */
+
+static bool g_m30_bug = false;
+
+typedef struct {
+    uint32_t w_gate_closed;
+    uint32_t w_inflight;
+    uint32_t w_dma_freed;
+    uint32_t w_uaf;
+    uint32_t w_ledger_rem;
+} m30_sound_t;
+
+static void m30_init(chk_engine_t *eng, void *raw) {
+    m30_sound_t *s = (m30_sound_t *)raw;
+    s->w_gate_closed = chk_word_alloc(eng, 0ULL);
+    s->w_inflight = chk_word_alloc(eng, 0ULL);
+    s->w_dma_freed = chk_word_alloc(eng, 0ULL);
+    s->w_uaf = chk_word_alloc(eng, 0ULL);
+    s->w_ledger_rem = chk_word_alloc(eng, 1ULL);
+}
+
+static void m30_dsp_writer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m30_sound_t *s = (m30_sound_t *)raw;
+    /* Lease gate enter: increment inflight before checking closed. */
+    chk_word_fetch_add(eng, s->w_inflight, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, s->w_gate_closed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_fetch_add(eng, s->w_inflight, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+        return;
+    }
+    /* Perform DMA write into HDA / virtio-snd buffer. */
+    if (chk_word_load(eng, s->w_dma_freed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, s->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_fetch_add(eng, s->w_inflight, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m30_sound_unbind(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m30_sound_t *s = (m30_sound_t *)raw;
+    chk_word_store(eng, s->w_gate_closed, 1ULL, CHK_MO_SEQ_CST);
+    if (!g_m30_bug) {
+        /* Clean: drain all active PCM writers before freeing DMA rings. */
+        while (chk_word_load(eng, s->w_inflight, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, s->w_dma_freed, 1ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, s->w_ledger_rem, 0ULL, CHK_MO_SEQ_CST);
+}
+
+static void m30_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m30_sound_t *s = (m30_sound_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, s->w_uaf) == 0ULL,
+               "sound DMA buffer freed while OSS vchan writer still active");
+    if (at_end) {
+        CHK_ASSERT(eng, chk_word_peek(eng, s->w_ledger_rem) == 0ULL,
+                   "sound lease ledger not emptied after unbind");
+    }
+}
+
+static bool run_m30_sound_dma_unbind_model(bool bug) {
+    g_m30_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "dsp_writer", .fn = m30_dsp_writer, .cpu = 0U, .is_irq = false },
+        { .name = "snd_unbind", .fn = m30_sound_unbind, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "sound_dma_unbind_bug" : "sound_dma_unbind_clean",
+        .state_size = sizeof(m30_sound_t),
+        .init_fn = m30_init,
+        .invariant_fn = m30_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -3122,6 +3324,14 @@ int main(void) {
     must(run_m28_hetero_unbind_model(false), "clean mid-stream engine unbind must pass");
     must(!run_m28_hetero_unbind_model(true), "planted bug: leaked in-flight fence on unbind must be caught");
 
-    printf("test_models: 28 kernel models passed, 31/31 planted bugs caught by check/\n");
+    /* 29. Track H1/H2 Evdev EVIOCGRAB exclusive routing vs lease unbind */
+    must(run_m29_evdev_grab_unbind_model(false), "clean evdev grab/unbind must pass");
+    must(!run_m29_evdev_grab_unbind_model(true), "planted bug: leaked event during EVIOCGRAB must be caught");
+
+    /* 30. Track H3 Sound vchan writer vs forced lease DMA unbind drain */
+    must(run_m30_sound_dma_unbind_model(false), "clean sound DMA unbind drain must pass");
+    must(!run_m30_sound_dma_unbind_model(true), "planted bug: DMA free before writer drain must be caught");
+
+    printf("test_models: 30 kernel models passed, 33/33 planted bugs caught by check/\n");
     return 0;
 }

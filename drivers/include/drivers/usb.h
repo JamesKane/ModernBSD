@@ -17,6 +17,10 @@ typedef struct {
     uint32_t controllers;
     uint32_t devices_attached;
     uint32_t keyboards;
+    uint32_t mice;
+    uint32_t tablets;
+    uint32_t gamepads;
+    uint32_t audio_devs;
     uint32_t disks;
     uint32_t hubs;
     uint64_t kbd_keys_rx;

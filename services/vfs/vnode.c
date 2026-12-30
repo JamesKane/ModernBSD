@@ -9,7 +9,9 @@
 #include <core/mem.h>
 #include <mb/mem.h>
 #include <services/accel.h>
+#include <services/input.h>
 #include <services/netstack.h>
+#include <services/sound.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
@@ -578,6 +580,38 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
                     return MB_ENXIO;
                 }
                 f = mb_file_alloc_npu(aminor, vp, flags);
+            }
+        }
+    }
+    if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->get_av_dev != nullptr) {
+        uint8_t avkind = 0U;
+        uint32_t avunit = 0U;
+        if (vp->ops->get_av_dev(vp, &avkind, &avunit)) {
+            if (avkind == 1U) {
+                mb_evdev_client_t *cl = nullptr;
+                mb_errno_t eerr = mb_evdev_open(avunit, &cl);
+                if (mb_is_err(eerr) || cl == nullptr) {
+                    mb_vnode_release(vp);
+                    return mb_is_err(eerr) ? eerr : MB_ENXIO;
+                }
+                f = mb_file_alloc_evdev(cl, vp, flags);
+                mb_evdev_release(cl);
+            } else if (avkind == 2U) {
+                mb_dsp_client_t *cl = nullptr;
+                mb_errno_t derr = mb_dsp_open(avunit, flags, &cl);
+                if (mb_is_err(derr) || cl == nullptr) {
+                    mb_vnode_release(vp);
+                    return mb_is_err(derr) ? derr : MB_ENXIO;
+                }
+                f = mb_file_alloc_dsp(cl, vp, flags);
+                mb_dsp_release(cl);
+            } else if (avkind == 3U) {
+                uint32_t mu = (avunit == UINT32_MAX) ? mb_sound_default_unit() : avunit;
+                if (mb_sound_get(mu) == nullptr) {
+                    mb_vnode_release(vp);
+                    return MB_ENXIO;
+                }
+                f = mb_file_alloc_mixer(avunit, vp, flags);
             }
         }
     }

@@ -7,6 +7,8 @@
  */
 
 #include <lib/accel.h>
+#include <lib/input.h>
+#include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
 #include <lib/elf.h>
@@ -1212,6 +1214,160 @@ static void test_accel(void) {
           "hetero thermal QoS graceful degradation");
 }
 
+static void test_input(void) {
+    /* 1. Evdev ring & SYN_DROPPED overflow marker. */
+    mb_ev_ring_t ring;
+    mb_ev_ring_init(&ring);
+    check(mb_ev_ring_empty(&ring), "ev ring initially empty");
+    for (uint32_t i = 0U; i < MB_EV_RING_CAP + 5U; i++) {
+        mb_evdev_event_t ev = {
+            .time_ns = (uint64_t)i * 1000ULL,
+            .type = MB_EV_KEY,
+            .code = (uint16_t)(30U + (i % 10U)),
+            .value = 1,
+        };
+        mb_ev_ring_push(&ring, &ev);
+    }
+    mb_evdev_event_t first = {};
+    check(ring.dropped == 5ULL && mb_ev_ring_pop(&ring, &first) && first.type == MB_EV_SYN &&
+              first.code == MB_SYN_DROPPED,
+          "ev ring overflow emits SYN_DROPPED");
+
+    /* 2. USB HID keycode -> evdev KEY_* & ASCII mapping. */
+    check(mb_hid_usage_to_evdev_key(0x04U) == 30U && mb_hid_usage_to_evdev_key(0x28U) == 28U,
+          "HID A/Enter -> evdev");
+    check(mb_evdev_key_to_ascii(30U, false, false) == 'a' &&
+              mb_evdev_key_to_ascii(30U, true, false) == 'A' &&
+              mb_evdev_key_to_ascii(46U, false, true) == 0x03U,
+          "evdev key -> ASCII / Ctrl-C");
+
+    /* 3. Boot keyboard & boot mouse decoders. */
+    uint8_t prev_k[8] = {}, cur_k[8] = { 0x02U /* LShift */, 0U, 0x04U /* A */, 0U, 0U, 0U, 0U, 0U };
+    mb_evdev_event_t evs[16] = {};
+    size_t n = mb_hid_decode_boot_kbd(prev_k, cur_k, 100ULL, evs, 16U);
+    check(n == 3U && evs[0].code == 42U && evs[1].code == 30U && evs[2].type == MB_EV_SYN,
+          "boot kbd shift+A decode");
+
+    uint8_t mb_prev = 0U, mb_next = 0U;
+    uint8_t mrep[4] = { 0x01U /* LMB */, (uint8_t)(int8_t)-5, 12U, 1U };
+    n = mb_hid_decode_boot_mouse(mb_prev, mrep, 4U, 200ULL, &mb_next, evs, 16U);
+    check(mb_next == 0x01U && n == 5U && evs[0].code == MB_BTN_LEFT && evs[1].code == MB_REL_X &&
+              evs[1].value == -5 && evs[2].code == MB_REL_Y && evs[2].value == 12 &&
+              evs[3].code == MB_REL_WHEEL && evs[4].type == MB_EV_SYN,
+          "boot mouse decode");
+
+    /* 4. USB HID Gamepad Report Descriptor parse & decode (sticks + hat + buttons). */
+    static const uint8_t k_gp_rdesc[] = {
+        0x05, 0x01,       /* Usage Page (Generic Desktop) */
+        0x09, 0x05,       /* Usage (Game Pad) */
+        0xa1, 0x01,       /* Collection (Application) */
+        0x09, 0x30,       /*   Usage (X) */
+        0x09, 0x31,       /*   Usage (Y) */
+        0x15, 0x81,       /*   Logical Min (-127) */
+        0x25, 0x7f,       /*   Logical Max (127) */
+        0x75, 0x08,       /*   Report Size (8) */
+        0x95, 0x02,       /*   Report Count (2) */
+        0x81, 0x02,       /*   Input (Data,Var,Abs) */
+        0x09, 0x39,       /*   Usage (Hat switch) */
+        0x15, 0x00,       /*   Logical Min (0) */
+        0x25, 0x07,       /*   Logical Max (7) */
+        0x75, 0x04,       /*   Report Size (4) */
+        0x95, 0x01,       /*   Report Count (1) */
+        0x81, 0x02,       /*   Input (Data,Var,Abs) */
+        0x05, 0x09,       /*   Usage Page (Button) */
+        0x19, 0x01,       /*   Usage Min (1) */
+        0x29, 0x04,       /*   Usage Max (4) */
+        0x15, 0x00,       /*   Logical Min (0) */
+        0x25, 0x01,       /*   Logical Max (1) */
+        0x75, 0x01,       /*   Report Size (1) */
+        0x95, 0x04,       /*   Report Count (4) */
+        0x81, 0x02,       /*   Input (Data,Var,Abs) */
+        0xc0,             /* End Collection */
+    };
+    mb_hid_rdesc_t rd = {};
+    check(mb_is_ok(mb_hid_rdesc_parse(k_gp_rdesc, sizeof(k_gp_rdesc), &rd)) &&
+              rd.kind == MB_INPUT_KIND_GAMEPAD && rd.field_count == 3U,
+          "HID gamepad rdesc parse");
+    uint8_t gp_rep[3] = { (uint8_t)(int8_t)-40, 60U, (uint8_t)(2U /* East hat */ | (0x05U << 4)) };
+    n = mb_hid_decode_report(&rd, gp_rep, sizeof(gp_rep), 300ULL, evs, 16U);
+    check(n >= 8U && evs[0].code == MB_ABS_X && evs[0].value == -40 && evs[1].code == MB_ABS_Y &&
+              evs[1].value == 60 && evs[2].code == MB_ABS_HAT0X && evs[2].value == 1 &&
+              evs[4].code == MB_BTN_SOUTH && evs[4].value == 1,
+          "HID gamepad report decode");
+
+    /* 5. Touchpad/Digitizer report descriptor classification. */
+    static const uint8_t k_tp_rdesc[] = {
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01,
+        0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+        0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x0f,
+        0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0,
+    };
+    check(mb_is_ok(mb_hid_rdesc_parse(k_tp_rdesc, sizeof(k_tp_rdesc), &rd)) &&
+              rd.kind == MB_INPUT_KIND_TOUCHPAD,
+          "HID touchpad rdesc parse");
+}
+
+static void test_sound(void) {
+    /* 1. PCM params & SETFRAGMENT validation. */
+    mb_pcm_params_t pm = {};
+    mb_pcm_params_default(&pm);
+    check(mb_is_ok(mb_pcm_validate_params(&pm)) && mb_pcm_frame_bytes(pm.format, pm.channels) == 4U,
+          "pcm default params");
+    check(mb_is_ok(mb_pcm_apply_setfragment((4U << 16) | 10U, &pm)) && pm.frag_size == 1024U &&
+              pm.frag_count == 4U,
+          "pcm setfragment 4x1024");
+
+    /* 2. PCM format conversions (U8, S16_LE, S16_BE, S24_LE, S32_LE) & integer volume/mix. */
+    uint8_t u8_in[2] = { 0x00U, 0xffU };
+    int16_t s16_out[4] = {};
+    check(mb_pcm_convert_to_s16le(MB_AFMT_U8, 2U, u8_in, 2U, s16_out, 4U) == 2U &&
+              s16_out[0] == -32768 && s16_out[1] == 32512,
+          "pcm U8 -> S16_LE");
+
+    int16_t mix_a[2] = { 25000, -25000 };
+    int16_t mix_b[2] = { 20000, -20000 };
+    mb_pcm_mix_s16le(mix_a, mix_b, 2U, 100U);
+    check(mix_a[0] == 32767 && mix_a[1] == -32768, "pcm saturating integer mix clamp");
+
+    int16_t vol_s[2] = { 10000, 10000 };
+    mb_pcm_apply_volume_s16le(vol_s, 2U, 2U, 50U, 25U);
+    check(vol_s[0] == 5000 && vol_s[1] == 2500, "pcm stereo integer volume");
+
+    uint8_t s32_out[8] = {};
+    check(mb_pcm_convert_from_s16le(MB_AFMT_S32_LE, vol_s, 2U, s32_out, sizeof(s32_out)) == 8U,
+          "pcm S16_LE -> S32_LE");
+    int16_t back[2] = {};
+    check(mb_pcm_convert_to_s16le(MB_AFMT_S32_LE, 2U, s32_out, 8U, back, 2U) == 2U &&
+              back[0] == 5000 && back[1] == 2500,
+          "pcm S32_LE round-trip");
+
+    /* 3. HDA format encoder, CORB verb builder, and pin config parser. */
+    check(mb_hda_encode_fmt(48000U, 16U, 2U) == 0x0011U &&
+              mb_hda_encode_fmt(44100U, 16U, 2U) == 0x4011U,
+          "hda stream format encoding");
+    check(mb_hda_make_verb(0U, 2U, 0xf00U, 0x00U) == 0x002f0000U, "hda 12-bit verb");
+    mb_hda_pin_cfg_t pcfg = {};
+    mb_hda_parse_pin_cfg(0x01014010U /* Jack Line-Out */, &pcfg);
+    check(pcfg.is_output && !pcfg.is_input, "hda line-out pin parse");
+    mb_hda_parse_pin_cfg(0x01a19020U /* Jack Mic-In */, &pcfg);
+    check(pcfg.is_input && !pcfg.is_output, "hda mic-in pin parse");
+
+    /* 4. USB Audio Class (UAC) descriptor parser. */
+    static const uint8_t k_uac_cfg[] = {
+        9, 2, 46, 0, 2, 1, 0, 0x80, 50,             /* Config */
+        9, 4, 0, 0, 0, 0x01, 0x01, 0x00, 0,         /* AC interface */
+        9, 4, 1, 1, 1, 0x01, 0x02, 0x00, 0,         /* AS alt 1 */
+        11, 0x24, 0x02, 0x01, 2, 2, 16, 1, 0x80, 0xbb, 0x00, /* 48000Hz 16-bit stereo */
+        7, 5, 0x01, 0x09, 0xc0, 0x00, 1,            /* Iso OUT EP1 mps=192 */
+    };
+    mb_uac_info_t uac = {};
+    check(mb_is_ok(mb_uac_parse_config(k_uac_cfg, sizeof(k_uac_cfg), &uac)) && uac.valid &&
+              uac.play_ep == 1U && uac.play_alt == 1U && uac.default_rate_hz == 48000U &&
+              uac.channels == 2U && uac.bit_depth == 16U,
+          "UAC descriptor parse");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -1228,6 +1384,8 @@ int main(void) {
     test_sched();
     test_power();
     test_accel();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel passed\n");
+    test_input();
+    test_sound();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound passed\n");
     return 0;
 }

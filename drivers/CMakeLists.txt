@@ -21,5 +21,10 @@ mb_c_module(drivers
     src/sky1_display.c
     src/panthor.c
     src/sky1_media.c
+    src/input_core.c
+    src/virtio_input.c
+    src/sound_core.c
+    src/virtio_snd.c
+    src/hda.c
   DEPS foundation core lib_core machine
 )

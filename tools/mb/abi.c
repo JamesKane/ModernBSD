@@ -224,8 +224,39 @@ static void build_umbrella(const abi_mod_t *m, strbuf_t *out) {
 }
 
 static const char *detect_licence(const char *text, char *spdx_buf, size_t spdx_sz) {
-    /* Normalize to lowercase single-spaced text for phrase checks. */
+    /* First check explicit SPDX-License-Identifier header tag if present. */
+    const char *spdx = strstr(text, "SPDX-License-Identifier:");
+    if (spdx != nullptr && (size_t)(spdx - text) < 4096U) {
+        spdx += strlen("SPDX-License-Identifier:");
+        while (*spdx == ' ' || *spdx == '\t') {
+            spdx++;
+        }
+        size_t k = 0;
+        while (spdx[k] != '\0' && spdx[k] != '\n' && spdx[k] != '\r' && spdx[k] != '*' &&
+               k + 1 < spdx_sz) {
+            spdx_buf[k] = spdx[k];
+            k++;
+        }
+        while (k > 0 && (spdx_buf[k - 1] == ' ' || spdx_buf[k - 1] == '\t' ||
+                         spdx_buf[k - 1] == '/')) {
+            k--;
+        }
+        spdx_buf[k] = '\0';
+        char spdx_lo[128] = {};
+        for (size_t i = 0; i < k && i + 1 < sizeof(spdx_lo); i++) {
+            spdx_lo[i] = (char)tolower((unsigned char)spdx_buf[i]);
+        }
+        if (strstr(spdx_lo, "gpl") != nullptr || strstr(spdx_lo, "cddl") != nullptr) {
+            return nullptr;
+        }
+        return spdx_buf;
+    }
+
+    /* Normalize the licence header (up to 4 KiB) to lowercase single-spaced text. */
     size_t n = strlen(text);
+    if (n > 4096U) {
+        n = 4096U;
+    }
     char *lower = malloc(n + 1);
     if (lower == nullptr) {
         exit(1);
@@ -251,27 +282,6 @@ static const char *detect_licence(const char *text, char *spdx_buf, size_t spdx_
         strstr(lower, "cddl") != nullptr) {
         free(lower);
         return nullptr;
-    }
-
-    const char *spdx = strstr(text, "SPDX-License-Identifier:");
-    if (spdx != nullptr) {
-        spdx += strlen("SPDX-License-Identifier:");
-        while (*spdx == ' ' || *spdx == '\t') {
-            spdx++;
-        }
-        size_t k = 0;
-        while (spdx[k] != '\0' && spdx[k] != '\n' && spdx[k] != '\r' && spdx[k] != '*' &&
-               k + 1 < spdx_sz) {
-            spdx_buf[k] = spdx[k];
-            k++;
-        }
-        while (k > 0 && (spdx_buf[k - 1] == ' ' || spdx_buf[k - 1] == '\t' ||
-                         spdx_buf[k - 1] == '/')) {
-            k--;
-        }
-        spdx_buf[k] = '\0';
-        free(lower);
-        return spdx_buf;
     }
 
     const char *res = nullptr;

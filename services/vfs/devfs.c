@@ -10,12 +10,15 @@
 #include <arch/platform.h>
 #include <core/mem.h>
 #include <drivers/accel.h>
+#include <drivers/input.h>
 #include <drivers/rng.h>
+#include <drivers/sound.h>
 #include <drivers/usb.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <services/event.h>
 #include <services/geom.h>
+#include <services/sound.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
@@ -46,6 +49,11 @@ enum devfs_kind : uint8_t {
     DEV_MEDIA_VPU = 23,
     DEV_ACCEL_DIR = 24,
     DEV_ACCEL_NPU = 25,
+    DEV_INPUT_DIR = 26,
+    DEV_INPUT_EVENT = 27,
+    DEV_DSP = 28,
+    DEV_MIXER = 29,
+    DEV_SNDSTAT = 30,
 };
 
 typedef struct {
@@ -74,6 +82,9 @@ static const devfs_entry_t g_devfs_entries[] = {
     { "bpf0", DEV_BPF, 23ULL, 0600U, 0U },
     { "ukbd0", DEV_UKBD, 24ULL, 0444U, 0U },
     { "acpi", DEV_ACPI, 25ULL, 0644U, 0U },
+    { "sndstat", DEV_SNDSTAT, 26ULL, 0444U, 0U },
+    { "dsp", DEV_DSP, 27ULL, 0666U, UINT32_MAX },
+    { "mixer", DEV_MIXER, 28ULL, 0666U, UINT32_MAX },
     { "ttyv0", DEV_VT, 30ULL, 0620U, 0U },
     { "ttyv1", DEV_VT, 31ULL, 0620U, 1U },
     { "ttyv2", DEV_VT, 32ULL, 0620U, 2U },
@@ -205,6 +216,24 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
     bool in_dri_dir = (dpr != nullptr && dpr->kind == DEV_DRI_DIR);
     bool in_media_dir = (dpr != nullptr && dpr->kind == DEV_MEDIA_DIR);
     bool in_accel_dir = (dpr != nullptr && dpr->kind == DEV_ACCEL_DIR);
+    bool in_input_dir = (dpr != nullptr && dpr->kind == DEV_INPUT_DIR);
+
+    if (in_input_dir) {
+        if (strncmp(name, "event", 5U) == 0) {
+            uint32_t unit = 0U;
+            if (!parse_uint_name(name + 5, &unit) || mb_input_get(unit) == nullptr) {
+                return MB_ENOENT;
+            }
+            mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 900ULL + unit, DEV_INPUT_EVENT, 0U,
+                                            unit, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        return MB_ENOENT;
+    }
 
     if (in_dri_dir) {
         if (strncmp(name, "card", 4U) == 0) {
@@ -333,6 +362,39 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
             *out = vp;
             return MB_OK;
         }
+        if (strcmp(name, "input") == 0) {
+            mb_vnode_t *vp = make_dev_vnode(dir, "input", MB_VDIR, 55ULL, DEV_INPUT_DIR, 0U, 0U,
+                                            nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        if (strncmp(name, "dsp", 3U) == 0 && name[3] >= '0' && name[3] <= '9') {
+            uint32_t unit = 0U;
+            if (parse_uint_name(name + 3, &unit) && mb_sound_get(unit) != nullptr) {
+                mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 950ULL + unit, DEV_DSP, 0U,
+                                                unit, nullptr, nullptr);
+                if (vp == nullptr) {
+                    return MB_ENOMEM;
+                }
+                *out = vp;
+                return MB_OK;
+            }
+        }
+        if (strncmp(name, "mixer", 5U) == 0 && name[5] >= '0' && name[5] <= '9') {
+            uint32_t unit = 0U;
+            if (parse_uint_name(name + 5, &unit) && mb_sound_get(unit) != nullptr) {
+                mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 970ULL + unit, DEV_MIXER, 0U,
+                                                unit, nullptr, nullptr);
+                if (vp == nullptr) {
+                    return MB_ENOMEM;
+                }
+                *out = vp;
+                return MB_OK;
+            }
+        }
         for (size_t i = 0U; i < MB_ARRAY_LEN(g_devfs_entries); i++) {
             if (strcmp(g_devfs_entries[i].name, name) == 0) {
                 mb_vnode_t *vp =
@@ -425,6 +487,19 @@ static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *M
     }
     if (pr->kind == DEV_UKBD) {
         *out_read = mb_usb_kbd_read((uint8_t *)buf, len);
+        return MB_OK;
+    }
+    if (pr->kind == DEV_SNDSTAT) {
+        char tmp[1024];
+        size_t total = mb_sound_format_sndstat(tmp, sizeof(tmp));
+        if (offset >= total) {
+            *out_read = 0U;
+            return MB_OK;
+        }
+        size_t avail = total - (size_t)offset;
+        size_t n = (avail < len) ? avail : len;
+        memcpy(buf, tmp + offset, n);
+        *out_read = n;
         return MB_OK;
     }
     if (pr->kind == DEV_RANDOM) {
@@ -533,8 +608,9 @@ static mb_errno_t devfs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNUL
         out->nlink = 1ULL;
         out->rdev = vp->ino;
     } else if (pr->kind == DEV_DRI_CARD || pr->kind == DEV_DRI_RENDER ||
-               pr->kind == DEV_MEDIA_VPU || pr->kind == DEV_ACCEL_NPU) {
-        out->mode = 0660U;
+               pr->kind == DEV_MEDIA_VPU || pr->kind == DEV_ACCEL_NPU ||
+               pr->kind == DEV_INPUT_EVENT || pr->kind == DEV_DSP || pr->kind == DEV_MIXER) {
+        out->mode = 0666U;
         out->nlink = 1ULL;
         out->rdev = vp->ino;
     } else if (pr->static_idx < MB_ARRAY_LEN(g_devfs_entries)) {
@@ -572,7 +648,26 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
     bool in_dri_dir = (dpr != nullptr && dpr->kind == DEV_DRI_DIR);
     bool in_media_dir = (dpr != nullptr && dpr->kind == DEV_MEDIA_DIR);
     bool in_accel_dir = (dpr != nullptr && dpr->kind == DEV_ACCEL_DIR);
+    bool in_input_dir = (dpr != nullptr && dpr->kind == DEV_INPUT_DIR);
     uint64_t pos = index - 2ULL;
+
+    if (in_input_dir) {
+        uint64_t seen = 0ULL;
+        for (uint32_t u = 0U; u < MB_INPUT_MAX_DEVS; u++) {
+            if (mb_input_get(u) == nullptr) {
+                continue;
+            }
+            if (seen == pos) {
+                out->ino = 900ULL + u;
+                out->vtype = MB_VCHR;
+                mb_snprintf(out->name, sizeof(out->name), "event%u", (unsigned int)u);
+                return MB_OK;
+            }
+            seen++;
+        }
+        *out_eof = true;
+        return MB_OK;
+    }
 
     if (in_dri_dir) {
         uint64_t seen = 0ULL;
@@ -689,7 +784,13 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
             memcpy(out->name, "accel", 6U);
             return MB_OK;
         }
-        pos -= 5ULL;
+        if (pos == 5ULL) {
+            out->ino = 55ULL;
+            out->vtype = MB_VDIR;
+            memcpy(out->name, "input", 6U);
+            return MB_OK;
+        }
+        pos -= 6ULL;
         if (pos < MB_ARRAY_LEN(g_devfs_entries)) {
             out->ino = g_devfs_entries[pos].ino;
             out->vtype = MB_VCHR;
@@ -698,6 +799,27 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
             return MB_OK;
         }
         pos -= MB_ARRAY_LEN(g_devfs_entries);
+        uint64_t snd_seen = 0ULL;
+        for (uint32_t u = 0U; u < MB_SOUND_MAX_DEVS; u++) {
+            if (mb_sound_get(u) == nullptr) {
+                continue;
+            }
+            if (snd_seen == pos) {
+                out->ino = 950ULL + u;
+                out->vtype = MB_VCHR;
+                mb_snprintf(out->name, sizeof(out->name), "dsp%u", (unsigned int)u);
+                return MB_OK;
+            }
+            snd_seen++;
+            if (snd_seen == pos) {
+                out->ino = 970ULL + u;
+                out->vtype = MB_VCHR;
+                mb_snprintf(out->name, sizeof(out->name), "mixer%u", (unsigned int)u);
+                return MB_OK;
+            }
+            snd_seen++;
+        }
+        pos -= snd_seen;
     }
 
     mb_spin_lock(&g_devfs_lock);
@@ -792,6 +914,30 @@ static bool devfs_get_accel_dev(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL o
     return false;
 }
 
+static bool devfs_get_av_dev(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
+                             uint32_t *MB_NONNULL out_unit) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    if (pr->kind == DEV_INPUT_EVENT) {
+        *out_kind = 1U;
+        *out_unit = pr->unit;
+        return true;
+    }
+    if (pr->kind == DEV_DSP) {
+        *out_kind = 2U;
+        *out_unit = pr->unit;
+        return true;
+    }
+    if (pr->kind == DEV_MIXER) {
+        *out_kind = 3U;
+        *out_unit = pr->unit;
+        return true;
+    }
+    return false;
+}
+
 static void devfs_reclaim(mb_vnode_t *MB_NONNULL vp) {
     if (vp->parent != nullptr && vp->parent != vp) {
         mb_vnode_release(vp->parent);
@@ -817,6 +963,7 @@ static const mb_vops_t g_devfs_vops = {
     .get_tty = devfs_get_tty,
     .is_bpf = devfs_is_bpf,
     .get_accel_dev = devfs_get_accel_dev,
+    .get_av_dev = devfs_get_av_dev,
     .poll = devfs_poll,
     .reclaim = devfs_reclaim,
 };

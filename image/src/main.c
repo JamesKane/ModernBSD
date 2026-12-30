@@ -22,20 +22,24 @@
 #include <core/mem.h>
 #include <core/power.h>
 #include <drivers/accel.h>
+#include <drivers/input.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
 #include <drivers/pci.h>
 #include <drivers/platform.h>
 #include <drivers/rng.h>
 #include <drivers/sdhci.h>
+#include <drivers/sound.h>
 #include <drivers/usb.h>
 #include <services/accel.h>
 #include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
+#include <services/input.h>
 #include <services/net.h>
 #include <services/netstack.h>
 #include <services/proc.h>
+#include <services/sound.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 #include <machine/graph.h>
@@ -735,6 +739,8 @@ static void run_m3_unbind_test(void) {
 static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_NULLABLE root_from) {
     mb_tty_init();
     mb_devctl_init();
+    mb_input_service_init();
+    mb_sound_service_init();
     mb_net_init();
     mb_vfs_init();
     init_pci_and_geom();
@@ -764,6 +770,23 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     }
     if (mb_accel_npu_get(0U) != nullptr) {
         mb_devctl_notify("+npu0 at sky1_npu0 on platform0\n");
+    }
+    for (uint32_t iu = 0U; iu < MB_INPUT_MAX_DEVS; iu++) {
+        mb_input_dev_t *id = mb_input_get(iu);
+        if (id != nullptr) {
+            char ev[96];
+            mb_snprintf(ev, sizeof(ev), "+event%u at %s\n", (unsigned int)iu, id->phys);
+            mb_devctl_notify(ev);
+        }
+    }
+    for (uint32_t su = 0U; su < MB_SOUND_MAX_DEVS; su++) {
+        mb_sound_dev_t *sd = mb_sound_get(su);
+        if (sd != nullptr) {
+            char ev[96];
+            mb_snprintf(ev, sizeof(ev), "+pcm%u at %s on %s\n", (unsigned int)su, sd->name,
+                        sd->busid);
+            mb_devctl_notify(ev);
+        }
     }
     size_t n_nics = mb_nic_count();
     for (size_t i = 0U; i < n_nics; i++) {

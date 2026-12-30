@@ -7,6 +7,8 @@ mb_c_module(services
     fs/ufs.c
     fs/msdos.c
     accel/accel_svc.c
+    input/input_svc.c
+    sound/sound_svc.c
     geom/geom.c
     event/kqueue.c
     event/inotify.c

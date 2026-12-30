@@ -12,9 +12,11 @@
 #include <mb/mem.h>
 #include <services/accel.h>
 #include <services/event.h>
+#include <services/input.h>
 #include <services/ipc.h>
 #include <services/net.h>
 #include <services/netstack.h>
+#include <services/sound.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
@@ -194,6 +196,50 @@ mb_file_t *MB_NULLABLE mb_file_alloc_npu(uint32_t unit, mb_vnode_t *MB_NULLABLE 
     return f;
 }
 
+mb_file_t *MB_NULLABLE mb_file_alloc_evdev(mb_evdev_client_t *MB_NONNULL cl,
+                                           mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_EVDEV, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_evdev_retain(cl);
+    f->evdev = cl;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_dsp(mb_dsp_client_t *MB_NONNULL cl,
+                                         mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_DSP, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_dsp_retain(cl);
+    f->dsp = cl;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_mixer(uint32_t unit, mb_vnode_t *MB_NULLABLE vp,
+                                           uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_MIXER, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    f->mixer_unit = unit;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags) {
     mb_file_t *f = file_alloc_common(MB_FILE_PROCDESC, open_flags);
@@ -279,6 +325,19 @@ void mb_file_release(mb_file_t *MB_NONNULL f) {
         break;
     case MB_FILE_MEDIA:
     case MB_FILE_NPU:
+    case MB_FILE_MIXER:
+        break;
+    case MB_FILE_EVDEV:
+        if (f->evdev != nullptr) {
+            mb_evdev_release(f->evdev);
+            f->evdev = nullptr;
+        }
+        break;
+    case MB_FILE_DSP:
+        if (f->dsp != nullptr) {
+            mb_dsp_release(f->dsp);
+            f->dsp = nullptr;
+        }
         break;
     case MB_FILE_PROCDESC:
         if (!f->procdesc_daemon && f->procdesc_pid > 1 && g_procdesc_close_cb != nullptr) {
@@ -323,6 +382,9 @@ mb_errno_t mb_file_read(mb_file_t *MB_NONNULL f, void *MB_NONNULL buf, size_t le
     }
     if (f->kind == MB_FILE_BPF && f->bpf != nullptr) {
         return mb_bpf_read(f->bpf, buf, len, nonblock, out_read, ctx);
+    }
+    if (f->kind == MB_FILE_DSP && f->dsp != nullptr) {
+        return mb_dsp_read(f->dsp, buf, len, nonblock, out_read, ctx);
     }
     if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
         uint64_t pos = offset;
@@ -394,6 +456,9 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
     if (f->kind == MB_FILE_BPF && f->bpf != nullptr) {
         return mb_bpf_write(f->bpf, buf, len, out_written);
     }
+    if (f->kind == MB_FILE_DSP && f->dsp != nullptr) {
+        return mb_dsp_write(f->dsp, buf, len, nonblock, out_written, ctx);
+    }
     if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
         uint64_t pos = offset;
         if (!use_offset) {
@@ -458,7 +523,8 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
     if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY || f->kind == MB_FILE_PTY_MASTER ||
         f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY ||
         f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM ||
-        f->kind == MB_FILE_SYNC_FILE || f->kind == MB_FILE_MEDIA || f->kind == MB_FILE_NPU) {
+        f->kind == MB_FILE_SYNC_FILE || f->kind == MB_FILE_MEDIA || f->kind == MB_FILE_NPU ||
+        f->kind == MB_FILE_EVDEV || f->kind == MB_FILE_DSP || f->kind == MB_FILE_MIXER) {
         return MB_ESPIPE;
     }
     uint64_t base = 0ULL;
@@ -551,7 +617,8 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
     }
     if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC ||
         f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM || f->kind == MB_FILE_MEDIA ||
-        f->kind == MB_FILE_NPU) {
+        f->kind == MB_FILE_NPU || f->kind == MB_FILE_EVDEV || f->kind == MB_FILE_DSP ||
+        f->kind == MB_FILE_MIXER) {
         out->vtype = MB_VCHR;
         out->mode = 0600U;
         out->nlink = 1U;
@@ -595,7 +662,12 @@ uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events) {
     case MB_FILE_DRM:
     case MB_FILE_MEDIA:
     case MB_FILE_NPU:
+    case MB_FILE_MIXER:
         return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+    case MB_FILE_EVDEV:
+        return (f->evdev != nullptr) ? mb_evdev_poll(f->evdev, events) : MB_POLLHUP;
+    case MB_FILE_DSP:
+        return (f->dsp != nullptr) ? mb_dsp_poll(f->dsp, events) : MB_POLLHUP;
     case MB_FILE_SYNC_FILE:
         if (f->sync_fence != nullptr && mb_fence_is_done(f->sync_fence)) {
             enum mb_fence_state st = mb_fence_get_state(f->sync_fence);

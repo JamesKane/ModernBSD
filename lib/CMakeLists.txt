@@ -19,5 +19,7 @@ mb_c_module(lib_core
     src/sched.c
     src/power.c
     src/accel.c
+    src/input.c
+    src/sound.c
   DEPS foundation
 )

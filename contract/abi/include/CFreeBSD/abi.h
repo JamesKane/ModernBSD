@@ -113,6 +113,8 @@
 #include <sys/rman.h>
 #include <sys/pciio.h>
 #include <dev/pci/pcireg.h>
+#include <dev/evdev/input.h>
+#include <sys/soundcard.h>
 #include <sys/power.h>
 #include <sys/cpuctl.h>
 #include <sys/pmc.h>

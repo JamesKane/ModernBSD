@@ -148,6 +148,8 @@ typedef struct mb_bpf_desc mb_bpf_desc_t;
 typedef struct mb_drm_client mb_drm_client_t;
 typedef struct mb_buffer mb_buffer_t;
 typedef struct mb_fence mb_fence_t;
+typedef struct mb_evdev_client mb_evdev_client_t;
+typedef struct mb_dsp_client mb_dsp_client_t;
 
 typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
@@ -189,6 +191,8 @@ typedef struct mb_vops {
     bool (*MB_NULLABLE is_bpf)(mb_vnode_t *MB_NONNULL vp);
     bool (*MB_NULLABLE get_accel_dev)(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
                                       uint32_t *MB_NONNULL out_minor);
+    bool (*MB_NULLABLE get_av_dev)(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
+                                   uint32_t *MB_NONNULL out_unit);
     uint16_t (*MB_NULLABLE poll)(mb_vnode_t *MB_NONNULL vp, uint16_t events);
     void (*MB_NULLABLE reclaim)(mb_vnode_t *MB_NONNULL vp);
 } mb_vops_t;
@@ -245,6 +249,9 @@ enum mb_file_kind : uint8_t {
     MB_FILE_SYNC_FILE = 12,
     MB_FILE_MEDIA = 13,
     MB_FILE_NPU = 14,
+    MB_FILE_EVDEV = 15,
+    MB_FILE_DSP = 16,
+    MB_FILE_MIXER = 17,
 };
 
 typedef struct mb_file {
@@ -266,7 +273,10 @@ typedef struct mb_file {
     mb_drm_client_t *MB_NULLABLE drm_client;
     mb_buffer_t *MB_NULLABLE dmabuf;
     mb_fence_t *MB_NULLABLE sync_fence;
+    mb_evdev_client_t *MB_NULLABLE evdev;
+    mb_dsp_client_t *MB_NULLABLE dsp;
     uint32_t accel_unit;
+    uint32_t mixer_unit;
     int32_t procdesc_pid;
     bool procdesc_daemon;
     bool procdesc_exited;
@@ -367,6 +377,12 @@ mb_file_t *MB_NULLABLE mb_file_alloc_media(uint32_t unit, mb_vnode_t *MB_NULLABL
                                            uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_npu(uint32_t unit, mb_vnode_t *MB_NULLABLE vp,
                                          uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_evdev(mb_evdev_client_t *MB_NONNULL cl,
+                                           mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_dsp(mb_dsp_client_t *MB_NONNULL cl,
+                                         mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_mixer(uint32_t unit, mb_vnode_t *MB_NULLABLE vp,
+                                           uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags);
 void mb_file_retain(mb_file_t *MB_NONNULL f);

@@ -11,12 +11,15 @@
 #include <core/mem.h>
 #include <core/power.h>
 #include <drivers/pci.h>
+#include <mb/log.h>
 #include <mb/mem.h>
 #include <services/accel.h>
 #include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
+#include <services/input.h>
 #include <services/net.h>
+#include <services/sound.h>
 
 static mb_errno_t cap_check_relpath(bool cap_mode, const char *MB_NONNULL path) {
     if (!cap_mode) {
@@ -321,6 +324,40 @@ static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len
         *out_total = 0U;
         return MB_OK;
     }
+    if (f->kind == MB_FILE_EVDEV && f->evdev != nullptr) {
+        if (len < sizeof(struct input_event)) {
+            return MB_EINVAL;
+        }
+        size_t max_ev = len / sizeof(struct input_event);
+        if (max_ev > 32U) {
+            max_ev = 32U;
+        }
+        mb_evdev_event_t kev[32];
+        size_t got = 0U;
+        bool nb = (f->open_flags & MB_O_NONBLOCK) != 0U;
+        mb_errno_t err = mb_evdev_read_events(f->evdev, kev, max_ev, nb, &got, ctx);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        struct input_event uev[32];
+        for (size_t i = 0U; i < got; i++) {
+            MB_ABI_ZERO(uev[i]);
+            uev[i].time.tv_sec = (time_t)(kev[i].time_ns / 1000000000ULL);
+            uev[i].time.tv_usec = (suseconds_t)((kev[i].time_ns % 1000000000ULL) / 1000ULL);
+            uev[i].type = kev[i].type;
+            uev[i].code = kev[i].code;
+            uev[i].value = kev[i].value;
+        }
+        size_t bytes = got * sizeof(struct input_event);
+        if (bytes > 0U) {
+            err = arch_copyout(uev, ubuf, bytes);
+            if (mb_is_err(err)) {
+                return err;
+            }
+        }
+        *out_total = bytes;
+        return MB_OK;
+    }
     size_t max_bsz = 65536U;
     size_t bsz = (len < max_bsz) ? len : max_bsz;
     int pool_slot = -1;
@@ -363,6 +400,28 @@ static mb_errno_t do_write_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t le
                                mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     if (len == 0U) {
         *out_total = 0U;
+        return MB_OK;
+    }
+    if (f->kind == MB_FILE_EVDEV && f->evdev != nullptr) {
+        if (len < sizeof(struct input_event)) {
+            return MB_EINVAL;
+        }
+        size_t cnt = len / sizeof(struct input_event);
+        if (cnt > 32U) {
+            cnt = 32U;
+        }
+        struct input_event uev[32];
+        mb_errno_t err = arch_copyin(ubuf, uev, cnt * sizeof(struct input_event));
+        if (mb_is_err(err)) {
+            return err;
+        }
+        for (size_t i = 0U; i < cnt; i++) {
+            err = mb_evdev_write_event(f->evdev, uev[i].type, uev[i].code, uev[i].value);
+            if (mb_is_err(err)) {
+                return err;
+            }
+        }
+        *out_total = cnt * sizeof(struct input_event);
         return MB_OK;
     }
     size_t max_bsz = 65536U;
@@ -514,6 +573,509 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
             return arch_copyout(kbuf, arg_ua, ulen);
         }
         return MB_OK;
+    }
+
+    if (f->kind == MB_FILE_EVDEV && f->evdev != nullptr) {
+        uint8_t grp = (uint8_t)((req >> 8) & 0xffU);
+        uint8_t nr = (uint8_t)(req & 0xffU);
+        size_t ulen = (size_t)((req >> 16) & 0x1fffU);
+        if (grp != (uint8_t)'E') {
+            return MB_ENOTTY;
+        }
+        if (mb_evdev_is_revoked(f->evdev)) {
+            return MB_ENXIO;
+        }
+        mb_input_dev_t *idev = mb_input_get(mb_evdev_unit(f->evdev));
+        if (idev == nullptr) {
+            return MB_ENXIO;
+        }
+        if (req == EVIOCGVERSION) {
+            int ver = EV_VERSION;
+            return arch_copyout(&ver, arg_ua, sizeof(ver));
+        }
+        if (req == EVIOCGID) {
+            struct input_id iid;
+            MB_ABI_ZERO(iid);
+            iid.bustype = idev->bustype;
+            iid.vendor = idev->vendor;
+            iid.product = idev->product;
+            iid.version = idev->version;
+            return arch_copyout(&iid, arg_ua, sizeof(iid));
+        }
+        if (req == EVIOCGREP) {
+            unsigned int rep[2] = { idev->repeat_delay_ms, idev->repeat_period_ms };
+            return arch_copyout(rep, arg_ua, sizeof(rep));
+        }
+        if (req == EVIOCSREP) {
+            unsigned int rep[2] = {};
+            mb_errno_t cerr = arch_copyin(arg_ua, rep, sizeof(rep));
+            if (mb_is_err(cerr)) {
+                return cerr;
+            }
+            idev->repeat_delay_ms = rep[0];
+            idev->repeat_period_ms = rep[1];
+            return MB_OK;
+        }
+        if (req == EVIOCGRAB) {
+            int grab_val = (int)(intptr_t)arg_ua;
+            return mb_evdev_grab(f->evdev, grab_val != 0);
+        }
+        if (req == EVIOCREVOKE) {
+            int rev_val = (int)(intptr_t)arg_ua;
+            if (rev_val != 0) {
+                return MB_EINVAL;
+            }
+            mb_evdev_revoke(f->evdev);
+            return MB_OK;
+        }
+        if (req == EVIOCSCLOCKID) {
+            int cid = 0;
+            mb_errno_t cerr = arch_copyin(arg_ua, &cid, sizeof(cid));
+            if (mb_is_err(cerr)) {
+                return cerr;
+            }
+            mb_evdev_set_clockid(f->evdev, cid);
+            return MB_OK;
+        }
+        if (req == EVIOCGEFFECTS) {
+            int eff = 0;
+            return arch_copyout(&eff, arg_ua, sizeof(eff));
+        }
+        if (nr == 0x06U || nr == 0x07U || nr == 0x08U) { /* GNAME / GPHYS / GUNIQ */
+            const char *src = (nr == 0x06U) ? idev->name : ((nr == 0x07U) ? idev->phys : idev->uniq);
+            size_t slen = strnlen(src, 63U) + 1U;
+            size_t cpy = (ulen < slen) ? ulen : slen;
+            if (cpy == 0U) {
+                return MB_OK;
+            }
+            return arch_copyout(src, arg_ua, cpy);
+        }
+        if (nr == 0x09U || nr == 0x18U || nr == 0x19U || nr == 0x1aU || nr == 0x1bU) {
+            uint8_t zbuf[96] = {};
+            const uint8_t *src = zbuf;
+            size_t slen = sizeof(zbuf);
+            if (nr == 0x09U) {
+                src = idev->prop_bits;
+                slen = sizeof(idev->prop_bits);
+            } else if (nr == 0x18U) {
+                src = idev->key_state;
+                slen = sizeof(idev->key_state);
+            }
+            size_t cpy = (ulen < slen) ? ulen : slen;
+            if (cpy > 0U) {
+                mb_errno_t cerr = arch_copyout(src, arg_ua, cpy);
+                if (mb_is_err(cerr)) {
+                    return cerr;
+                }
+            }
+            if (ulen > cpy && ulen <= 128U) {
+                uint8_t pad[128] = {};
+                return arch_copyout(pad, arg_ua + cpy, ulen - cpy);
+            }
+            return MB_OK;
+        }
+        if (nr >= 0x20U && nr < 0x40U) { /* EVIOCGBIT(ev, len) */
+            uint8_t ev = (uint8_t)(nr - 0x20U);
+            uint8_t zero[96] = {};
+            const uint8_t *src = zero;
+            size_t slen = sizeof(zero);
+            if (ev == 0U) {
+                src = idev->ev_bits;
+                slen = sizeof(idev->ev_bits);
+            } else if (ev == (uint8_t)MB_EV_KEY) {
+                src = idev->key_bits;
+                slen = sizeof(idev->key_bits);
+            } else if (ev == (uint8_t)MB_EV_REL) {
+                src = idev->rel_bits;
+                slen = sizeof(idev->rel_bits);
+            } else if (ev == (uint8_t)MB_EV_ABS) {
+                src = idev->abs_bits;
+                slen = sizeof(idev->abs_bits);
+            }
+            size_t cpy = (ulen < slen) ? ulen : slen;
+            if (cpy > 0U) {
+                mb_errno_t cerr = arch_copyout(src, arg_ua, cpy);
+                if (mb_is_err(cerr)) {
+                    return cerr;
+                }
+            }
+            if (ulen > cpy && ulen <= 128U) {
+                uint8_t pad[128] = {};
+                return arch_copyout(pad, arg_ua + cpy, ulen - cpy);
+            }
+            return MB_OK;
+        }
+        if (nr >= 0x40U && nr < 0x80U) { /* EVIOCGABS(abs) */
+            uint8_t abs_code = (uint8_t)(nr - 0x40U);
+            struct input_absinfo ai;
+            MB_ABI_ZERO(ai);
+            ai.value = idev->absinfo[abs_code].value;
+            ai.minimum = idev->absinfo[abs_code].minimum;
+            ai.maximum = idev->absinfo[abs_code].maximum;
+            ai.fuzz = idev->absinfo[abs_code].fuzz;
+            ai.flat = idev->absinfo[abs_code].flat;
+            ai.resolution = idev->absinfo[abs_code].resolution;
+            return arch_copyout(&ai, arg_ua, sizeof(ai));
+        }
+        if (nr >= 0xc0U) { /* EVIOCSABS(abs) */
+            uint8_t abs_code = (uint8_t)(nr - 0xc0U);
+            struct input_absinfo ai = {};
+            mb_errno_t cerr = arch_copyin(arg_ua, &ai, sizeof(ai));
+            if (mb_is_err(cerr)) {
+                return cerr;
+            }
+            idev->absinfo[abs_code].value = ai.value;
+            idev->absinfo[abs_code].minimum = ai.minimum;
+            idev->absinfo[abs_code].maximum = ai.maximum;
+            idev->absinfo[abs_code].fuzz = ai.fuzz;
+            idev->absinfo[abs_code].flat = ai.flat;
+            idev->absinfo[abs_code].resolution = ai.resolution;
+            return MB_OK;
+        }
+        return MB_ENOTTY;
+    }
+
+    if ((f->kind == MB_FILE_DSP && f->dsp != nullptr) || f->kind == MB_FILE_MIXER) {
+        uint8_t grp = (uint8_t)((req >> 8) & 0xffU);
+        uint8_t nr = (uint8_t)(req & 0xffU);
+        uint32_t unit = (f->kind == MB_FILE_DSP && f->dsp != nullptr) ? mb_dsp_unit(f->dsp)
+                                                                      : f->mixer_unit;
+        if (f->kind == MB_FILE_DSP && mb_dsp_is_dead(f->dsp)) {
+            return MB_ENXIO;
+        }
+        uint32_t res_unit = (unit == UINT32_MAX) ? mb_sound_default_unit() : unit;
+        if (mb_sound_get(res_unit) == nullptr) {
+            return MB_ENXIO;
+        }
+
+        if (grp == (uint8_t)'M') {
+            if (req == SOUND_MIXER_READ_DEVMASK) {
+                int mask = (1 << SOUND_MIXER_VOLUME) | (1 << SOUND_MIXER_PCM) |
+                           (1 << SOUND_MIXER_MIC) | (1 << SOUND_MIXER_RECLEV) |
+                           (1 << SOUND_MIXER_IGAIN) | (1 << SOUND_MIXER_OGAIN);
+                return arch_copyout(&mask, arg_ua, sizeof(mask));
+            }
+            if (req == SOUND_MIXER_READ_STEREODEVS) {
+                int mask = (1 << SOUND_MIXER_VOLUME) | (1 << SOUND_MIXER_PCM) |
+                           (1 << SOUND_MIXER_MIC) | (1 << SOUND_MIXER_RECLEV) |
+                           (1 << SOUND_MIXER_IGAIN) | (1 << SOUND_MIXER_OGAIN);
+                return arch_copyout(&mask, arg_ua, sizeof(mask));
+            }
+            if (req == SOUND_MIXER_READ_RECMASK) {
+                int mask = (1 << SOUND_MIXER_MIC) | (1 << SOUND_MIXER_LINE);
+                return arch_copyout(&mask, arg_ua, sizeof(mask));
+            }
+            if (req == SOUND_MIXER_READ_CAPS) {
+                int caps = SOUND_CAP_EXCL_INPUT;
+                return arch_copyout(&caps, arg_ua, sizeof(caps));
+            }
+            if (req == SOUND_MIXER_READ_RECSRC) {
+                uint32_t mask = 0U;
+                mb_errno_t err = mb_mixer_get_recsrc(res_unit, &mask);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                int v = (int)mask;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SOUND_MIXER_WRITE_RECSRC) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                err = mb_mixer_set_recsrc(res_unit, (uint32_t)v);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                uint32_t cur = 0U;
+                (void)mb_mixer_get_recsrc(res_unit, &cur);
+                v = (int)cur;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SOUND_MIXER_INFO) {
+                mixer_info mi;
+                MB_ABI_ZERO(mi);
+                mb_sound_dev_t *sd = mb_sound_get(res_unit);
+                if (sd != nullptr) {
+                    size_t il = strnlen(sd->name, sizeof(mi.id) - 1U);
+                    memcpy(mi.id, sd->name, il);
+                    size_t nl = strnlen(sd->desc, sizeof(mi.name) - 1U);
+                    memcpy(mi.name, sd->desc, nl);
+                }
+                mi.modify_counter = (int)mb_mixer_modify_counter(res_unit);
+                return arch_copyout(&mi, arg_ua, sizeof(mi));
+            }
+            if (nr < SOUND_MIXER_NRDEVICES) {
+                bool is_wr = (req & 0x80000000ULL) != 0ULL;
+                if (is_wr) {
+                    int v = 0;
+                    mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                    if (mb_is_err(err)) {
+                        return err;
+                    }
+                    uint32_t uv = (uint32_t)v;
+                    err = mb_mixer_write(res_unit, nr, &uv);
+                    if (mb_is_err(err)) {
+                        return err;
+                    }
+                    v = (int)uv;
+                    return arch_copyout(&v, arg_ua, sizeof(v));
+                }
+                uint32_t uv = 0U;
+                mb_errno_t err = mb_mixer_read(res_unit, nr, &uv);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                int v = (int)uv;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            return MB_ENOTTY;
+        }
+
+        if (grp == (uint8_t)'X') {
+            if (req == SNDCTL_SYSINFO) {
+                oss_sysinfo si;
+                MB_ABI_ZERO(si);
+                memcpy(si.product, "ModernBSD OSS", 14U);
+                memcpy(si.version, "4.0", 4U);
+                si.versionnum = SOUND_VERSION;
+                memcpy(si.license, "BSD-2-Clause", 13U);
+                int nd = (int)mb_sound_count();
+                si.numaudios = nd;
+                si.numaudioengines = nd;
+                si.nummixers = nd;
+                si.numcards = nd;
+                return arch_copyout(&si, arg_ua, sizeof(si));
+            }
+            if (req == SNDCTL_AUDIOINFO || req == SNDCTL_AUDIOINFO_EX || req == SNDCTL_ENGINEINFO) {
+                oss_audioinfo ai;
+                MB_ABI_ZERO(ai);
+                if (mb_is_err(arch_copyin(arg_ua, &ai, sizeof(ai)))) {
+                    return MB_EFAULT;
+                }
+                uint32_t qdev = (ai.dev < 0) ? res_unit : (uint32_t)ai.dev;
+                mb_sound_dev_t *sd = mb_sound_get(qdev);
+                if (sd == nullptr) {
+                    return MB_ENXIO;
+                }
+                MB_ABI_ZERO(ai);
+                ai.dev = (int)qdev;
+                size_t nl = strnlen(sd->desc, sizeof(ai.name) - 1U);
+                memcpy(ai.name, sd->desc, nl);
+                ai.caps = PCM_CAP_DUPLEX | PCM_CAP_TRIGGER | PCM_CAP_REALTIME | PCM_CAP_OUTPUT |
+                          PCM_CAP_INPUT;
+                ai.iformats = (int)sd->supported_fmts;
+                ai.oformats = (int)sd->supported_fmts;
+                ai.card_number = (int)qdev;
+                ai.mixer_dev = (int)qdev;
+                ai.enabled = 1;
+                ai.min_rate = (int)sd->min_rate_hz;
+                ai.max_rate = (int)sd->max_rate_hz;
+                ai.min_channels = 1;
+                ai.max_channels = (int)sd->max_channels;
+                mb_snprintf(ai.devnode, sizeof(ai.devnode), "/dev/dsp%u", (unsigned int)qdev);
+                return arch_copyout(&ai, arg_ua, sizeof(ai));
+            }
+            if (req == SNDCTL_MIXERINFO) {
+                oss_mixerinfo mi;
+                MB_ABI_ZERO(mi);
+                if (mb_is_err(arch_copyin(arg_ua, &mi, sizeof(mi)))) {
+                    return MB_EFAULT;
+                }
+                uint32_t qdev = (mi.dev < 0) ? res_unit : (uint32_t)mi.dev;
+                mb_sound_dev_t *sd = mb_sound_get(qdev);
+                if (sd == nullptr) {
+                    return MB_ENXIO;
+                }
+                MB_ABI_ZERO(mi);
+                mi.dev = (int)qdev;
+                size_t il = strnlen(sd->name, sizeof(mi.id) - 1U);
+                memcpy(mi.id, sd->name, il);
+                size_t nl = strnlen(sd->desc, sizeof(mi.name) - 1U);
+                memcpy(mi.name, sd->desc, nl);
+                mi.modify_counter = (int)mb_mixer_modify_counter(qdev);
+                mi.card_number = (int)qdev;
+                mi.enabled = 1;
+                mb_snprintf(mi.devnode, sizeof(mi.devnode), "/dev/mixer%u", (unsigned int)qdev);
+                return arch_copyout(&mi, arg_ua, sizeof(mi));
+            }
+            if (req == SNDCTL_MIX_NRMIX) {
+                int n = (int)mb_sound_count();
+                return arch_copyout(&n, arg_ua, sizeof(n));
+            }
+            return MB_ENOTTY;
+        }
+
+        if (f->kind == MB_FILE_DSP && f->dsp != nullptr && grp == (uint8_t)'P') {
+            if (req == SNDCTL_DSP_RESET) {
+                return mb_dsp_reset(f->dsp, ctx);
+            }
+            if (req == SNDCTL_DSP_SYNC || req == SNDCTL_DSP_POST || req == SNDCTL_DSP_SETDUPLEX) {
+                return mb_dsp_sync(f->dsp, ctx);
+            }
+            if (req == SNDCTL_DSP_NONBLOCK) {
+                f->open_flags |= MB_O_NONBLOCK;
+                return MB_OK;
+            }
+            if (req == SNDCTL_DSP_GETFMTS) {
+                int fmts = (int)MB_AFMT_SUPPORTED;
+                return arch_copyout(&fmts, arg_ua, sizeof(fmts));
+            }
+            if (req == SNDCTL_DSP_SETFMT) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                uint32_t fmt = (uint32_t)v;
+                err = mb_dsp_set_format(f->dsp, &fmt);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                v = (int)fmt;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_SPEED) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                uint32_t hz = (v > 0) ? (uint32_t)v : 0U;
+                err = mb_dsp_set_speed(f->dsp, &hz);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                v = (int)hz;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_CHANNELS) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                uint32_t ch = (v > 0) ? (uint32_t)v : 0U;
+                err = mb_dsp_set_channels(f->dsp, &ch);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                v = (int)ch;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_STEREO) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                uint32_t ch = (v != 0) ? 2U : 1U;
+                err = mb_dsp_set_channels(f->dsp, &ch);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                v = (ch == 2U) ? 1 : 0;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_GETBLKSIZE) {
+                mb_pcm_params_t pm = {};
+                mb_errno_t err = mb_dsp_get_params(f->dsp, &pm);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                int bsz = (int)pm.frag_size;
+                return arch_copyout(&bsz, arg_ua, sizeof(bsz));
+            }
+            if (req == SNDCTL_DSP_SETFRAGMENT) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                err = mb_dsp_set_fragment(f->dsp, (uint32_t)v);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_GETOSPACE || req == SNDCTL_DSP_GETISPACE) {
+                mb_dsp_buf_info_t bi = {};
+                mb_errno_t err = (req == SNDCTL_DSP_GETOSPACE) ? mb_dsp_get_ospace(f->dsp, &bi)
+                                                               : mb_dsp_get_ispace(f->dsp, &bi);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                audio_buf_info abi;
+                MB_ABI_ZERO(abi);
+                abi.fragments = (int)bi.fragments;
+                abi.fragstotal = (int)bi.fragstotal;
+                abi.fragsize = (int)bi.fragsize;
+                abi.bytes = (int)bi.bytes;
+                return arch_copyout(&abi, arg_ua, sizeof(abi));
+            }
+            if (req == SNDCTL_DSP_GETCAPS) {
+                int caps = DSP_CAP_DUPLEX | DSP_CAP_REALTIME | DSP_CAP_TRIGGER | DSP_CAP_MULTI;
+                return arch_copyout(&caps, arg_ua, sizeof(caps));
+            }
+            if (req == SNDCTL_DSP_GETTRIGGER) {
+                int32_t trig = 0;
+                mb_errno_t err = mb_dsp_get_trigger(f->dsp, &trig);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                int v = trig;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_SETTRIGGER) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                return mb_dsp_set_trigger(f->dsp, v);
+            }
+            if (req == SNDCTL_DSP_GETOPTR || req == SNDCTL_DSP_GETIPTR) {
+                mb_dsp_count_info_t ci = {};
+                mb_errno_t err = (req == SNDCTL_DSP_GETOPTR) ? mb_dsp_get_optr(f->dsp, &ci)
+                                                             : mb_dsp_get_iptr(f->dsp, &ci);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                count_info uci;
+                MB_ABI_ZERO(uci);
+                uci.bytes = (int)ci.bytes;
+                uci.blocks = (int)ci.blocks;
+                uci.ptr = (int)ci.ptr;
+                return arch_copyout(&uci, arg_ua, sizeof(uci));
+            }
+            if (req == SNDCTL_DSP_GETODELAY) {
+                int delay = 0;
+                return arch_copyout(&delay, arg_ua, sizeof(delay));
+            }
+            if (req == SNDCTL_DSP_GETPLAYVOL) {
+                uint32_t vol = 0U;
+                mb_errno_t err = mb_dsp_get_playvol(f->dsp, &vol);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                int v = (int)vol;
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+            if (req == SNDCTL_DSP_SETPLAYVOL) {
+                int v = 0;
+                mb_errno_t err = arch_copyin(arg_ua, &v, sizeof(v));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                err = mb_dsp_set_playvol(f->dsp, (uint32_t)v);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                return arch_copyout(&v, arg_ua, sizeof(v));
+            }
+        }
+        return MB_ENOTTY;
     }
 
     if (f->kind == MB_FILE_VNODE && f->vnode != nullptr) {

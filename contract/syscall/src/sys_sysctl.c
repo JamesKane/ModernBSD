@@ -18,12 +18,14 @@
 #include <core/power.h>
 #include <core/vm.h>
 #include <drivers/accel.h>
+#include <drivers/input.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
 #include <drivers/pci.h>
 #include <drivers/platform.h>
 #include <drivers/rng.h>
 #include <drivers/sdhci.h>
+#include <drivers/sound.h>
 #include <drivers/usb.h>
 #include <machine/graph.h>
 #include <mb/log.h>
@@ -32,8 +34,10 @@
 #include <netinet/tcp_var.h>
 #include <services/event.h>
 #include <services/geom.h>
+#include <services/input.h>
 #include <services/net.h>
 #include <services/netstack.h>
+#include <services/sound.h>
 
 /* ---------------- Output Helpers ---------------- */
 
@@ -349,6 +353,12 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
     { "debug.mb.accel.unbind", { CTL_DEBUG, 9030 }, 2U,
       MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A",
       "Trigger mid-stream lease unbind of accel engine (vpu|gpu|disp|npu)" },
+    { "debug.mb.input.unbind", { CTL_DEBUG, 9031 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I",
+      "Trigger forced lease unbind on /dev/input/event<unit>" },
+    { "debug.mb.sound.unbind", { CTL_DEBUG, 9032 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I",
+      "Trigger forced lease unbind on pcm<unit>" },
 
     /* CTL_HW (6) */
     { "hw.machine", { CTL_HW, HW_MACHINE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -527,6 +537,36 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Whether UEFI GOP simpledrm handed over to native display" },
     { "hw.mb.accel.last_unbind_ledger_rem", { CTL_HW, 9298 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD,
       "IU", "Remaining lease ledger entries after last engine unbind" },
+    { "hw.snd.default_unit", { CTL_HW, 9300 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
+      "I", "Default OSS audio device unit" },
+    { "hw.snd.verbose", { CTL_HW, 9301 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "OSS /dev/sndstat verbosity level" },
+    { "hw.snd.maxautovchans", { CTL_HW, 9302 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Maximum automatic virtual audio channels per device" },
+    { "hw.mb.input.devices", { CTL_HW, 9310 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active /dev/input/eventN devices" },
+    { "hw.mb.input.virtio_devices", { CTL_HW, 9311 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active VirtIO input devices" },
+    { "hw.mb.input.usb_hid_devices", { CTL_HW, 9312 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active USB HID input devices" },
+    { "hw.mb.input.total_events", { CTL_HW, 9313 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Total input events delivered" },
+    { "hw.mb.input.last_unbind_ledger_rem", { CTL_HW, 9314 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD,
+      "IU", "Remaining lease ledger entries after last input unbind" },
+    { "hw.mb.sound.devices", { CTL_HW, 9320 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active OSS PCM audio devices" },
+    { "hw.mb.sound.virtio_snd", { CTL_HW, 9321 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active VirtIO Sound devices" },
+    { "hw.mb.sound.hda", { CTL_HW, 9322 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active Intel HD Audio devices" },
+    { "hw.mb.sound.usb_audio", { CTL_HW, 9323 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active USB Audio Class devices" },
+    { "hw.mb.sound.frames_played", { CTL_HW, 9324 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Total PCM audio frames played" },
+    { "hw.mb.sound.frames_captured", { CTL_HW, 9325 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Total PCM audio frames captured" },
+    { "hw.mb.sound.last_unbind_ledger_rem", { CTL_HW, 9326 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD,
+      "IU", "Remaining lease ledger entries after last sound unbind" },
 
     /* CTL_USER (8) */
     { "user.cs_path", { CTL_USER, USER_CS_PATH }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -851,6 +891,9 @@ static bool kp_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx) {
         case MB_FILE_DRM:
         case MB_FILE_MEDIA:
         case MB_FILE_NPU:
+        case MB_FILE_EVDEV:
+        case MB_FILE_DSP:
+        case MB_FILE_MIXER:
             kf->kf_type = KF_TYPE_VNODE;
             if (f->vnode != nullptr) {
                 (void)mb_vfs_realpath(f->vnode, pathbuf, sizeof(pathbuf));
@@ -1188,6 +1231,9 @@ static bool xfile_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx)
         case MB_FILE_DRM:
         case MB_FILE_MEDIA:
         case MB_FILE_NPU:
+        case MB_FILE_EVDEV:
+        case MB_FILE_DSP:
+        case MB_FILE_MIXER:
             xf->xf_type = DTYPE_VNODE;
             break;
         case MB_FILE_DMABUF:
@@ -2500,6 +2546,46 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         return sysctl_out_str(oldp, oldlenp, "ready");
     }
+    static uint32_t g_last_input_unbind_rem = 0U;
+    static uint32_t g_last_sound_unbind_rem = 0U;
+    if (oid[0] == CTL_DEBUG && oid[1] == 9031) { /* debug.mb.input.unbind */
+        int unit = -1;
+        if (newp != 0ULL && newlen >= sizeof(unit)) {
+            mb_errno_t err = arch_copyin(newp, &unit, sizeof(unit));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            if (unit < 0) {
+                return MB_EINVAL;
+            }
+            uint32_t rem = 999U;
+            err = mb_input_force_unbind((uint32_t)unit, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            g_last_input_unbind_rem = rem;
+        }
+        return sysctl_out_i32(oldp, oldlenp, (int32_t)g_last_input_unbind_rem);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9032) { /* debug.mb.sound.unbind */
+        int unit = -1;
+        if (newp != 0ULL && newlen >= sizeof(unit)) {
+            mb_errno_t err = arch_copyin(newp, &unit, sizeof(unit));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            if (unit < 0) {
+                return MB_EINVAL;
+            }
+            uint32_t rem = 999U;
+            err = mb_sound_force_unbind((uint32_t)unit, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            g_last_sound_unbind_rem = rem;
+        }
+        return sysctl_out_i32(oldp, oldlenp, (int32_t)g_last_sound_unbind_rem);
+    }
 
     /* CTL_HW (6) */
     if (oid[0] == CTL_HW) {
@@ -2915,6 +3001,77 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             mb_accel_get_telemetry(&at);
             return sysctl_out_u32(oldp, oldlenp, at.last_unbind_ledger_rem);
         }
+        case 9300: { /* hw.snd.default_unit */
+            if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+                int32_t u = 0;
+                mb_errno_t err = arch_copyin(newp, &u, sizeof(u));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                if (u >= 0) {
+                    mb_sound_set_default_unit((uint32_t)u);
+                }
+            }
+            return sysctl_out_i32(oldp, oldlenp, (int32_t)mb_sound_default_unit());
+        }
+        case 9301: /* hw.snd.verbose */
+            return sysctl_out_i32(oldp, oldlenp, 1);
+        case 9302: /* hw.snd.maxautovchans */
+            return sysctl_out_i32(oldp, oldlenp, 16);
+        case 9310: {
+            mb_input_stats_t is = {};
+            mb_input_get_stats(&is);
+            return sysctl_out_u32(oldp, oldlenp, is.devices_active);
+        }
+        case 9311: {
+            mb_input_stats_t is = {};
+            mb_input_get_stats(&is);
+            return sysctl_out_u32(oldp, oldlenp, is.virtio_devices);
+        }
+        case 9312: {
+            mb_input_stats_t is = {};
+            mb_input_get_stats(&is);
+            return sysctl_out_u32(oldp, oldlenp, is.usb_hid_devices);
+        }
+        case 9313: {
+            mb_input_stats_t is = {};
+            mb_input_get_stats(&is);
+            return sysctl_out_u64(oldp, oldlenp, is.total_events);
+        }
+        case 9314:
+            return sysctl_out_u32(oldp, oldlenp, g_last_input_unbind_rem);
+        case 9320: {
+            mb_sound_stats_t ss = {};
+            mb_sound_get_stats(&ss);
+            return sysctl_out_u32(oldp, oldlenp, ss.devices_active);
+        }
+        case 9321: {
+            mb_sound_stats_t ss = {};
+            mb_sound_get_stats(&ss);
+            return sysctl_out_u32(oldp, oldlenp, ss.virtio_snd_count);
+        }
+        case 9322: {
+            mb_sound_stats_t ss = {};
+            mb_sound_get_stats(&ss);
+            return sysctl_out_u32(oldp, oldlenp, ss.hda_count);
+        }
+        case 9323: {
+            mb_sound_stats_t ss = {};
+            mb_sound_get_stats(&ss);
+            return sysctl_out_u32(oldp, oldlenp, ss.usb_audio_count);
+        }
+        case 9324: {
+            mb_sound_stats_t ss = {};
+            mb_sound_get_stats(&ss);
+            return sysctl_out_u64(oldp, oldlenp, ss.total_frames_played);
+        }
+        case 9325: {
+            mb_sound_stats_t ss = {};
+            mb_sound_get_stats(&ss);
+            return sysctl_out_u64(oldp, oldlenp, ss.total_frames_captured);
+        }
+        case 9326:
+            return sysctl_out_u32(oldp, oldlenp, g_last_sound_unbind_rem);
         default:
             return MB_ENOENT;
         }

@@ -239,10 +239,10 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 - **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).
 - **G8:** Intel Gen 9.5 (`i915`, UHD 630) ported from AbyssBSD-v2 — ✎ **`i915`** (C, P).
 
-### Track H: Input and sound
-- **H1:** `/dev/input` + virtio keyboard/pointer (with G1) — ✎ **`input`** (I, C).
-- **H2:** USB HID (keyboards, mice, touchpads, game controllers; after M6 USB).
-- **H3:** `/dev/dsp` and mixer (virtio, HD Audio, USB audio) — ✎ **`sound`** (I, C, P).
+### Track H: Input and sound (Done 2026-12-30)
+- **H1:** `/dev/input` + virtio keyboard/pointer (`virtio-keyboard`, `virtio-mouse`, `virtio-tablet`, `virtio-multitouch`) — ✎ [**`input`**](lld/input.md) (I, C) — **Done (2026-12-30)**.
+- **H2:** USB HID (keyboards, mice, touchpads/tablets, game controllers under xHCI) — **Done (2026-12-30)**.
+- **H3:** `/dev/dsp`, `/dev/mixer`, `/dev/sndstat` + integer vchan mixer (`virtio-sound`, Intel HD Audio `hdac`, USB Audio Class `uaudio`) — ✎ [**`sound`**](lld/sound.md) (I, C, P) — **Done (2026-12-30)** (verified via `./mb avtest` on `amd64`, `arm64`, `riscv64`; report in [`docs/bringup/track-h-input-sound.md`](bringup/track-h-input-sound.md)).
 
 ### Track K: Native C23 modules (after M4)
 - **K1:** Kernel ELF64 linker (`mb_module_desc_t`, build interface hash, lease-based unload, `kldload`/`kldunload`/preloader) — ✎ **`module-linking`** (I, C). Exit test: load and unload a native C23 driver and filesystem under load.

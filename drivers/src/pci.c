@@ -12,10 +12,12 @@
 #include <core/lease.h>
 #include <drivers/accel.h>
 #include <drivers/block.h>
+#include <drivers/input.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
 #include <drivers/pci.h>
 #include <drivers/sdhci.h>
+#include <drivers/sound.h>
 #include <drivers/usb.h>
 #include <mb/log.h>
 #include <mb/mem.h>
@@ -326,6 +328,19 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
             } else if (vid == 0x1af4U && did == 0x1050U) {
                 if (mb_is_ok(mb_virtio_gpu_attach(pd))) {
                     set_drv_name(pd, "virtio_gpu", 0U);
+                }
+            } else if (vid == 0x1af4U && did == 0x1052U) {
+                uint32_t u = (uint32_t)mb_input_count();
+                if (mb_is_ok(mb_virtio_input_attach(pd))) {
+                    set_drv_name(pd, "virtio_input", u);
+                }
+            } else if (vid == 0x1af4U && did == 0x1059U) {
+                if (mb_is_ok(mb_virtio_snd_attach(pd))) {
+                    set_drv_name(pd, "virtio_snd", 0U);
+                }
+            } else if (pd->class_code == 0x04U && pd->subclass == 0x03U) {
+                if (mb_is_ok(mb_hda_attach(pd))) {
+                    set_drv_name(pd, "hdac", 0U);
                 }
             } else if (pd->class_code == 0x01U && pd->subclass == 0x08U && pd->progif == 0x02U) {
                 uint32_t u = (uint32_t)mb_nvme_count();
