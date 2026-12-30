@@ -23,17 +23,11 @@ arch_probe_read64:
 .globl arch_copy_raw
 .type arch_copy_raw, @function
 arch_copy_raw:
-    testq %rdx, %rdx
+    movq %rdx, %rcx
+    testq %rcx, %rcx
     jz .Lcopy_ok
-.Lcopy_loop:
-.Lcopy_ld:
-    movb (%rsi), %al
-.Lcopy_st:
-    movb %al, (%rdi)
-    incq %rsi
-    incq %rdi
-    decq %rdx
-    jnz .Lcopy_loop
+.Lcopy_rep:
+    rep movsb
 .Lcopy_ok:
     movl $1, %eax
     ret
@@ -65,9 +59,7 @@ arch_cas32_raw:
 .balign 8
     .quad .Lprobe_load
     .quad .Lprobe_fail
-    .quad .Lcopy_ld
-    .quad .Lcopy_fail
-    .quad .Lcopy_st
+    .quad .Lcopy_rep
     .quad .Lcopy_fail
     .quad .Lcas32_op
     .quad .Lcas32_fail

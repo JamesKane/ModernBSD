@@ -23,6 +23,17 @@ arch_probe_read64:
 .globl arch_copy_raw
 .type arch_copy_raw, %function
 arch_copy_raw:
+    cmp x2, #16
+    b.lo .Lcopy_tail_chk
+.Lcopy16_loop:
+.Lcopy16_ld:
+    ldp x3, x4, [x1], #16
+.Lcopy16_st:
+    stp x3, x4, [x0], #16
+    sub x2, x2, #16
+    cmp x2, #16
+    b.hs .Lcopy16_loop
+.Lcopy_tail_chk:
     cbz x2, .Lcopy_ok
 .Lcopy_loop:
 .Lcopy_ld:
@@ -69,6 +80,10 @@ arch_cas32_raw:
 .balign 8
     .quad .Lprobe_load
     .quad .Lprobe_fail
+    .quad .Lcopy16_ld
+    .quad .Lcopy_fail
+    .quad .Lcopy16_st
+    .quad .Lcopy_fail
     .quad .Lcopy_ld
     .quad .Lcopy_fail
     .quad .Lcopy_st

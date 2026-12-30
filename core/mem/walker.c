@@ -32,7 +32,8 @@ static uint8_t choose_leaf_level(const mb_mmu_layout_t *MB_NONNULL lay, uint64_t
 static mb_errno_t map_one_leaf(const mb_mmu_layout_t *MB_NONNULL lay,
                                const mb_pt_ops_t *MB_NONNULL ops, mb_paddr_t root_pa, uint64_t va,
                                uint64_t pa, uint8_t target_level, enum mb_prot prot,
-                               enum mb_memtype memtype, bool user, bool global) {
+                               enum mb_memtype memtype, bool user, bool global,
+                               bool *MB_NULLABLE out_was_present) {
     uint64_t leaf_pte = 0ULL;
     if (!lay->make_leaf((mb_paddr_t){ pa }, target_level, prot, memtype, user, global, &leaf_pte)) {
         return MB_EINVAL;
@@ -61,8 +62,24 @@ static mb_errno_t map_one_leaf(const mb_mmu_layout_t *MB_NONNULL lay,
 
     uint64_t *leaf_tbl = ops->table_va(ops->ctx, cur_pa);
     uint32_t lidx = level_index(va, target_level);
+    if (out_was_present != nullptr) {
+        mb_pte_decoded_t old = lay->decode(leaf_tbl[lidx], target_level);
+        *out_was_present = (old.kind == MB_PTE_LEAF);
+    }
     leaf_tbl[lidx] = leaf_pte;
     return MB_OK;
+}
+
+mb_errno_t mb_pt_map_page_tracked(const mb_mmu_layout_t *MB_NONNULL lay,
+                                  const mb_pt_ops_t *MB_NONNULL ops, mb_paddr_t root_pa,
+                                  mb_kvaddr_t va, mb_paddr_t pa, enum mb_prot prot,
+                                  enum mb_memtype memtype, bool user, bool global,
+                                  bool *MB_NULLABLE out_was_present) {
+    if ((va.raw & 4095ULL) != 0ULL || (pa.raw & 4095ULL) != 0ULL) {
+        return MB_EINVAL;
+    }
+    return map_one_leaf(lay, ops, root_pa, va.raw, pa.raw, 0U, prot, memtype, user, global,
+                        out_was_present);
 }
 
 mb_errno_t mb_pt_map(const mb_mmu_layout_t *MB_NONNULL lay, const mb_pt_ops_t *MB_NONNULL ops,
@@ -78,8 +95,8 @@ mb_errno_t mb_pt_map(const mb_mmu_layout_t *MB_NONNULL lay, const mb_pt_ops_t *M
     uint64_t rem = size;
     while (rem > 0ULL) {
         uint8_t lvl = choose_leaf_level(lay, cur_va, cur_pa, rem);
-        mb_errno_t err =
-            map_one_leaf(lay, ops, root_pa, cur_va, cur_pa, lvl, prot, memtype, user, global);
+        mb_errno_t err = map_one_leaf(lay, ops, root_pa, cur_va, cur_pa, lvl, prot, memtype, user,
+                                      global, nullptr);
         if (mb_is_err(err)) {
             return err;
         }

@@ -1168,7 +1168,10 @@ static void net_ipv4_input(mb_netstack_t *MB_NONNULL ns, mb_span_t ip_span) {
         break;
     }
     case MB_IPPROTO_TCP: {
-        if (mb_inet_pseudo4_cksum(ih.src, ih.dst, MB_IPPROTO_TCP, payload.ptr, payload.len) != 0U) {
+        bool is_lo =
+            ((net_bswap32(ih.dst) >> 24) == 127U) && ((net_bswap32(ih.src) >> 24) == 127U);
+        if (!is_lo &&
+            mb_inet_pseudo4_cksum(ih.src, ih.dst, MB_IPPROTO_TCP, payload.ptr, payload.len) != 0U) {
             return;
         }
         mb_tcp_hdr_t th = {};

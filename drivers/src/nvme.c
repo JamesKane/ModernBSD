@@ -90,7 +90,8 @@ typedef struct {
     mb_dma_map_t acq_dma;
     mb_dma_map_t iosq_dma;
     mb_dma_map_t iocq_dma;
-    mb_dma_map_t prp_dma; /* NVME_MAX_SLOTS x 4 KiB PRP list pages */
+    mb_dma_map_t prp_dma;     /* NVME_MAX_SLOTS x 4 KiB PRP list pages */
+    mb_dma_map_t io_fast_dma; /* NVME_MAX_SLOTS x 4 KiB pre-mapped fast bounce buffers */
 
     uint16_t asq_tail;
     uint16_t acq_head;
@@ -289,7 +290,8 @@ static mb_errno_t nvme_io_chunk(nvme_ctrl_t *MB_NONNULL nv, enum mb_blk_op op, u
 
     mb_dma_map_t data_map = {};
     bool has_data = (op != MB_BLK_FLUSH);
-    if (has_data) {
+    bool use_fast = has_data && len <= 4096U && nv->io_fast_dma.cpu_va != nullptr;
+    if (has_data && !use_fast) {
         enum mb_dma_dir dir = (op == MB_BLK_WRITE) ? MB_DMA_TO_DEVICE : MB_DMA_FROM_DEVICE;
         mb_errno_t derr = mb_dma_map_buffer(nv->lease, &nv->view, buf, len, dir, &data_map);
         if (mb_is_err(derr)) {
@@ -303,7 +305,7 @@ static mb_errno_t nvme_io_chunk(nvme_ctrl_t *MB_NONNULL nv, enum mb_blk_op op, u
     for (;;) {
         if (nv->stopped) {
             mb_spin_unlock(&nv->io_lock);
-            if (has_data) {
+            if (has_data && !use_fast) {
                 mb_dma_unmap_buffer(nv->lease, &data_map, true);
             }
             mb_lease_leave(nv->lease);
@@ -342,25 +344,33 @@ static mb_errno_t nvme_io_chunk(nvme_ctrl_t *MB_NONNULL nv, enum mb_blk_op op, u
         cmd.cdw11 = (uint32_t)(lba >> 32);
         cmd.cdw12 = (nlb > 0U) ? (nlb - 1U) : 0U;
 
-        uint64_t iova = data_map.bus_addr.raw;
-        uint64_t pg_off = iova & 0xfffULL;
-        size_t first_bytes = (size_t)(4096ULL - pg_off);
-        cmd.prp1 = iova;
-        if (len > first_bytes) {
-            size_t rem = len - first_bytes;
-            uint64_t next_pg = (iova & ~0xfffULL) + 4096ULL;
-            if (rem <= 4096U) {
-                cmd.prp2 = next_pg;
-            } else {
-                uint64_t *prp_list = (uint64_t *)((uint8_t *)nv->prp_dma.cpu_va + slot * 4096U);
-                size_t extra_pages = (rem + 4095U) / 4096U;
-                if (extra_pages > 512U) {
-                    extra_pages = 512U;
+        if (use_fast) {
+            uint8_t *fbuf = (uint8_t *)nv->io_fast_dma.cpu_va + slot * 4096U;
+            if (op == MB_BLK_WRITE) {
+                memcpy(fbuf, buf, len);
+            }
+            cmd.prp1 = nv->io_fast_dma.bus_addr.raw + (uint64_t)slot * 4096ULL;
+        } else {
+            uint64_t iova = data_map.bus_addr.raw;
+            uint64_t pg_off = iova & 0xfffULL;
+            size_t first_bytes = (size_t)(4096ULL - pg_off);
+            cmd.prp1 = iova;
+            if (len > first_bytes) {
+                size_t rem = len - first_bytes;
+                uint64_t next_pg = (iova & ~0xfffULL) + 4096ULL;
+                if (rem <= 4096U) {
+                    cmd.prp2 = next_pg;
+                } else {
+                    uint64_t *prp_list = (uint64_t *)((uint8_t *)nv->prp_dma.cpu_va + slot * 4096U);
+                    size_t extra_pages = (rem + 4095U) / 4096U;
+                    if (extra_pages > 512U) {
+                        extra_pages = 512U;
+                    }
+                    for (size_t p = 0U; p < extra_pages; p++) {
+                        prp_list[p] = next_pg + (uint64_t)p * 4096ULL;
+                    }
+                    cmd.prp2 = nv->prp_dma.bus_addr.raw + (uint64_t)slot * 4096ULL;
                 }
-                for (size_t p = 0U; p < extra_pages; p++) {
-                    prp_list[p] = next_pg + (uint64_t)p * 4096ULL;
-                }
-                cmd.prp2 = nv->prp_dma.bus_addr.raw + (uint64_t)slot * 4096ULL;
             }
         }
     }
@@ -369,6 +379,14 @@ static mb_errno_t nvme_io_chunk(nvme_ctrl_t *MB_NONNULL nv, enum mb_blk_op op, u
     atomic_thread_fence(memory_order_seq_cst);
     nv->iosq_tail = (uint16_t)((nv->iosq_tail + 1U) % NVME_IO_QSIZE);
     nvme_write_db(nv, nvme_sq_db_off(nv, 1U), nv->iosq_tail);
+
+    /* Adaptive short spin-poll before sleeping avoids context-switch latency on fast NVMe! */
+    for (uint32_t sp = 0U; sp < 400U && !nv->slots[slot].done && !nv->stopped; sp++) {
+        if (nvme_poll_iocq_locked(nv) && nv->slots[slot].done) {
+            break;
+        }
+        mb_platform_cpu_relax();
+    }
 
     uint64_t poll_step = arch_ticks_freq() / 200ULL;
     if (poll_step == 0ULL) {
@@ -383,12 +401,15 @@ static mb_errno_t nvme_io_chunk(nvme_ctrl_t *MB_NONNULL nv, enum mb_blk_op op, u
 
     mb_errno_t io_err = nv->slots[slot].done ? nv->slots[slot].err : MB_ENXIO;
     bool stopped = nv->stopped;
+    if (use_fast && op == MB_BLK_READ && mb_is_ok(io_err)) {
+        memcpy(buf, (const uint8_t *)nv->io_fast_dma.cpu_va + slot * 4096U, len);
+    }
     nv->slots[slot].in_use = false;
     nv->slots[slot].done = false;
     mb_wait_wake_all(&nv->io_waiters);
     mb_spin_unlock(&nv->io_lock);
 
-    if (has_data) {
+    if (has_data && !use_fast) {
         mb_dma_unmap_buffer(nv->lease, &data_map, !stopped || nv->lease->hw_isolated);
     }
     mb_lease_leave(nv->lease);
@@ -511,6 +532,8 @@ mb_errno_t mb_nvme_attach(const mb_pci_dev_t *MB_NONNULL d) {
         mb_is_err(mb_dma_alloc_coherent(lease, &nv->view, 4096U, &nv->iosq_dma)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &nv->view, 4096U, &nv->iocq_dma)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &nv->view, NVME_MAX_SLOTS * 4096U, &nv->prp_dma)) ||
+        mb_is_err(
+            mb_dma_alloc_coherent(lease, &nv->view, NVME_MAX_SLOTS * 4096U, &nv->io_fast_dma)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &nv->view, 4096U, &id_dma))) {
         mb_lease_end(lease, MB_END_FAILED);
         return MB_ENOMEM;

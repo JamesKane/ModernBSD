@@ -191,6 +191,7 @@ static mb_proc_t *MB_NULLABLE proc_alloc_base(mb_cred_t *MB_NONNULL cred, mb_vno
     mb_sigstate_init(&p->sigs);
     init_default_rlimits(p->rlimits);
     p->cred = cred;
+    atomic_init(&p->fast_flags, cred->cap_mode ? MB_PFLAG_CAPMODE : 0U);
     p->cwd = cwd;
     if (cwd != nullptr) {
         mb_vnode_retain(cwd);
@@ -440,6 +441,13 @@ static void fork_child_entry(void *MB_NULLABLE arg) {
     arch_user_enter(&tf);
 }
 
+static void proc_set_sigs_unpublished(mb_proc_t *MB_NONNULL child,
+                                      const mb_sigstate_t *MB_NONNULL src)
+    __attribute__((no_thread_safety_analysis)) {
+    /* Sound: child is not yet linked into g_all_procs or spawned, so no concurrent reader exists. */
+    child->sigs = *src;
+}
+
 mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_NONNULL tf,
                         int32_t *MB_NONNULL out_child_pid, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) MB_REQUIRES(!&g_proctree_lock) {
@@ -491,30 +499,26 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
         return MB_ENOMEM;
     }
 
-    mb_sigstate_t *tmp_sigs =
-        (mb_sigstate_t *)mb_kmalloc(sizeof(mb_sigstate_t), alignof(mb_sigstate_t));
-    if (tmp_sigs == nullptr) {
-        mb_proc_release(child);
-        return MB_ENOMEM;
-    }
+    /* Child is not published yet, so copy parent's signal table directly without heap temp. */
     mb_spin_lock(&parent->lock);
-    *tmp_sigs = parent->sigs;
+    proc_set_sigs_unpublished(child, &parent->sigs);
     mb_spin_unlock(&parent->lock);
 
     mb_spin_lock(&child->lock);
     child->umask = umask;
-    child->sigs = *tmp_sigs;
     mb_sigset_empty(&child->sigs.pending);
     child->ctty = ctty;
     memcpy(child->rlimits, rlims, sizeof(rlims));
     child->state = MB_PROC_ALIVE;
     mb_spin_unlock(&child->lock);
-    mb_kfree(tmp_sigs, sizeof(mb_sigstate_t), alignof(mb_sigstate_t));
 
     memcpy(child->comm, parent->comm, sizeof(child->comm));
-    memcpy(child->exec_path, parent->exec_path, sizeof(child->exec_path));
-    memcpy(child->args_flat, parent->args_flat, sizeof(child->args_flat));
+    size_t eplen = strnlen(parent->exec_path, sizeof(parent->exec_path) - 1U);
+    memcpy(child->exec_path, parent->exec_path, eplen + 1U);
     child->args_flat_len = parent->args_flat_len;
+    if (parent->args_flat_len > 0U && parent->args_flat_len <= sizeof(child->args_flat)) {
+        memcpy(child->args_flat, parent->args_flat, parent->args_flat_len);
+    }
     child->fork_tf = *tf;
     arch_tf_set_fork_child(&child->fork_tf);
     child->fork_tls = arch_user_get_tls();
@@ -1259,6 +1263,7 @@ void mb_proc_enter_cap_mode(mb_proc_t *MB_NONNULL p) {
         nc->cap_mode = true;
         old = p->cred;
         p->cred = nc;
+        atomic_fetch_or_explicit(&p->fast_flags, MB_PFLAG_CAPMODE, memory_order_release);
     }
     mb_spin_unlock(&p->lock);
     if (old != nullptr) {
@@ -1267,10 +1272,7 @@ void mb_proc_enter_cap_mode(mb_proc_t *MB_NONNULL p) {
 }
 
 bool mb_proc_in_cap_mode(mb_proc_t *MB_NONNULL p) {
-    mb_spin_lock(&p->lock);
-    bool m = p->cred->cap_mode;
-    mb_spin_unlock(&p->lock);
-    return m;
+    return (atomic_load_explicit(&p->fast_flags, memory_order_acquire) & MB_PFLAG_CAPMODE) != 0U;
 }
 
 /* ---------------- Signal Posting, Job Control & ptrace ---------------- */
@@ -1293,6 +1295,7 @@ void mb_proc_post_signal(mb_proc_t *MB_NONNULL p, int signo) MB_REQUIRES(!&g_pro
             mb_wait_wake_all(&p->stop_waiters);
         }
         (void)mb_sigstate_post(&p->sigs, signo);
+        atomic_fetch_or_explicit(&p->fast_flags, MB_PFLAG_SIGPEND, memory_order_release);
     }
     ctty_wake = p->ctty;
     mb_spin_unlock(&p->lock);

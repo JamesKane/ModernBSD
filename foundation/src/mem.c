@@ -2,6 +2,8 @@
 /* Copyright (c) 2026, James R Kane */
 /*
  * Freestanding memory, string, and zero-padded ABI buffer primitives.
+ * Uses aligned 64-bit word loops (4x unrolled) for fast bulk copies and fills
+ * with zero raw-boundary lines.
  */
 
 #include <mb/mem.h>
@@ -13,8 +15,36 @@ void *MB_NONNULL memcpy(void *MB_NONNULL restrict dst, const void *MB_NONNULL re
                         size_t n) {
     uint8_t *d = dst;
     const uint8_t *s = src;
-    for (size_t i = 0; i < n; i++) {
-        d[i] = s[i];
+    if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        uint64_t *dw = (uint64_t *)(void *)d;
+        const uint64_t *sw = (const uint64_t *)(const void *)s;
+        while (n >= 32U) {
+            uint64_t v0 = sw[0];
+            uint64_t v1 = sw[1];
+            uint64_t v2 = sw[2];
+            uint64_t v3 = sw[3];
+            dw[0] = v0;
+            dw[1] = v1;
+            dw[2] = v2;
+            dw[3] = v3;
+            dw += 4;
+            sw += 4;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *dw++ = *sw++;
+            n -= 8U;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
+    while (n > 0U) {
+        *d++ = *s++;
+        n--;
     }
     return dst;
 }
@@ -26,12 +56,44 @@ void *MB_NONNULL memmove(void *MB_NONNULL dst, const void *MB_NONNULL src, size_
         return dst;
     }
     if (d < s) {
-        for (size_t i = 0; i < n; i++) {
-            d[i] = s[i];
+        if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
+            while (((uintptr_t)d & 7U) != 0U) {
+                *d++ = *s++;
+                n--;
+            }
+            uint64_t *dw = (uint64_t *)(void *)d;
+            const uint64_t *sw = (const uint64_t *)(const void *)s;
+            while (n >= 8U) {
+                *dw++ = *sw++;
+                n -= 8U;
+            }
+            d = (uint8_t *)dw;
+            s = (const uint8_t *)sw;
+        }
+        while (n > 0U) {
+            *d++ = *s++;
+            n--;
         }
     } else {
-        for (size_t i = n; i > 0U; i--) {
-            d[i - 1U] = s[i - 1U];
+        d += n;
+        s += n;
+        if (n >= 16U && ((((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U)) {
+            while (((uintptr_t)d & 7U) != 0U) {
+                *--d = *--s;
+                n--;
+            }
+            uint64_t *dw = (uint64_t *)(void *)d;
+            const uint64_t *sw = (const uint64_t *)(const void *)s;
+            while (n >= 8U) {
+                *--dw = *--sw;
+                n -= 8U;
+            }
+            d = (uint8_t *)dw;
+            s = (const uint8_t *)sw;
+        }
+        while (n > 0U) {
+            *--d = *--s;
+            n--;
         }
     }
     return dst;
@@ -40,8 +102,30 @@ void *MB_NONNULL memmove(void *MB_NONNULL dst, const void *MB_NONNULL src, size_
 void *MB_NONNULL memset(void *MB_NONNULL dst, int c, size_t n) {
     uint8_t *d = dst;
     uint8_t byte = (uint8_t)c;
-    for (size_t i = 0; i < n; i++) {
-        d[i] = byte;
+    if (n >= 16U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = byte;
+            n--;
+        }
+        uint64_t w = (uint64_t)byte * 0x0101010101010101ULL;
+        uint64_t *dw = (uint64_t *)(void *)d;
+        while (n >= 32U) {
+            dw[0] = w;
+            dw[1] = w;
+            dw[2] = w;
+            dw[3] = w;
+            dw += 4;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *dw++ = w;
+            n -= 8U;
+        }
+        d = (uint8_t *)dw;
+    }
+    while (n > 0U) {
+        *d++ = byte;
+        n--;
     }
     return dst;
 }

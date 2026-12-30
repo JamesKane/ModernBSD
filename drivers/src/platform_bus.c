@@ -8,8 +8,10 @@
 
 #include <arch/platform.h>
 #include <core/lease.h>
+#include <core/power.h>
 #include <drivers/platform.h>
 #include <drivers/sdhci.h>
+#include <lib/power.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <mb/mmio.h>
@@ -117,36 +119,45 @@ static mb_errno_t scmi_call(uint8_t proto_id, uint8_t msg_id, const uint32_t *MB
     }
 
     uint32_t rlen = mb_reg_read32(&g_scmi.shmem, ((mb_reg_ro32_t){ .offset = 0x14U }));
-    int32_t scmi_st = (int32_t)mb_reg_read32(&g_scmi.shmem, ((mb_reg_ro32_t){ .offset = 0x1cU }));
-    size_t pay_words = (rlen >= 8U) ? ((rlen - 8U) / 4U) : 0U;
-    if (pay_words > max_resp_words) {
-        pay_words = max_resp_words;
+    uint32_t raw_words[10] = {};
+    size_t read_words = (rlen >= 8U && rlen <= 40U) ? (size_t)(rlen / 4U) : 2U;
+    if (read_words > 10U) {
+        read_words = 10U;
     }
-    if (resp != nullptr) {
-        for (size_t i = 0U; i < pay_words; i++) {
-            resp[i] = mb_reg_read32(&g_scmi.shmem,
-                                    ((mb_reg_ro32_t){ .offset = (uint32_t)(0x20U + i * 4U) }));
-        }
+    for (size_t i = 0U; i < read_words; i++) {
+        raw_words[i] = mb_reg_read32(&g_scmi.shmem,
+                                     ((mb_reg_ro32_t){ .offset = (uint32_t)(0x18U + i * 4U) }));
     }
     mb_live_regs_release(&g_scmi.shmem);
     mb_spin_unlock(&g_scmi.lock);
 
-    if (out_words != nullptr) {
-        *out_words = pay_words;
+    mb_scmi_reply_t rep = {};
+    mb_errno_t verr = mb_scmi_validate_reply(raw_words, read_words, hdr, rlen, &rep);
+    if (mb_is_err(verr)) {
+        return verr;
     }
-    return (scmi_st == 0) ? MB_OK : MB_EIO;
+    size_t copy_words = (rep.payload_words < max_resp_words) ? rep.payload_words : max_resp_words;
+    if (resp != nullptr) {
+        for (size_t i = 0U; i < copy_words; i++) {
+            resp[i] = rep.payload[i];
+        }
+    }
+    if (out_words != nullptr) {
+        *out_words = copy_words;
+    }
+    return MB_OK;
 }
 
 mb_errno_t mb_scmi_power_set(uint32_t domain_id, uint32_t state) {
     uint32_t req[3] = { 0U, domain_id, state };
-    return scmi_call(0x11U /* POWER */, 0x04U /* STATE_SET */, req, 3U, nullptr, 0U, nullptr);
+    return scmi_call(MB_SCMI_PROTO_POWER, 0x04U /* STATE_SET */, req, 3U, nullptr, 0U, nullptr);
 }
 
 mb_errno_t mb_scmi_clock_rate_get(uint32_t clock_id, uint64_t *MB_NONNULL out_hz) {
     uint32_t req[1] = { clock_id };
     uint32_t resp[2] = {};
     size_t nw = 0U;
-    mb_errno_t err = scmi_call(0x14U /* CLOCK */, 0x06U /* RATE_GET */, req, 1U, resp, 2U, &nw);
+    mb_errno_t err = scmi_call(MB_SCMI_PROTO_CLOCK, 0x06U /* RATE_GET */, req, 1U, resp, 2U, &nw);
     if (mb_is_ok(err)) {
         *out_hz = (uint64_t)resp[0] | ((uint64_t)resp[1] << 32);
     }
@@ -155,8 +166,68 @@ mb_errno_t mb_scmi_clock_rate_get(uint32_t clock_id, uint64_t *MB_NONNULL out_hz
 
 mb_errno_t mb_scmi_perf_level_set(uint32_t domain_id, uint32_t level) {
     uint32_t req[2] = { domain_id, level };
-    return scmi_call(0x13U /* PERF */, 0x07U /* LEVEL_SET */, req, 2U, nullptr, 0U, nullptr);
+    return scmi_call(MB_SCMI_PROTO_PERF, 0x07U /* LEVEL_SET */, req, 2U, nullptr, 0U, nullptr);
 }
+
+static mb_errno_t scmi_peer_power_set(void *MB_NULLABLE ctx, uint32_t domain_id, bool on) {
+    (void)ctx;
+    /* SCMI Power State: bit 30 = 0 (ON), bit 30 = 1 (OFF). */
+    return mb_scmi_power_set(domain_id, on ? 0U : (1U << 30));
+}
+
+static mb_errno_t scmi_peer_clock_set(void *MB_NULLABLE ctx, uint32_t clock_id, bool enable,
+                                      uint64_t rate_hz) {
+    (void)ctx;
+    uint32_t cfg[2] = { clock_id, enable ? 1U : 0U };
+    mb_errno_t err = scmi_call(MB_SCMI_PROTO_CLOCK, 0x07U /* CONFIG_SET */, cfg, 2U, nullptr, 0U,
+                               nullptr);
+    if (mb_is_ok(err) && enable && rate_hz > 0ULL) {
+        uint32_t rreq[4] = { 0U, clock_id, (uint32_t)(rate_hz & 0xffffffffULL),
+                             (uint32_t)(rate_hz >> 32) };
+        (void)scmi_call(MB_SCMI_PROTO_CLOCK, 0x05U /* RATE_SET */, rreq, 4U, nullptr, 0U, nullptr);
+    }
+    return err;
+}
+
+static mb_errno_t scmi_peer_reset_set(void *MB_NULLABLE ctx, uint32_t reset_id, bool assert_reset) {
+    (void)ctx;
+    uint32_t req[3] = { reset_id, assert_reset ? 2U : 0U, 0U };
+    return scmi_call(MB_SCMI_PROTO_RESET, 0x04U /* RESET */, req, 3U, nullptr, 0U, nullptr);
+}
+
+static mb_errno_t scmi_peer_perf_set(void *MB_NULLABLE ctx, uint32_t perf_id, uint32_t freq_khz) {
+    (void)ctx;
+    return mb_scmi_perf_level_set(perf_id, freq_khz);
+}
+
+static mb_errno_t scmi_peer_sensor_read(void *MB_NULLABLE ctx, uint32_t sensor_id,
+                                        int32_t *MB_NONNULL out_mc) {
+    (void)ctx;
+    uint32_t req[2] = { sensor_id, 0U };
+    uint32_t resp[2] = {};
+    size_t nw = 0U;
+    mb_errno_t err = scmi_call(MB_SCMI_PROTO_SENSOR, 0x06U /* READING_GET */, req, 2U, resp, 2U,
+                               &nw);
+    if (mb_is_err(err) || nw < 2U) {
+        return mb_is_err(err) ? err : MB_EPROTO;
+    }
+    int64_t v = (int64_t)((uint64_t)resp[0] | ((uint64_t)resp[1] << 32));
+    if (v < -40000LL || v > 150000LL) {
+        return MB_ERANGE;
+    }
+    *out_mc = (int32_t)v;
+    return MB_OK;
+}
+
+static const mb_power_peer_ops_t g_scmi_power_peer_ops = {
+    .name = "scmi-v2",
+    .power_set = scmi_peer_power_set,
+    .clock_set = scmi_peer_clock_set,
+    .reset_set = scmi_peer_reset_set,
+    .perf_set = scmi_peer_perf_set,
+    .sensor_read = scmi_peer_sensor_read,
+    .fan_set = nullptr,
+};
 
 /* ---------------- DesignWare APB I2C Master ---------------- */
 
@@ -325,6 +396,7 @@ void mb_platform_bus_init(const mb_graph_t *MB_NONNULL g) {
                     memcpy(g_scmi.vendor, vwords, sizeof(g_scmi.vendor) - 1U);
                     g_scmi.vendor[sizeof(g_scmi.vendor) - 1U] = '\0';
                 }
+                mb_power_register_peer(&g_scmi_power_peer_ops, &g_scmi);
                 mb_logf("  platform: SCMI v2.0 peer ready (vendor=%s)\n",
                         g_scmi.vendor[0] != '\0' ? g_scmi.vendor : "generic");
             }

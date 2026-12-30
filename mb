@@ -6,6 +6,10 @@
 # Shell only because something must bootstrap the host C23 tool once.
 set -eu
 cd "$(dirname "$0")"
+if [ -x /usr/bin/clang ]; then
+    PATH="/usr/bin:$PATH"
+    export PATH
+fi
 mkdir -p build/tools build/tmp build/logs
 TMPDIR="${MB_TMPDIR:-$PWD/build/tmp}"
 export TMPDIR

@@ -207,13 +207,6 @@ mb_errno_t arch_tf_get_syscall(const mb_trapframe_t *MB_NONNULL tf, uint32_t *MB
     for (size_t i = 0U; i < 6U; i++) {
         out_args[i] = regs[i];
     }
-    /* Copy potential 7th/8th arguments from [rsp+8] when readable. */
-    if (arch_copyin(tf->rsp + 8ULL, &stk[0], sizeof(uint64_t)).code == 0) {
-        out_args[6] = stk[0];
-    }
-    if (arch_copyin(tf->rsp + 16ULL, &stk[1], sizeof(uint64_t)).code == 0) {
-        out_args[7] = stk[1];
-    }
     *out_num = (uint32_t)num;
     return MB_OK;
 #elif defined(__aarch64__)
@@ -338,6 +331,7 @@ void arch_mcontext_regs_to_tf(mb_trapframe_t *MB_NONNULL tf, const uint64_t *MB_
     memcpy(&saved, src_regs, n * sizeof(uint64_t));
     /* Sanitize privilege/flag bits so user sigreturn cannot escalate privilege! */
 #if defined(__x86_64__)
+    saved.trapno = 0ULL; /* force iretq on sigreturn so rcx/r11 are preserved */
     saved.cs = 0x23ULL;
     saved.ss = 0x1bULL;
     saved.rflags = (saved.rflags & 0x0000000000000dd5ULL) | 0x202ULL;

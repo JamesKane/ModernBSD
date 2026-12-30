@@ -9,6 +9,7 @@
 #include <sys/disk.h>
 #include <arch/platform.h>
 #include <core/mem.h>
+#include <core/power.h>
 #include <drivers/pci.h>
 #include <mb/mem.h>
 #include <services/event.h>
@@ -280,6 +281,38 @@ static mb_errno_t do_open_common(mb_proc_t *MB_NONNULL p, int dirfd, uint64_t pa
     return err;
 }
 
+/* Reusable 64 KiB I/O bounce buffer pool (avoids 16-page buddy zeroing per read/write). */
+constexpr size_t IO_POOL_SLOTS = 8U;
+constexpr size_t IO_POOL_BUF_SZ = 65536U;
+static alignas(64) uint8_t g_io_pool[IO_POOL_SLOTS][IO_POOL_BUF_SZ];
+static atomic_uint_least32_t g_io_pool_mask = 0U;
+
+static uint8_t *MB_NULLABLE io_buf_acquire(size_t bsz, int *MB_NONNULL out_slot) {
+    if (bsz <= IO_POOL_BUF_SZ) {
+        uint32_t cur = atomic_load_explicit(&g_io_pool_mask, memory_order_relaxed);
+        while (cur != ((1U << IO_POOL_SLOTS) - 1U)) {
+            uint32_t free_bits = ~cur & ((1U << IO_POOL_SLOTS) - 1U);
+            uint32_t slot = (uint32_t)__builtin_ctz(free_bits);
+            uint32_t next = cur | (1U << slot);
+            if (atomic_compare_exchange_weak_explicit(&g_io_pool_mask, &cur, next,
+                                                      memory_order_acquire, memory_order_relaxed)) {
+                *out_slot = (int)slot;
+                return g_io_pool[slot];
+            }
+        }
+    }
+    *out_slot = -1;
+    return (uint8_t *)mb_kmalloc(bsz, 64U);
+}
+
+static void io_buf_release(uint8_t *MB_NONNULL buf, size_t bsz, int slot) {
+    if (slot >= 0) {
+        atomic_fetch_and_explicit(&g_io_pool_mask, ~(1U << (uint32_t)slot), memory_order_release);
+    } else {
+        mb_kfree(buf, bsz, 64U);
+    }
+}
+
 static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len, bool use_off,
                               uint64_t off, size_t *MB_NONNULL out_total,
                               mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
@@ -287,11 +320,10 @@ static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len
         *out_total = 0U;
         return MB_OK;
     }
-    size_t max_bsz =
-        (f->kind == MB_FILE_BPF || f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_PIPE) ? 65536U
-                                                                                         : 4096U;
+    size_t max_bsz = 65536U;
     size_t bsz = (len < max_bsz) ? len : max_bsz;
-    uint8_t *kbuf = (uint8_t *)mb_kmalloc(bsz, 64U);
+    int pool_slot = -1;
+    uint8_t *kbuf = io_buf_acquire(bsz, &pool_slot);
     if (kbuf == nullptr) {
         return MB_ENOMEM;
     }
@@ -320,7 +352,7 @@ static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len
             break;
         }
     }
-    mb_kfree(kbuf, bsz, 64U);
+    io_buf_release(kbuf, bsz, pool_slot);
     *out_total = total;
     return err;
 }
@@ -332,11 +364,10 @@ static mb_errno_t do_write_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t le
         *out_total = 0U;
         return MB_OK;
     }
-    size_t max_bsz =
-        (f->kind == MB_FILE_BPF || f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_PIPE) ? 65536U
-                                                                                         : 4096U;
+    size_t max_bsz = 65536U;
     size_t bsz = (len < max_bsz) ? len : max_bsz;
-    uint8_t *kbuf = (uint8_t *)mb_kmalloc(bsz, 64U);
+    int pool_slot = -1;
+    uint8_t *kbuf = io_buf_acquire(bsz, &pool_slot);
     if (kbuf == nullptr) {
         return MB_ENOMEM;
     }
@@ -361,7 +392,7 @@ static mb_errno_t do_write_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t le
             break;
         }
     }
-    mb_kfree(kbuf, bsz, 64U);
+    io_buf_release(kbuf, bsz, pool_slot);
     *out_total = total;
     return err;
 }
@@ -479,6 +510,26 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
                 }
             }
             return arch_copyout(&avail, arg_ua, sizeof(avail));
+        }
+        if (strcmp(f->vnode->name, "acpi") == 0) {
+            /* FreeBSD dev/acpica/acpiio.h ioctl numbers used by powerd(8) and acpiconf(8). */
+            constexpr uint64_t MB_ACPIIO_ACAD_GET_STATUS = 0x40045001ULL;
+            constexpr uint64_t MB_ACPIIO_BATT_GET_UNITS = 0x40044201ULL;
+            constexpr uint64_t MB_ACPIIO_REQSLPSTATE = 0x80045003ULL;
+            if (req == MB_ACPIIO_ACAD_GET_STATUS) {
+                mb_power_telemetry_t pt = {};
+                mb_power_get_telemetry(&pt);
+                int status = pt.ac_online ? 1 : 0;
+                return arch_copyout(&status, arg_ua, sizeof(status));
+            }
+            if (req == MB_ACPIIO_BATT_GET_UNITS) {
+                int units = 0;
+                return arch_copyout(&units, arg_ua, sizeof(units));
+            }
+            if (req == MB_ACPIIO_REQSLPSTATE) {
+                return MB_EOPNOTSUPP;
+            }
+            return MB_ENOTTY;
         }
         if (req == PCIOCGETCONF && strcmp(f->vnode->name, "pci") == 0) {
             struct pci_conf_io cio = {};
@@ -1207,11 +1258,28 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         enum mb_seek_whence w = MB_SEEK_SET;
-        if ((int)args[2] == SEEK_CUR) {
+        int raw_w = (int)args[2];
+        if (raw_w == SEEK_CUR) {
             w = MB_SEEK_CUR;
-        } else if ((int)args[2] == SEEK_END) {
+        } else if (raw_w == SEEK_END) {
             w = MB_SEEK_END;
-        } else if ((int)args[2] != SEEK_SET) {
+        } else if (raw_w == SEEK_DATA || raw_w == SEEK_HOLE) {
+            mb_vattr_t st = {};
+            err = mb_file_stat(f, &st);
+            int64_t off_in = (int64_t)args[1];
+            if (mb_is_err(err) || off_in < 0 || (uint64_t)off_in >= st.size) {
+                mb_file_release(f);
+                *out_err = mb_is_err(err) ? err : MB_ENXIO;
+                return true;
+            }
+            uint64_t target = (raw_w == SEEK_DATA) ? (uint64_t)off_in : st.size;
+            uint64_t pos = 0ULL;
+            err = mb_file_lseek(f, (int64_t)target, MB_SEEK_SET, &pos);
+            mb_file_release(f);
+            *out_err = err;
+            ret->r0 = pos;
+            return true;
+        } else if (raw_w != SEEK_SET) {
             mb_file_release(f);
             *out_err = MB_EINVAL;
             return true;
@@ -2043,14 +2111,35 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
     case SYS_fpathconf:
     case SYS_lpathconf: {
         int name = (int)args[1];
-        if (name == _PC_NAME_MAX) {
+        switch (name) {
+        case _PC_LINK_MAX:
+            ret->r0 = 32767ULL;
+            break;
+        case _PC_NAME_MAX:
             ret->r0 = 255ULL;
-        } else if (name == _PC_PATH_MAX) {
+            break;
+        case _PC_PATH_MAX:
             ret->r0 = 1024ULL;
-        } else if (name == _PC_PIPE_BUF) {
+            break;
+        case _PC_PIPE_BUF:
             ret->r0 = 4096ULL;
-        } else {
+            break;
+        case _PC_ALLOC_SIZE_MIN:
+        case _PC_REC_INCR_XFER_SIZE:
+        case _PC_REC_MIN_XFER_SIZE:
+        case _PC_REC_XFER_ALIGN:
+        case _PC_MIN_HOLE_SIZE:
+            ret->r0 = 4096ULL;
+            break;
+        case _PC_REC_MAX_XFER_SIZE:
+            ret->r0 = 65536ULL;
+            break;
+        case _PC_SYMLINK_MAX:
+            ret->r0 = 1024ULL;
+            break;
+        default:
             ret->r0 = 1ULL;
+            break;
         }
         return true;
     }

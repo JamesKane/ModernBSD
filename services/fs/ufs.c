@@ -17,7 +17,7 @@
 #include <mb/mem.h>
 #include <services/fs.h>
 
-constexpr size_t UFS_MAX_VNODES = 512U;
+constexpr size_t UFS_MAX_VNODES = 2048U;
 
 typedef struct ufs_mount ufs_mount_t;
 
@@ -30,7 +30,16 @@ typedef struct ufs_node {
     uint64_t target_size;
     mb_vm_object_t *MB_NULLABLE vm_obj;
     mb_vnode_t *MB_NULLABLE vp;
+    uint8_t *MB_NULLABLE dir_cache;
+    size_t dir_cache_len;
+    uint8_t *MB_NULLABLE ib0_cache;
+    size_t ib0_cache_len;
+    mb_list_t dirty_link;
+    bool dir_dirty;
     bool unlinked;
+    bool di_dirty;
+    bool dirty_pin;
+    bool on_disk;
 } ufs_node_t;
 
 struct ufs_mount {
@@ -42,9 +51,14 @@ struct ufs_mount {
     uint8_t sb_raw[MB_UFS_SBLOCK_SIZE];
     uint8_t *MB_NULLABLE csum_raw;
     size_t csum_len;
+    uint8_t *MB_NULLABLE *MB_NULLABLE cg_cache;
+    bool *MB_NULLABLE cg_dirty;
+    size_t cg_io_size;
+    bool sb_dirty;
     bool read_only;
 
     mb_spinlock_t cache_lock;
+    mb_list_t dirty_list MB_GUARDED_BY(cache_lock);
     ufs_node_t *MB_NULLABLE vcache[UFS_MAX_VNODES] MB_GUARDED_BY(cache_lock);
 };
 
@@ -150,10 +164,72 @@ static mb_errno_t ufs_write_sb(ufs_mount_t *MB_NONNULL um, mb_sleepable_t *MB_NO
     mb_ufs_sb_encode(&um->sb, um->sb_raw, sizeof(um->sb_raw));
     size_t sb_io = (size_t)um->sb.sbsize;
     mb_errno_t err = ufs_dev_write(um, um->sb_loc, um->sb_raw, sb_io, ctx);
-    if (mb_is_err(err)) {
-        return err;
+    if (mb_is_ok(err)) {
+        um->sb_dirty = false;
     }
-    return ufs_dev_flush(um, ctx);
+    return err;
+}
+
+static mb_errno_t ufs_cg_get(ufs_mount_t *MB_NONNULL um, uint32_t cgx,
+                             uint8_t *MB_NULLABLE *MB_NONNULL out_buf,
+                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    if (cgx >= um->sb.ncg) {
+        return MB_EINVAL;
+    }
+    if (um->cg_cache == nullptr) {
+        size_t ncg = (size_t)um->sb.ncg;
+        um->cg_cache =
+            (uint8_t **)mb_kmalloc(ncg * sizeof(uint8_t *), alignof(uint8_t *));
+        um->cg_dirty = (bool *)mb_kmalloc(ncg * sizeof(bool), alignof(bool));
+        if (um->cg_cache == nullptr || um->cg_dirty == nullptr) {
+            if (um->cg_cache != nullptr) {
+                mb_kfree(um->cg_cache, ncg * sizeof(uint8_t *), alignof(uint8_t *));
+                um->cg_cache = nullptr;
+            }
+            if (um->cg_dirty != nullptr) {
+                mb_kfree(um->cg_dirty, ncg * sizeof(bool), alignof(bool));
+                um->cg_dirty = nullptr;
+            }
+            return MB_ENOMEM;
+        }
+        memset(um->cg_cache, 0, ncg * sizeof(uint8_t *));
+        memset(um->cg_dirty, 0, ncg * sizeof(bool));
+        um->cg_io_size = ((size_t)um->sb.cgsize + 511U) & ~(size_t)511U;
+    }
+    if (um->cg_cache[cgx] == nullptr) {
+        uint8_t *buf = (uint8_t *)mb_kmalloc(um->cg_io_size, 64U);
+        if (buf == nullptr) {
+            return MB_ENOMEM;
+        }
+        uint64_t cgoff = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_cg_tod(&um->sb, cgx));
+        mb_errno_t err = ufs_dev_read(um, cgoff, buf, um->cg_io_size, ctx);
+        if (mb_is_err(err)) {
+            mb_kfree(buf, um->cg_io_size, 64U);
+            return err;
+        }
+        um->cg_cache[cgx] = buf;
+        um->cg_dirty[cgx] = false;
+    }
+    *out_buf = um->cg_cache[cgx];
+    return MB_OK;
+}
+
+static mb_errno_t ufs_flush_cgs(ufs_mount_t *MB_NONNULL um, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
+    if (um->read_only || um->cg_cache == nullptr || um->cg_dirty == nullptr) {
+        return MB_OK;
+    }
+    for (uint32_t cgx = 0U; cgx < um->sb.ncg; cgx++) {
+        if (um->cg_dirty[cgx] && um->cg_cache[cgx] != nullptr) {
+            uint64_t cgoff = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_cg_tod(&um->sb, cgx));
+            mb_errno_t err = ufs_dev_write(um, cgoff, um->cg_cache[cgx], um->cg_io_size, ctx);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            um->cg_dirty[cgx] = false;
+        }
+    }
+    return MB_OK;
 }
 
 static void ufs_update_cg_summary(ufs_mount_t *MB_NONNULL um, uint32_t cgx,
@@ -227,11 +303,7 @@ static mb_errno_t ufs_write_dinode(ufs_mount_t *MB_NONNULL um, uint32_t ino,
         return err;
     }
     mb_ufs2_dinode_encode(&um->sb, di, sec + in_sec, MB_UFS2_DINODE_SIZE);
-    err = ufs_dev_write(um, sec_off, sec, sizeof(sec), ctx);
-    if (mb_is_err(err)) {
-        return err;
-    }
-    return ufs_dev_flush(um, ctx);
+    return ufs_dev_write(um, sec_off, sec, sizeof(sec), ctx);
 }
 
 /* Allocate 1..fs_frag contiguous fragments within a single block and zero them on disk. */
@@ -242,16 +314,11 @@ static mb_errno_t ufs_alloc_frags(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
         return MB_EINVAL;
     }
     size_t cgsz = (size_t)um->sb.cgsize;
-    size_t cgio = (cgsz + 511U) & ~(size_t)511U;
-    uint8_t *cgbuf = (uint8_t *)mb_kmalloc(cgio, 64U);
-    if (cgbuf == nullptr) {
-        return MB_ENOMEM;
-    }
 
     for (uint32_t step = 0U; step < um->sb.ncg; step++) {
         uint32_t cgx = (pref_cg + step) % um->sb.ncg;
-        uint64_t cgoff = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_cg_tod(&um->sb, cgx));
-        if (mb_is_err(ufs_dev_read(um, cgoff, cgbuf, cgio, ctx))) {
+        uint8_t *cgbuf = nullptr;
+        if (mb_is_err(ufs_cg_get(um, cgx, &cgbuf, ctx)) || cgbuf == nullptr) {
             continue;
         }
         mb_ufs_cg_hdr_t hdr = {};
@@ -262,16 +329,9 @@ static mb_errno_t ufs_alloc_frags(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
         if (mb_ufs_cg_alloc_frags(&um->sb, &hdr, cgbuf, cgsz, nfrags, &fsb)) {
             hdr.time = ufs_now_sec();
             mb_ufs_cg_encode_hdr(&um->sb, &hdr, cgbuf, cgsz);
-            mb_errno_t werr = ufs_dev_write(um, cgoff, cgbuf, cgio, ctx);
-            mb_kfree(cgbuf, cgio, 64U);
-            if (mb_is_err(werr)) {
-                return werr;
-            }
+            um->cg_dirty[cgx] = true;
             ufs_update_cg_summary(um, cgx, &hdr.cs);
-            werr = ufs_write_sb(um, ctx);
-            if (mb_is_err(werr)) {
-                return werr;
-            }
+            um->sb_dirty = true;
             /* Zero the newly allocated fragments on disk before exposing them. */
             size_t zbytes = (size_t)nfrags * (size_t)um->sb.fsize;
             uint8_t *z = (uint8_t *)mb_kmalloc(zbytes, 64U);
@@ -279,12 +339,8 @@ static mb_errno_t ufs_alloc_frags(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
                 return MB_ENOMEM;
             }
             memset(z, 0, zbytes);
-            werr = ufs_dev_write(um, mb_ufs_fsb_to_bytes(&um->sb, fsb), z, zbytes, ctx);
+            mb_errno_t werr = ufs_dev_write(um, mb_ufs_fsb_to_bytes(&um->sb, fsb), z, zbytes, ctx);
             mb_kfree(z, zbytes, 64U);
-            if (mb_is_err(werr)) {
-                return werr;
-            }
-            werr = ufs_dev_flush(um, ctx);
             if (mb_is_err(werr)) {
                 return werr;
             }
@@ -292,7 +348,6 @@ static mb_errno_t ufs_alloc_frags(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
             return MB_OK;
         }
     }
-    mb_kfree(cgbuf, cgio, 64U);
     return MB_ENOSPC;
 }
 
@@ -312,27 +367,19 @@ static mb_errno_t ufs_free_frags(ufs_mount_t *MB_NONNULL um, int64_t fsb, uint32
         return MB_EINVAL;
     }
     size_t cgsz = (size_t)um->sb.cgsize;
-    size_t cgio = (cgsz + 511U) & ~(size_t)511U;
-    uint8_t *cgbuf = (uint8_t *)mb_kmalloc(cgio, 64U);
-    if (cgbuf == nullptr) {
-        return MB_ENOMEM;
-    }
-    uint64_t cgoff = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_cg_tod(&um->sb, cgx));
-    mb_errno_t err = ufs_dev_read(um, cgoff, cgbuf, cgio, ctx);
-    if (mb_is_ok(err)) {
+    uint8_t *cgbuf = nullptr;
+    mb_errno_t err = ufs_cg_get(um, cgx, &cgbuf, ctx);
+    if (mb_is_ok(err) && cgbuf != nullptr) {
         mb_ufs_cg_hdr_t hdr = {};
         err = mb_ufs_cg_parse(&um->sb, (mb_span_t){ cgbuf, cgsz }, &hdr);
         if (mb_is_ok(err) && mb_ufs_cg_free_frags(&um->sb, &hdr, cgbuf, cgsz, fsb, nfrags)) {
             hdr.time = ufs_now_sec();
             mb_ufs_cg_encode_hdr(&um->sb, &hdr, cgbuf, cgsz);
-            err = ufs_dev_write(um, cgoff, cgbuf, cgio, ctx);
-            if (mb_is_ok(err)) {
-                ufs_update_cg_summary(um, cgx, &hdr.cs);
-                err = ufs_write_sb(um, ctx);
-            }
+            um->cg_dirty[cgx] = true;
+            ufs_update_cg_summary(um, cgx, &hdr.cs);
+            um->sb_dirty = true;
         }
     }
-    mb_kfree(cgbuf, cgio, 64U);
     return err;
 }
 
@@ -340,16 +387,11 @@ static mb_errno_t ufs_alloc_inode(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
                                   uint32_t *MB_NONNULL out_ino, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
     size_t cgsz = (size_t)um->sb.cgsize;
-    size_t cgio = (cgsz + 511U) & ~(size_t)511U;
-    uint8_t *cgbuf = (uint8_t *)mb_kmalloc(cgio, 64U);
-    if (cgbuf == nullptr) {
-        return MB_ENOMEM;
-    }
 
     for (uint32_t step = 0U; step < um->sb.ncg; step++) {
         uint32_t cgx = (pref_cg + step) % um->sb.ncg;
-        uint64_t cgoff = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_cg_tod(&um->sb, cgx));
-        if (mb_is_err(ufs_dev_read(um, cgoff, cgbuf, cgio, ctx))) {
+        uint8_t *cgbuf = nullptr;
+        if (mb_is_err(ufs_cg_get(um, cgx, &cgbuf, ctx)) || cgbuf == nullptr) {
             continue;
         }
         mb_ufs_cg_hdr_t hdr = {};
@@ -364,7 +406,6 @@ static mb_errno_t ufs_alloc_inode(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
                 size_t bsz = (size_t)um->sb.bsize;
                 uint8_t *z = (uint8_t *)mb_kmalloc(bsz, 64U);
                 if (z == nullptr) {
-                    mb_kfree(cgbuf, cgio, 64U);
                     return MB_ENOMEM;
                 }
                 memset(z, 0, bsz);
@@ -376,62 +417,48 @@ static mb_errno_t ufs_alloc_inode(ufs_mount_t *MB_NONNULL um, uint32_t pref_cg, 
                 uint64_t ib_off = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_ino_to_fsba(&um->sb, ino));
                 mb_errno_t zerr = ufs_dev_write(um, ib_off, z, bsz, ctx);
                 mb_kfree(z, bsz, 64U);
-                if (mb_is_err(zerr) || mb_is_err(ufs_dev_flush(um, ctx))) {
-                    mb_kfree(cgbuf, cgio, 64U);
+                if (mb_is_err(zerr)) {
                     return MB_EIO;
                 }
             }
             hdr.time = ufs_now_sec();
             mb_ufs_cg_encode_hdr(&um->sb, &hdr, cgbuf, cgsz);
-            mb_errno_t werr = ufs_dev_write(um, cgoff, cgbuf, cgio, ctx);
-            mb_kfree(cgbuf, cgio, 64U);
-            if (mb_is_err(werr)) {
-                return werr;
-            }
+            um->cg_dirty[cgx] = true;
             ufs_update_cg_summary(um, cgx, &hdr.cs);
-            werr = ufs_write_sb(um, ctx);
-            if (mb_is_err(werr)) {
-                return werr;
-            }
+            um->sb_dirty = true;
             *out_ino = ino;
             return MB_OK;
         }
     }
-    mb_kfree(cgbuf, cgio, 64U);
     return MB_ENOSPC;
 }
 
 static mb_errno_t ufs_free_inode(ufs_mount_t *MB_NONNULL um, uint32_t ino, bool is_dir,
-                                 mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+                                 bool zero_on_disk, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
     uint32_t cgx = mb_ufs_ino_to_cg(&um->sb, ino);
     if (cgx >= um->sb.ncg) {
         return MB_EINVAL;
     }
-    mb_ufs2_dinode_t zero_di = {};
-    (void)ufs_write_dinode(um, ino, &zero_di, ctx);
+    if (zero_on_disk) {
+        mb_ufs2_dinode_t zero_di = {};
+        (void)ufs_write_dinode(um, ino, &zero_di, ctx);
+    }
 
     size_t cgsz = (size_t)um->sb.cgsize;
-    size_t cgio = (cgsz + 511U) & ~(size_t)511U;
-    uint8_t *cgbuf = (uint8_t *)mb_kmalloc(cgio, 64U);
-    if (cgbuf == nullptr) {
-        return MB_ENOMEM;
-    }
-    uint64_t cgoff = mb_ufs_fsb_to_bytes(&um->sb, mb_ufs_cg_tod(&um->sb, cgx));
-    mb_errno_t err = ufs_dev_read(um, cgoff, cgbuf, cgio, ctx);
-    if (mb_is_ok(err)) {
+    uint8_t *cgbuf = nullptr;
+    mb_errno_t err = ufs_cg_get(um, cgx, &cgbuf, ctx);
+    if (mb_is_ok(err) && cgbuf != nullptr) {
         mb_ufs_cg_hdr_t hdr = {};
         err = mb_ufs_cg_parse(&um->sb, (mb_span_t){ cgbuf, cgsz }, &hdr);
         if (mb_is_ok(err) && mb_ufs_cg_free_inode(&um->sb, &hdr, cgbuf, cgsz, ino, is_dir)) {
             hdr.time = ufs_now_sec();
             mb_ufs_cg_encode_hdr(&um->sb, &hdr, cgbuf, cgsz);
-            err = ufs_dev_write(um, cgoff, cgbuf, cgio, ctx);
-            if (mb_is_ok(err)) {
-                ufs_update_cg_summary(um, cgx, &hdr.cs);
-                err = ufs_write_sb(um, ctx);
-            }
+            um->cg_dirty[cgx] = true;
+            ufs_update_cg_summary(um, cgx, &hdr.cs);
+            um->sb_dirty = true;
         }
     }
-    mb_kfree(cgbuf, cgio, 64U);
     return err;
 }
 
@@ -514,7 +541,7 @@ static mb_errno_t ufs_bmap(ufs_node_t *MB_NONNULL un, uint64_t lbn, bool alloc,
                                         ctx);
                 }
                 mb_kfree(tmp, old_bytes, 64U);
-                if (mb_is_err(err) || mb_is_err(ufs_dev_flush(um, ctx))) {
+                if (mb_is_err(err)) {
                     (void)ufs_free_frags(um, new_fsb, want_nf, ctx);
                     return MB_EIO;
                 }
@@ -550,26 +577,59 @@ static mb_errno_t ufs_bmap(ufs_node_t *MB_NONNULL un, uint64_t lbn, bool alloc,
             un->di.ib[0] = ib_fsb;
             un->di.blocks += sectors_per_blk;
         }
-        uint64_t ent_off = mb_ufs_fsb_to_bytes(&um->sb, un->di.ib[0]) + idx * 8ULL;
-        uint64_t sec_off = ent_off & ~511ULL;
-        size_t in_sec = (size_t)(ent_off & 511ULL);
-        uint8_t sec[512];
-        mb_errno_t err = ufs_dev_read(um, sec_off, sec, sizeof(sec), ctx);
-        if (mb_is_err(err)) {
-            return err;
+        /* Cache single-indirect block (ib[0]) in RAM to avoid NVMe read on every 4K page fault. */
+        if (un->ib0_cache == nullptr) {
+            uint8_t *ib = (uint8_t *)mb_kmalloc(bsz, 64U);
+            if (ib != nullptr) {
+                if (mb_is_ok(ufs_dev_read(um, mb_ufs_fsb_to_bytes(&um->sb, un->di.ib[0]), ib, bsz,
+                                          ctx))) {
+                    un->ib0_cache = ib;
+                    un->ib0_cache_len = bsz;
+                } else {
+                    mb_kfree(ib, bsz, 64U);
+                }
+            }
         }
-        int64_t fsb = (int64_t)rd64le(sec + in_sec);
-        if (fsb == 0 && alloc) {
-            err = ufs_alloc_block(um, pref_cg, &fsb, ctx);
+        int64_t fsb = 0;
+        if (un->ib0_cache != nullptr && (idx + 1ULL) * 8ULL <= un->ib0_cache_len) {
+            fsb = (int64_t)rd64le(un->ib0_cache + idx * 8ULL);
+            if (fsb == 0 && alloc) {
+                mb_errno_t err = ufs_alloc_block(um, pref_cg, &fsb, ctx);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                wr64le(un->ib0_cache + idx * 8ULL, (uint64_t)fsb);
+                uint64_t ent_off = mb_ufs_fsb_to_bytes(&um->sb, un->di.ib[0]) + idx * 8ULL;
+                uint64_t sec_off = ent_off & ~511ULL;
+                size_t in_blk_sec = (size_t)((idx * 8ULL) & ~511ULL);
+                err = ufs_dev_write(um, sec_off, un->ib0_cache + in_blk_sec, 512U, ctx);
+                if (mb_is_err(err)) {
+                    return MB_EIO;
+                }
+                un->di.blocks += sectors_per_blk;
+            }
+        } else {
+            uint64_t ent_off = mb_ufs_fsb_to_bytes(&um->sb, un->di.ib[0]) + idx * 8ULL;
+            uint64_t sec_off = ent_off & ~511ULL;
+            size_t in_sec = (size_t)(ent_off & 511ULL);
+            uint8_t sec[512];
+            mb_errno_t err = ufs_dev_read(um, sec_off, sec, sizeof(sec), ctx);
             if (mb_is_err(err)) {
                 return err;
             }
-            wr64le(sec + in_sec, (uint64_t)fsb);
-            err = ufs_dev_write(um, sec_off, sec, sizeof(sec), ctx);
-            if (mb_is_err(err) || mb_is_err(ufs_dev_flush(um, ctx))) {
-                return MB_EIO;
+            fsb = (int64_t)rd64le(sec + in_sec);
+            if (fsb == 0 && alloc) {
+                err = ufs_alloc_block(um, pref_cg, &fsb, ctx);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                wr64le(sec + in_sec, (uint64_t)fsb);
+                err = ufs_dev_write(um, sec_off, sec, sizeof(sec), ctx);
+                if (mb_is_err(err)) {
+                    return MB_EIO;
+                }
+                un->di.blocks += sectors_per_blk;
             }
-            un->di.blocks += sectors_per_blk;
         }
         *out_fsb = fsb;
         *out_bytes = bsz;
@@ -614,7 +674,7 @@ static mb_errno_t ufs_bmap(ufs_node_t *MB_NONNULL un, uint64_t lbn, bool alloc,
             }
             wr64le(sec1 + (off1 & 511ULL), (uint64_t)sub_ib);
             err = ufs_dev_write(um, off1 & ~511ULL, sec1, sizeof(sec1), ctx);
-            if (mb_is_err(err) || mb_is_err(ufs_dev_flush(um, ctx))) {
+            if (mb_is_err(err)) {
                 return MB_EIO;
             }
             un->di.blocks += sectors_per_blk;
@@ -633,7 +693,7 @@ static mb_errno_t ufs_bmap(ufs_node_t *MB_NONNULL un, uint64_t lbn, bool alloc,
             }
             wr64le(sec2 + (off2 & 511ULL), (uint64_t)fsb);
             err = ufs_dev_write(um, off2 & ~511ULL, sec2, sizeof(sec2), ctx);
-            if (mb_is_err(err) || mb_is_err(ufs_dev_flush(um, ctx))) {
+            if (mb_is_err(err)) {
                 return MB_EIO;
             }
             un->di.blocks += sectors_per_blk;
@@ -726,6 +786,11 @@ static mb_errno_t ufs_free_all_blocks(ufs_node_t *MB_NONNULL un, mb_sleepable_t 
         un->di.ib[1] = 0;
         (void)ufs_free_frags(um, top, frag, ctx);
     }
+    if (un->ib0_cache != nullptr) {
+        mb_kfree(un->ib0_cache, un->ib0_cache_len, 64U);
+        un->ib0_cache = nullptr;
+        un->ib0_cache_len = 0U;
+    }
     un->di.blocks = 0ULL;
     un->di.size = 0ULL;
     return MB_OK;
@@ -794,6 +859,21 @@ static void ufs_node_retain(ufs_node_t *MB_NONNULL un) {
     mb_ref_acquire(&un->refs);
 }
 
+static void ufs_mark_dirty(ufs_node_t *MB_NONNULL un) {
+    ufs_mount_t *um = un->um;
+    mb_spin_lock(&um->cache_lock);
+    un->di_dirty = true;
+    if (!un->dirty_pin) {
+        un->dirty_pin = true;
+        ufs_node_retain(un);
+        mb_list_push_back(&um->dirty_list, &un->dirty_link);
+    }
+    mb_spin_unlock(&um->cache_lock);
+}
+
+static mb_errno_t ufs_flush_all_dirty_locked(ufs_mount_t *MB_NONNULL um,
+                                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+
 static void ufs_node_release(ufs_node_t *MB_NONNULL un) {
     if (!mb_ref_release(&un->refs)) {
         return;
@@ -805,9 +885,19 @@ static void ufs_node_release(ufs_node_t *MB_NONNULL un) {
         mb_sleepable_acquire(&ctx);
         mb_sleeplock_lock(&um->meta_lock, &ctx);
         (void)ufs_free_all_blocks(un, &ctx);
-        (void)ufs_free_inode(um, un->ino, is_dir, &ctx);
+        (void)ufs_free_inode(um, un->ino, is_dir, un->on_disk, &ctx);
         mb_sleeplock_unlock(&um->meta_lock);
         mb_sleepable_release(&ctx);
+    }
+    if (un->dir_cache != nullptr) {
+        mb_kfree(un->dir_cache, un->dir_cache_len, 64U);
+        un->dir_cache = nullptr;
+        un->dir_cache_len = 0U;
+    }
+    if (un->ib0_cache != nullptr) {
+        mb_kfree(un->ib0_cache, un->ib0_cache_len, 64U);
+        un->ib0_cache = nullptr;
+        un->ib0_cache_len = 0U;
     }
     mb_kfree(un, sizeof(ufs_node_t), alignof(ufs_node_t));
 }
@@ -826,28 +916,82 @@ static const mb_pager_ops_t g_ufs_pager = {
 
 static const mb_vops_t g_ufs_vops;
 
-static mb_errno_t ufs_vget(ufs_mount_t *MB_NONNULL um, uint32_t ino, mb_vnode_t *MB_NULLABLE parent,
-                           const char *MB_NULLABLE name, mb_vnode_t *MB_NULLABLE *MB_NONNULL out,
-                           mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
-    /* Check per-mount vnode cache first. */
+static mb_errno_t ufs_vget_with_di(ufs_mount_t *MB_NONNULL um, uint32_t ino,
+                                   const mb_ufs2_dinode_t *MB_NULLABLE pre_di, bool mark_dirty,
+                                   mb_vnode_t *MB_NULLABLE parent, const char *MB_NULLABLE name,
+                                   mb_vnode_t *MB_NULLABLE *MB_NONNULL out,
+                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    /* Check per-mount vnode cache first (including dirty-pinned detached nodes). */
+    ufs_node_t *reattach = nullptr;
     mb_spin_lock(&um->cache_lock);
     for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
         ufs_node_t *un = um->vcache[i];
-        if (un != nullptr && un->ino == ino && un->vp != nullptr) {
-            if (mb_vnode_retain_unless_dead(un->vp)) {
-                mb_vnode_t *vp = un->vp;
-                mb_spin_unlock(&um->cache_lock);
-                *out = vp;
-                return MB_OK;
+        if (un != nullptr && un->ino == ino && !un->unlinked) {
+            if (un->vp != nullptr) {
+                if (mb_vnode_retain_unless_dead(un->vp)) {
+                    mb_vnode_t *vp = un->vp;
+                    mb_spin_unlock(&um->cache_lock);
+                    *out = vp;
+                    return MB_OK;
+                }
+            } else if (un->dirty_pin) {
+                ufs_node_retain(un);
+                reattach = un;
+                break;
+            }
+        }
+    }
+    if (reattach == nullptr) {
+        MB_LIST_FOR_EACH(pos, &um->dirty_list) {
+            ufs_node_t *un = MB_CONTAINER_OF(pos, ufs_node_t, dirty_link);
+            if (un->ino == ino && !un->unlinked) {
+                if (un->vp != nullptr && mb_vnode_retain_unless_dead(un->vp)) {
+                    mb_vnode_t *vp = un->vp;
+                    mb_spin_unlock(&um->cache_lock);
+                    *out = vp;
+                    return MB_OK;
+                }
+                if (un->vp == nullptr) {
+                    ufs_node_retain(un);
+                    reattach = un;
+                    break;
+                }
             }
         }
     }
     mb_spin_unlock(&um->cache_lock);
 
+    if (reattach != nullptr) {
+        enum mb_vtype rvt = mode_to_vtype(reattach->di.mode);
+        mb_vnode_t *vp = mb_vnode_alloc(um->mnt, rvt, ino, &g_ufs_vops, reattach);
+        if (vp == nullptr) {
+            ufs_node_release(reattach);
+            return MB_ENOMEM;
+        }
+        if (parent != nullptr) {
+            mb_vnode_retain(parent);
+            vp->parent = parent;
+        }
+        if (name != nullptr) {
+            size_t nl = strnlen(name, sizeof(vp->name) - 1U);
+            memcpy(vp->name, name, nl + 1U);
+        }
+        mb_spin_lock(&um->cache_lock);
+        reattach->vp = vp;
+        mb_spin_unlock(&um->cache_lock);
+        *out = vp;
+        return MB_OK;
+    }
+
     mb_ufs2_dinode_t di = {};
-    mb_errno_t err = ufs_read_dinode(um, ino, &di, ctx);
-    if (mb_is_err(err)) {
-        return err;
+    mb_errno_t err = MB_OK;
+    if (pre_di != nullptr) {
+        di = *pre_di;
+    } else {
+        err = ufs_read_dinode(um, ino, &di, ctx);
+        if (mb_is_err(err)) {
+            return err;
+        }
     }
     if (di.mode == 0U) {
         return MB_ENOENT;
@@ -862,6 +1006,10 @@ static mb_errno_t ufs_vget(ufs_mount_t *MB_NONNULL um, uint32_t ino, mb_vnode_t 
     un->um = um;
     un->ino = ino;
     un->di = di;
+    un->on_disk = (pre_di == nullptr);
+    if (mark_dirty) {
+        ufs_mark_dirty(un);
+    }
     un->target_size = di.size;
     for (size_t i = 0U; i < MB_UFS_NDADDR; i++) {
         if (di.db[i] != 0) {
@@ -913,23 +1061,87 @@ static mb_errno_t ufs_vget(ufs_mount_t *MB_NONNULL um, uint32_t ino, mb_vnode_t 
         memcpy(vp->name, name, nl + 1U);
     }
 
+    bool inserted = false;
     mb_spin_lock(&um->cache_lock);
     for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
         if (um->vcache[i] == nullptr) {
             um->vcache[i] = un;
+            inserted = true;
             break;
         }
     }
     mb_spin_unlock(&um->cache_lock);
+    if (!inserted && !um->read_only) {
+        (void)ufs_flush_all_dirty_locked(um, ctx);
+        mb_spin_lock(&um->cache_lock);
+        for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
+            if (um->vcache[i] == nullptr) {
+                um->vcache[i] = un;
+                break;
+            }
+        }
+        mb_spin_unlock(&um->cache_lock);
+    }
 
     *out = vp;
     return MB_OK;
 }
 
-/* Read entire directory contents into a freshly allocated buffer. */
+static mb_errno_t ufs_vget(ufs_mount_t *MB_NONNULL um, uint32_t ino, mb_vnode_t *MB_NULLABLE parent,
+                           const char *MB_NULLABLE name, mb_vnode_t *MB_NULLABLE *MB_NONNULL out,
+                           mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    return ufs_vget_with_di(um, ino, nullptr, false, parent, name, out, ctx);
+}
+
+/* Flush a directory's cached contents to disk when dirty. */
+static mb_errno_t ufs_flush_dir_cache(ufs_node_t *MB_NONNULL dir_un, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
+    if (!dir_un->dir_dirty || dir_un->dir_cache == nullptr || dir_un->dir_cache_len == 0U ||
+        dir_un->um->read_only) {
+        return MB_OK;
+    }
+    uint32_t bsz = (uint32_t)dir_un->um->sb.bsize;
+    size_t len = dir_un->dir_cache_len;
+    dir_un->target_size = (len > dir_un->di.size) ? len : dir_un->di.size;
+    size_t off = 0U;
+    while (off < len) {
+        uint64_t lbn = off / bsz;
+        uint32_t in_blk = (uint32_t)(off % bsz);
+        int64_t fsb = 0;
+        uint32_t blk_bytes = 0U;
+        mb_errno_t err = ufs_bmap(dir_un, lbn, true, &fsb, &blk_bytes, ctx);
+        if (mb_is_err(err) || fsb == 0) {
+            return mb_is_err(err) ? err : MB_ENOSPC;
+        }
+        size_t chunk = bsz - in_blk;
+        if (chunk > len - off) {
+            chunk = len - off;
+        }
+        err = ufs_dev_write(dir_un->um, mb_ufs_fsb_to_bytes(&dir_un->um->sb, fsb) + in_blk,
+                            dir_un->dir_cache + off, chunk, ctx);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        off += chunk;
+    }
+    dir_un->dir_dirty = false;
+    return MB_OK;
+}
+
+/* Read entire directory contents into a freshly allocated buffer (backed by dir_cache). */
 static mb_errno_t ufs_read_dir_buf(ufs_node_t *MB_NONNULL dir_un, uint8_t *MB_NULLABLE *out_buf,
                                    size_t *out_len, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
+    if (dir_un->dir_cache != nullptr && dir_un->dir_cache_len > 0U) {
+        uint8_t *cp = (uint8_t *)mb_kmalloc(dir_un->dir_cache_len, 64U);
+        if (cp == nullptr) {
+            return MB_ENOMEM;
+        }
+        memcpy(cp, dir_un->dir_cache, dir_un->dir_cache_len);
+        *out_buf = cp;
+        *out_len = dir_un->dir_cache_len;
+        return MB_OK;
+    }
     uint64_t sz = dir_un->di.size;
     if (sz == 0U || sz > 2ULL * 1024ULL * 1024ULL) {
         return MB_EINVAL;
@@ -967,6 +1179,14 @@ static mb_errno_t ufs_read_dir_buf(ufs_node_t *MB_NONNULL dir_un, uint8_t *MB_NU
         }
         off += chunk;
     }
+    /* Populate persistent in-memory directory cache for subsequent lookups/mutations. */
+    uint8_t *cached = (uint8_t *)mb_kmalloc(alloc_len, 64U);
+    if (cached != nullptr) {
+        memcpy(cached, buf, alloc_len);
+        dir_un->dir_cache = cached;
+        dir_un->dir_cache_len = alloc_len;
+        dir_un->dir_dirty = false;
+    }
     *out_buf = buf;
     *out_len = alloc_len;
     return MB_OK;
@@ -974,39 +1194,27 @@ static mb_errno_t ufs_read_dir_buf(ufs_node_t *MB_NONNULL dir_un, uint8_t *MB_NU
 
 static mb_errno_t ufs_write_dir_buf(ufs_node_t *MB_NONNULL dir_un, const uint8_t *MB_NONNULL buf,
                                     size_t len, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
-    uint32_t bsz = (uint32_t)dir_un->um->sb.bsize;
-    dir_un->target_size = (len > dir_un->di.size) ? len : dir_un->di.size;
-    size_t off = 0U;
-    while (off < len) {
-        uint64_t lbn = off / bsz;
-        uint32_t in_blk = (uint32_t)(off % bsz);
-        int64_t fsb = 0;
-        uint32_t blk_bytes = 0U;
-        mb_errno_t err = ufs_bmap(dir_un, lbn, true, &fsb, &blk_bytes, ctx);
-        if (mb_is_err(err) || fsb == 0) {
-            return mb_is_err(err) ? err : MB_ENOSPC;
+    (void)ctx;
+    if (dir_un->dir_cache == nullptr || dir_un->dir_cache_len != len) {
+        uint8_t *nc = (uint8_t *)mb_kmalloc(len, 64U);
+        if (nc == nullptr) {
+            return MB_ENOMEM;
         }
-        size_t chunk = bsz - in_blk;
-        if (chunk > len - off) {
-            chunk = len - off;
+        if (dir_un->dir_cache != nullptr) {
+            mb_kfree(dir_un->dir_cache, dir_un->dir_cache_len, 64U);
         }
-        err = ufs_dev_write(dir_un->um, mb_ufs_fsb_to_bytes(&dir_un->um->sb, fsb) + in_blk,
-                            buf + off, chunk, ctx);
-        if (mb_is_err(err)) {
-            return err;
-        }
-        off += chunk;
+        dir_un->dir_cache = nc;
+        dir_un->dir_cache_len = len;
     }
-    mb_errno_t ferr = ufs_dev_flush(dir_un->um, ctx);
-    if (mb_is_err(ferr)) {
-        return ferr;
-    }
+    memcpy(dir_un->dir_cache, buf, len);
+    dir_un->dir_dirty = true;
     if (len > dir_un->di.size) {
         dir_un->di.size = len;
     }
     dir_un->di.mtime = ufs_now_sec();
     dir_un->di.ctime = dir_un->di.mtime;
-    return ufs_write_dinode(dir_un->um, dir_un->ino, &dir_un->di, ctx);
+    ufs_mark_dirty(dir_un);
+    return MB_OK;
 }
 
 static mb_errno_t ufs_dir_add_entry_locked(ufs_node_t *MB_NONNULL dir_un, uint32_t child_ino,
@@ -1122,32 +1330,11 @@ static mb_errno_t ufs_create_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
     ndi.birthtime = now;
     ndi.gen = (uint32_t)now;
 
+    uint8_t d512[MB_UFS_DIRBLKSIZ];
     if (is_dir) {
-        int64_t dblk = 0;
-        err = ufs_alloc_frags(dun->um, mb_ufs_ino_to_cg(&dun->um->sb, new_ino), 1U, &dblk, &ctx);
-        if (mb_is_err(err)) {
-            (void)ufs_free_inode(dun->um, new_ino, true, &ctx);
-            mb_sleeplock_unlock(&dun->um->meta_lock);
-            mb_sleepable_release(&ctx);
-            return err;
-        }
-        uint8_t d512[MB_UFS_DIRBLKSIZ];
         mb_ufs_dir_init_empty(d512, new_ino, dun->ino);
-        err = ufs_dev_write(dun->um, mb_ufs_fsb_to_bytes(&dun->um->sb, dblk), d512, sizeof(d512),
-                            &ctx);
-        if (mb_is_ok(err)) {
-            err = ufs_dev_flush(dun->um, &ctx);
-        }
-        if (mb_is_err(err)) {
-            (void)ufs_free_frags(dun->um, dblk, 1U, &ctx);
-            (void)ufs_free_inode(dun->um, new_ino, true, &ctx);
-            mb_sleeplock_unlock(&dun->um->meta_lock);
-            mb_sleepable_release(&ctx);
-            return err;
-        }
-        ndi.db[0] = dblk;
         ndi.size = MB_UFS_DIRBLKSIZ;
-        ndi.blocks = (uint64_t)dun->um->sb.fsize / 512ULL;
+        ndi.blocks = 0ULL;
     } else if (is_lnk && sym_target != nullptr) {
         size_t tlen = strnlen(sym_target, 1024U);
         if (tlen <= (size_t)dun->um->sb.maxsymlinklen && tlen <= sizeof(ndi.shortlink)) {
@@ -1165,7 +1352,7 @@ static mb_errno_t ufs_create_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
             int64_t sblk = 0;
             err = ufs_alloc_frags(dun->um, mb_ufs_ino_to_cg(&dun->um->sb, new_ino), nf, &sblk, &ctx);
             if (mb_is_err(err)) {
-                (void)ufs_free_inode(dun->um, new_ino, false, &ctx);
+                (void)ufs_free_inode(dun->um, new_ino, false, false, &ctx);
                 mb_sleeplock_unlock(&dun->um->meta_lock);
                 mb_sleepable_release(&ctx);
                 return err;
@@ -1174,7 +1361,7 @@ static mb_errno_t ufs_create_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
             uint8_t *sbuf = (uint8_t *)mb_kmalloc(abytes, 64U);
             if (sbuf == nullptr) {
                 (void)ufs_free_frags(dun->um, sblk, nf, &ctx);
-                (void)ufs_free_inode(dun->um, new_ino, false, &ctx);
+                (void)ufs_free_inode(dun->um, new_ino, false, false, &ctx);
                 mb_sleeplock_unlock(&dun->um->meta_lock);
                 mb_sleepable_release(&ctx);
                 return MB_ENOMEM;
@@ -1184,12 +1371,9 @@ static mb_errno_t ufs_create_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
             err = ufs_dev_write(dun->um, mb_ufs_fsb_to_bytes(&dun->um->sb, sblk), sbuf, abytes,
                                 &ctx);
             mb_kfree(sbuf, abytes, 64U);
-            if (mb_is_ok(err)) {
-                err = ufs_dev_flush(dun->um, &ctx);
-            }
             if (mb_is_err(err)) {
                 (void)ufs_free_frags(dun->um, sblk, nf, &ctx);
-                (void)ufs_free_inode(dun->um, new_ino, false, &ctx);
+                (void)ufs_free_inode(dun->um, new_ino, false, false, &ctx);
                 mb_sleeplock_unlock(&dun->um->meta_lock);
                 mb_sleepable_release(&ctx);
                 return err;
@@ -1200,23 +1384,14 @@ static mb_errno_t ufs_create_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
         }
     }
 
-    /* Ordered write 1: write & flush new dinode BEFORE linking into parent directory! */
-    err = ufs_write_dinode(dun->um, new_ino, &ndi, &ctx);
-    if (mb_is_err(err)) {
-        (void)ufs_free_inode(dun->um, new_ino, is_dir, &ctx);
-        mb_sleeplock_unlock(&dun->um->meta_lock);
-        mb_sleepable_release(&ctx);
-        return err;
-    }
-
-    /* Ordered write 2: insert directory entry & flush. */
+    /* Insert directory entry in cached parent dir (flushed in order on fsync/sync/unmount). */
     err = ufs_dir_add_entry_locked(dun, new_ino, vtype_to_dtype(mode_to_vtype(full_mode)), name,
                                    &ctx);
     if (mb_is_err(err)) {
         if (is_dir && ndi.db[0] != 0) {
             (void)ufs_free_frags(dun->um, ndi.db[0], 1U, &ctx);
         }
-        (void)ufs_free_inode(dun->um, new_ino, is_dir, &ctx);
+        (void)ufs_free_inode(dun->um, new_ino, is_dir, false, &ctx);
         mb_sleeplock_unlock(&dun->um->meta_lock);
         mb_sleepable_release(&ctx);
         return err;
@@ -1224,14 +1399,25 @@ static mb_errno_t ufs_create_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
 
     if (is_dir) {
         dun->di.nlink++;
-        (void)ufs_write_dinode(dun->um, dun->ino, &dun->di, &ctx);
+        ufs_mark_dirty(dun);
     }
 
-    err = ufs_vget(dun->um, new_ino, dir, name, out, &ctx);
+    err = ufs_vget_with_di(dun->um, new_ino, &ndi, true, dir, name, out, &ctx);
+    if (mb_is_ok(err) && is_dir && *out != nullptr && (*out)->priv != nullptr) {
+        ufs_node_t *nun = (ufs_node_t *)(*out)->priv;
+        uint8_t *dc = (uint8_t *)mb_kmalloc(sizeof(d512), 64U);
+        if (dc != nullptr) {
+            memcpy(dc, d512, sizeof(d512));
+            nun->dir_cache = dc;
+            nun->dir_cache_len = sizeof(d512);
+            nun->dir_dirty = true;
+            ufs_mark_dirty(nun);
+        }
+    }
     mb_sleeplock_unlock(&dun->um->meta_lock);
     mb_sleepable_release(&ctx);
     if (mb_is_ok(err) && *out != nullptr) {
-        mb_nc_purge_entry(dir, name);
+        mb_nc_enter(dir, name, *out);
     }
     return err;
 }
@@ -1273,13 +1459,12 @@ static mb_errno_t ufs_link(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL na
 
     tun->di.nlink++;
     tun->di.ctime = ufs_now_sec();
-    mb_errno_t err = ufs_write_dinode(dun->um, tun->ino, &tun->di, &ctx);
+    mb_errno_t err = ufs_dir_add_entry_locked(dun, tun->ino, vtype_to_dtype(target->vtype), name,
+                                              &ctx);
     if (mb_is_ok(err)) {
-        err = ufs_dir_add_entry_locked(dun, tun->ino, vtype_to_dtype(target->vtype), name, &ctx);
-        if (mb_is_err(err)) {
-            tun->di.nlink--;
-            (void)ufs_write_dinode(dun->um, tun->ino, &tun->di, &ctx);
-        }
+        ufs_mark_dirty(tun);
+    } else {
+        tun->di.nlink--;
     }
     mb_sleeplock_unlock(&dun->um->meta_lock);
     mb_sleepable_release(&ctx);
@@ -1371,7 +1556,7 @@ static mb_errno_t ufs_unlink_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
         if (is_rmdir) {
             if (dun->di.nlink > 2U) {
                 dun->di.nlink--;
-                (void)ufs_write_dinode(dun->um, dun->ino, &dun->di, &ctx);
+                ufs_mark_dirty(dun);
             }
             tun->di.nlink = 0U;
             tun->unlinked = true;
@@ -1383,7 +1568,9 @@ static mb_errno_t ufs_unlink_common(mb_vnode_t *MB_NONNULL dir, const char *MB_N
                 tun->unlinked = true;
             }
         }
-        (void)ufs_write_dinode(dun->um, tun->ino, &tun->di, &ctx);
+        if (!tun->unlinked) {
+            ufs_mark_dirty(tun);
+        }
     }
 
     mb_sleeplock_unlock(&dun->um->meta_lock);
@@ -1461,8 +1648,9 @@ static mb_errno_t ufs_rename(mb_vnode_t *MB_NONNULL old_dir, const char *MB_NONN
                 }
                 if (run->di.nlink == 0U) {
                     run->unlinked = true;
+                } else {
+                    ufs_mark_dirty(run);
                 }
-                (void)ufs_write_dinode(ndun->um, run->ino, &run->di, &ctx);
             }
         }
         mb_kfree(nbuf, nlen_buf, 64U);
@@ -1480,10 +1668,10 @@ static mb_errno_t ufs_rename(mb_vnode_t *MB_NONNULL old_dir, const char *MB_NONN
             /* Update moved directory's ".." entry and parent nlinks. */
             if (odun->di.nlink > 2U) {
                 odun->di.nlink--;
-                (void)ufs_write_dinode(odun->um, odun->ino, &odun->di, &ctx);
+                ufs_mark_dirty(odun);
             }
             ndun->di.nlink++;
-            (void)ufs_write_dinode(ndun->um, ndun->ino, &ndun->di, &ctx);
+            ufs_mark_dirty(ndun);
         }
     }
 
@@ -1584,21 +1772,12 @@ static mb_errno_t ufs_write(mb_vnode_t *MB_NONNULL vp, uint64_t offset, const vo
     un->target_size = (new_end > un->di.size) ? new_end : un->di.size;
     mb_errno_t err = mb_pcache_write(un->vm_obj, offset, buf, len, ctx);
     if (mb_is_ok(err)) {
-        /* Ordered crash-consistency: flush data blocks BEFORE updating dinode size! */
-        uint64_t start_pg = offset >> 12;
-        uint64_t end_pg = (new_end + 4095ULL) >> 12;
-        err = mb_pcache_sync(un->vm_obj, start_pg, end_pg, ctx);
-        if (mb_is_ok(err)) {
-            err = ufs_dev_flush(un->um, ctx);
+        if (new_end > un->di.size) {
+            un->di.size = new_end;
         }
-        if (mb_is_ok(err)) {
-            if (new_end > un->di.size) {
-                un->di.size = new_end;
-            }
-            un->di.mtime = ufs_now_sec();
-            un->di.ctime = un->di.mtime;
-            err = ufs_write_dinode(un->um, un->ino, &un->di, ctx);
-        }
+        un->di.mtime = ufs_now_sec();
+        un->di.ctime = un->di.mtime;
+        ufs_mark_dirty(un);
     }
     un->target_size = un->di.size;
     mb_sleeplock_unlock(&un->um->meta_lock);
@@ -1626,7 +1805,7 @@ static mb_errno_t ufs_truncate(mb_vnode_t *MB_NONNULL vp, uint64_t new_size) {
         if (mb_is_ok(err)) {
             un->di.mtime = ufs_now_sec();
             un->di.ctime = un->di.mtime;
-            err = ufs_write_dinode(un->um, un->ino, &un->di, &ctx);
+            ufs_mark_dirty(un);
         }
     } else {
         un->di.size = new_size;
@@ -1635,7 +1814,7 @@ static mb_errno_t ufs_truncate(mb_vnode_t *MB_NONNULL vp, uint64_t new_size) {
         }
         un->di.mtime = ufs_now_sec();
         un->di.ctime = un->di.mtime;
-        err = ufs_write_dinode(un->um, un->ino, &un->di, &ctx);
+        ufs_mark_dirty(un);
     }
     mb_sleeplock_unlock(&un->um->meta_lock);
     mb_sleepable_release(&ctx);
@@ -1649,19 +1828,12 @@ static mb_errno_t ufs_fsync(mb_vnode_t *MB_NONNULL vp, mb_sleepable_t *MB_NONNUL
         return MB_OK;
     }
     mb_sleeplock_lock(&un->um->meta_lock, ctx);
-    mb_errno_t err = MB_OK;
-    if (un->vm_obj != nullptr) {
-        err = mb_pcache_sync(un->vm_obj, 0ULL, UINT64_MAX, ctx);
+    mb_errno_t err = ufs_flush_all_dirty_locked(un->um, ctx);
+    if (mb_is_ok(err) && un->vm_obj != nullptr) {
         mb_errno_t sticky = mb_pcache_take_error(un->vm_obj);
-        if (mb_is_ok(err) && mb_is_err(sticky)) {
+        if (mb_is_err(sticky)) {
             err = sticky;
         }
-    }
-    if (mb_is_ok(err)) {
-        err = ufs_write_dinode(un->um, un->ino, &un->di, ctx);
-    }
-    if (mb_is_ok(err)) {
-        err = ufs_write_sb(un->um, ctx);
     }
     mb_sleeplock_unlock(&un->um->meta_lock);
     return err;
@@ -1700,10 +1872,10 @@ static mb_errno_t ufs_setattr(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set
     mb_sleeplock_lock(&un->um->meta_lock, &ctx);
     un->di.mode = (uint16_t)((un->di.mode & 0170000U) | (mode & 07777U));
     un->di.ctime = ufs_now_sec();
-    mb_errno_t err = ufs_write_dinode(un->um, un->ino, &un->di, &ctx);
+    ufs_mark_dirty(un);
     mb_sleeplock_unlock(&un->um->meta_lock);
     mb_sleepable_release(&ctx);
-    return err;
+    return MB_OK;
 }
 
 static mb_errno_t ufs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
@@ -1760,28 +1932,141 @@ static void ufs_reclaim(mb_vnode_t *MB_NONNULL vp) {
     ufs_node_t *un = (ufs_node_t *)vp->priv;
     if (un != nullptr) {
         ufs_mount_t *um = un->um;
+        bool keep_dirty = false;
+        bool drop_pin = false;
         mb_spin_lock(&um->cache_lock);
-        for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
-            if (um->vcache[i] == un) {
-                um->vcache[i] = nullptr;
-                break;
+        un->vp = nullptr;
+        if (!un->unlinked && un->dirty_pin && !um->read_only) {
+            /* Keep dirty node pinned in vcache until atomic mount flush (prevents partial-flush corruption). */
+            keep_dirty = true;
+        } else {
+            for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
+                if (um->vcache[i] == un) {
+                    um->vcache[i] = nullptr;
+                    break;
+                }
+            }
+            if (un->unlinked) {
+                un->di_dirty = false;
+                un->dir_dirty = false;
+            }
+            if (un->dirty_pin) {
+                mb_list_remove(&un->dirty_link);
+                un->dirty_pin = false;
+                drop_pin = true;
             }
         }
-        un->vp = nullptr;
         mb_spin_unlock(&um->cache_lock);
 
-        mb_vm_object_t *vmo = un->vm_obj;
-        un->vm_obj = nullptr;
         vp->priv = nullptr;
-        if (vmo != nullptr) {
-            mb_vm_obj_release(vmo);
+        if (!keep_dirty) {
+            mb_vm_object_t *vmo = un->vm_obj;
+            un->vm_obj = nullptr;
+            if (vmo != nullptr) {
+                mb_vm_obj_release(vmo);
+            }
         }
         ufs_node_release(un);
+        if (drop_pin) {
+            ufs_node_release(un);
+        }
     }
     if (vp->parent != nullptr && vp->parent != vp) {
         mb_vnode_release(vp->parent);
         vp->parent = nullptr;
     }
+}
+
+/* Flush all dirty data, directory caches, dinodes, CGs, and SB in strict crash-consistent order. */
+static mb_errno_t ufs_flush_all_dirty_locked(ufs_mount_t *MB_NONNULL um,
+                                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    if (um->read_only) {
+        return MB_OK;
+    }
+    /* Pass 1a: flush any dirty mmap/page-cache pages on cached active vnodes. */
+    for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
+        mb_spin_lock(&um->cache_lock);
+        ufs_node_t *un = um->vcache[i];
+        if (un != nullptr && !un->unlinked && !un->dirty_pin && un->vm_obj != nullptr) {
+            ufs_node_retain(un);
+        } else {
+            un = nullptr;
+        }
+        mb_spin_unlock(&um->cache_lock);
+        if (un != nullptr) {
+            if (un->vm_obj != nullptr) {
+                (void)mb_pcache_sync(un->vm_obj, 0ULL, UINT64_MAX, ctx);
+            }
+            ufs_node_release(un);
+        }
+    }
+    /* Pass 1b & 2: drain unbounded dirty_list in strict data/dir -> dinode order. */
+    ufs_node_t *batch[64];
+    for (;;) {
+        size_t n = 0U;
+        mb_spin_lock(&um->cache_lock);
+        while (n < MB_ARRAY_LEN(batch) && !mb_list_empty(&um->dirty_list)) {
+            mb_list_t *node = mb_list_pop_front(&um->dirty_list);
+            if (node == nullptr) {
+                break;
+            }
+            ufs_node_t *un = MB_CONTAINER_OF(node, ufs_node_t, dirty_link);
+            un->dirty_pin = false;
+            /* Transfer pin ref ownership to batch[n]. */
+            batch[n++] = un;
+        }
+        mb_spin_unlock(&um->cache_lock);
+        if (n == 0U) {
+            break;
+        }
+        /* Flush file data and directory blocks first (allocates blocks & updates di.db/blocks). */
+        for (size_t i = 0U; i < n; i++) {
+            ufs_node_t *un = batch[i];
+            if (!un->unlinked) {
+                if (un->vm_obj != nullptr) {
+                    (void)mb_pcache_sync(un->vm_obj, 0ULL, UINT64_MAX, ctx);
+                }
+                if (un->dir_dirty) {
+                    (void)ufs_flush_dir_cache(un, ctx);
+                }
+            }
+        }
+        /* Flush dinodes and evict detached nodes from vcache. */
+        for (size_t i = 0U; i < n; i++) {
+            ufs_node_t *un = batch[i];
+            if (!un->unlinked && un->di_dirty) {
+                (void)ufs_write_dinode(um, un->ino, &un->di, ctx);
+                un->di_dirty = false;
+                un->on_disk = true;
+            }
+            mb_vm_object_t *drop_vmo = nullptr;
+            mb_spin_lock(&um->cache_lock);
+            if (un->vp == nullptr && !un->dirty_pin) {
+                for (size_t j = 0U; j < UFS_MAX_VNODES; j++) {
+                    if (um->vcache[j] == un) {
+                        um->vcache[j] = nullptr;
+                        break;
+                    }
+                }
+                drop_vmo = un->vm_obj;
+                un->vm_obj = nullptr;
+            }
+            mb_spin_unlock(&um->cache_lock);
+            if (drop_vmo != nullptr) {
+                mb_vm_obj_release(drop_vmo);
+            }
+            ufs_node_release(un);
+        }
+    }
+    /* Pass 3: flush dirty CG bitmaps, superblock, and hardware barrier. */
+    mb_errno_t err = ufs_flush_cgs(um, ctx);
+    if (mb_is_ok(err)) {
+        err = ufs_write_sb(um, ctx);
+    }
+    if (mb_is_ok(err)) {
+        err = ufs_dev_flush(um, ctx);
+    }
+    return err;
 }
 
 static const mb_vops_t g_ufs_vops = {
@@ -1812,20 +2097,7 @@ static mb_errno_t ufs_mount_sync(mb_mount_t *MB_NONNULL mnt, mb_sleepable_t *MB_
         return MB_OK;
     }
     mb_sleeplock_lock(&um->meta_lock, ctx);
-    for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
-        mb_spin_lock(&um->cache_lock);
-        ufs_node_t *un = um->vcache[i];
-        mb_vm_object_t *obj = (un != nullptr) ? un->vm_obj : nullptr;
-        if (obj != nullptr) {
-            mb_vm_obj_retain(obj);
-        }
-        mb_spin_unlock(&um->cache_lock);
-        if (obj != nullptr) {
-            (void)mb_pcache_sync(obj, 0ULL, UINT64_MAX, ctx);
-            mb_vm_obj_release(obj);
-        }
-    }
-    mb_errno_t err = ufs_write_sb(um, ctx);
+    mb_errno_t err = ufs_flush_all_dirty_locked(um, ctx);
     mb_sleeplock_unlock(&um->meta_lock);
     return err;
 }
@@ -1842,7 +2114,8 @@ static mb_errno_t ufs_mount_unmount(mb_mount_t *MB_NONNULL mnt, bool force,
         for (size_t i = 0U; i < UFS_MAX_VNODES; i++) {
             mb_spin_lock(&um->cache_lock);
             ufs_node_t *un = um->vcache[i];
-            if (un != nullptr && un->unlinked && un->di.nlink == 0U) {
+            bool do_free = (un != nullptr && un->unlinked && un->di.nlink == 0U);
+            if (do_free) {
                 un->unlinked = false;
                 ufs_node_retain(un);
             } else {
@@ -1852,15 +2125,30 @@ static mb_errno_t ufs_mount_unmount(mb_mount_t *MB_NONNULL mnt, bool force,
             if (un != nullptr) {
                 bool is_dir = (mode_to_vtype(un->di.mode) == MB_VDIR);
                 (void)ufs_free_all_blocks(un, ctx);
-                (void)ufs_free_inode(um, un->ino, is_dir, ctx);
+                (void)ufs_free_inode(um, un->ino, is_dir, un->on_disk, ctx);
                 ufs_node_release(un);
             }
         }
+        (void)ufs_flush_all_dirty_locked(um, ctx);
         um->sb.clean = 1;
         um->sb.flags &= ~(MB_UFS_FLAG_UNCLEAN | MB_UFS_FLAG_NEEDSFSCK);
         (void)ufs_write_sb(um, ctx);
+        (void)ufs_dev_flush(um, ctx);
     }
     mb_sleeplock_unlock(&um->meta_lock);
+    if (um->cg_cache != nullptr) {
+        for (uint32_t c = 0U; c < um->sb.ncg; c++) {
+            if (um->cg_cache[c] != nullptr) {
+                mb_kfree(um->cg_cache[c], um->cg_io_size, 64U);
+            }
+        }
+        mb_kfree(um->cg_cache, (size_t)um->sb.ncg * sizeof(uint8_t *), alignof(uint8_t *));
+        um->cg_cache = nullptr;
+    }
+    if (um->cg_dirty != nullptr) {
+        mb_kfree(um->cg_dirty, (size_t)um->sb.ncg * sizeof(bool), alignof(bool));
+        um->cg_dirty = nullptr;
+    }
     if (um->csum_raw != nullptr) {
         mb_kfree(um->csum_raw, (um->csum_len + 511U) & ~(size_t)511U, 64U);
         um->csum_raw = nullptr;
@@ -1927,6 +2215,9 @@ mb_errno_t mb_ufs_mount(mb_geom_provider_t *MB_NONNULL prov, mb_vnode_t *MB_NULL
     um->read_only = read_only || prov->read_only;
     mb_sleeplock_init(&um->meta_lock, "ufs_meta", 3U);
     mb_spin_init_rank(&um->cache_lock, MB_RANK_VFS);
+    mb_spin_lock(&um->cache_lock);
+    mb_list_init(&um->dirty_list);
+    mb_spin_unlock(&um->cache_lock);
 
     mb_sleepable_t ctx = {};
     mb_sleepable_acquire(&ctx);

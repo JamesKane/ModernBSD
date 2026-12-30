@@ -51,6 +51,7 @@ struct mb_kqueue {
 
 static mb_spinlock_t g_kq_list_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_KQUEUE);
 static mb_kqueue_t *MB_NULLABLE g_kq_list[KQ_MAX_INSTANCES] MB_GUARDED_BY(g_kq_list_lock);
+static atomic_uint_least32_t g_kq_active_count = 0U;
 
 static uint64_t monotonic_now_ns(void) {
     uint64_t ticks = arch_ticks_now();
@@ -88,6 +89,7 @@ mb_kqueue_t *MB_NULLABLE mb_kq_create(void) MB_REQUIRES(!&g_kq_list_lock) {
     for (size_t i = 0U; i < KQ_MAX_INSTANCES; i++) {
         if (g_kq_list[i] == nullptr) {
             g_kq_list[i] = kq;
+            atomic_fetch_add_explicit(&g_kq_active_count, 1U, memory_order_release);
             added = true;
             break;
         }
@@ -119,6 +121,7 @@ void mb_kq_release(mb_kqueue_t *MB_NONNULL kq) MB_REQUIRES(!&g_kq_list_lock) {
     for (size_t i = 0U; i < KQ_MAX_INSTANCES; i++) {
         if (g_kq_list[i] == kq) {
             g_kq_list[i] = nullptr;
+            atomic_fetch_sub_explicit(&g_kq_active_count, 1U, memory_order_release);
             break;
         }
     }
@@ -127,6 +130,9 @@ void mb_kq_release(mb_kqueue_t *MB_NONNULL kq) MB_REQUIRES(!&g_kq_list_lock) {
 }
 
 void mb_kq_notify_io(void) MB_REQUIRES(!&g_kq_list_lock) {
+    if (atomic_load_explicit(&g_kq_active_count, memory_order_acquire) == 0U) {
+        return;
+    }
     mb_kqueue_t *snap[KQ_MAX_INSTANCES];
     size_t n = 0U;
     mb_spin_lock(&g_kq_list_lock);

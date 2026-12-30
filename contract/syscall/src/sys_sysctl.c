@@ -15,6 +15,7 @@
 #include <arch/user.h>
 #include <core/iommu.h>
 #include <core/mem.h>
+#include <core/power.h>
 #include <core/vm.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
@@ -236,6 +237,8 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Cross-CPU wake migrations" },
     { "kern.sched.cpu_classes", { CTL_KERN, 9036 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
       "Distinct CPU performance classes" },
+    { "kern.sched.thermal_throttled", { CTL_KERN, 9037 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Number of CPUs currently thermally throttled" },
 
     /* CTL_VM (2) */
     { "vm.vmtotal", { CTL_VM, VM_TOTAL }, 2U, MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP,
@@ -330,6 +333,18 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced NVMe unbind test" },
     { "debug.mb.force_unbind_xhci", { CTL_DEBUG, 9010 }, 2U,
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Trigger forced xHCI unbind test" },
+    { "debug.mb.power.pulse_island", { CTL_DEBUG, 9020 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Pulse hold/release on power island ID" },
+    { "debug.mb.power.inject_fail", { CTL_DEBUG, 9021 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Inject power recipe step failure" },
+    { "debug.mb.power.synth_load", { CTL_DEBUG, 9022 }, 2U,
+      MB_CTLTYPE_UINT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "IU", "Synthetic multi-engine load pct" },
+    { "debug.mb.power.synth_temp_mc", { CTL_DEBUG, 9023 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Synthetic thermal sensor temp (mC)" },
+    { "debug.mb.power.budget_cap_mw", { CTL_DEBUG, 9024 }, 2U,
+      MB_CTLTYPE_UINT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "IU", "Thermal group budget cap (mW)" },
+    { "debug.mb.power.reset_emergency", { CTL_DEBUG, 9025 }, 2U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Reset latched thermal emergency trip" },
 
     /* CTL_HW (6) */
     { "hw.machine", { CTL_HW, HW_MACHINE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -396,6 +411,80 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Intel PCIe Ethernet 0 description" },
     { "dev.xhci.0.%desc", { CTL_HW, 9232 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "USB 3.0 xHCI host controller 0 description" },
+
+    /* M7 Power, Thermal, ACPI, and CPUfreq/powerd(8) projections */
+    { "hw.acpi.acline", { CTL_HW, 9240 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "AC power line status" },
+    { "hw.acpi.supported_sleep_state", { CTL_HW, 9241 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Supported ACPI sleep states" },
+    { "hw.acpi.cpu.cx_lowest", { CTL_HW, 9242 }, 2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "Lowest allowed CPU C-state" },
+    { "hw.acpi.battery.units", { CTL_HW, 9243 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Number of batteries" },
+    { "hw.acpi.thermal.tz0.temperature", { CTL_HW, 9244 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "IK",
+      "Thermal zone 0 current temperature (dK)" },
+    { "hw.acpi.thermal.tz0.active", { CTL_HW, 9245 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Thermal zone 0 active cooling level" },
+    { "hw.acpi.thermal.tz0.passive_cooling", { CTL_HW, 9246 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD,
+      "I", "Thermal zone 0 passive cooling enabled" },
+    { "hw.acpi.thermal.tz0._PSV", { CTL_HW, 9247 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "IK",
+      "Thermal zone 0 passive trip point (dK)" },
+    { "hw.acpi.thermal.tz0._CRT", { CTL_HW, 9248 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "IK",
+      "Thermal zone 0 critical trip point (dK)" },
+    { "dev.cpu.0.freq", { CTL_HW, 9250 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I",
+      "Current CPU 0 frequency (MHz)" },
+    { "dev.cpu.0.freq_levels", { CTL_HW, 9251 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Available CPU 0 frequency levels (MHz/mW)" },
+    { "dev.cpu.0.cx_supported", { CTL_HW, 9252 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "CPU 0 supported C-states" },
+    { "dev.cpu.0.cx_lowest", { CTL_HW, 9253 }, 2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "CPU 0 lowest C-state" },
+    { "dev.cpu.0.cx_usage", { CTL_HW, 9254 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "CPU 0 C-state usage percentages" },
+    { "dev.cpu.0.temperature", { CTL_HW, 9255 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "IK",
+      "CPU 0 temperature (dK)" },
+    { "dev.cpu.1.cx_usage", { CTL_HW, 9256 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "CPU 1 C-state usage percentages" },
+    { "dev.cpu.2.cx_usage", { CTL_HW, 9257 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "CPU 2 C-state usage percentages" },
+    { "dev.cpu.3.cx_usage", { CTL_HW, 9258 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "CPU 3 C-state usage percentages" },
+    { "hw.mb.power.peer", { CTL_HW, 9260 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Active power firmware peer" },
+    { "hw.mb.power.islands", { CTL_HW, 9261 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Power island states" },
+    { "hw.mb.power.islands_total", { CTL_HW, 9262 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Total registered power islands" },
+    { "hw.mb.power.islands_on", { CTL_HW, 9263 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Power islands currently ON" },
+    { "hw.mb.power.islands_off", { CTL_HW, 9264 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Power islands currently OFF" },
+    { "hw.mb.power.islands_failed", { CTL_HW, 9265 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Power islands in FAILED state" },
+    { "hw.mb.power.transitions", { CTL_HW, 9266 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Total power island state transitions" },
+    { "hw.mb.power.active_mw", { CTL_HW, 9267 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Estimated active island power (mW)" },
+    { "hw.mb.power.idle_mw", { CTL_HW, 9268 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Estimated idle package power (mW)" },
+    { "hw.mb.power.budget_mw", { CTL_HW, 9269 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Current thermal group power budget (mW)" },
+    { "hw.mb.power.allocated_mw", { CTL_HW, 9270 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Allocated multi-engine power draw (mW)" },
+    { "hw.mb.power.temp_mc", { CTL_HW, 9271 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Peak thermal group temperature (mC)" },
+    { "hw.mb.power.thermal_state", { CTL_HW, 9272 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Thermal group control state" },
+    { "hw.mb.power.fan_pct", { CTL_HW, 9273 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active cooling fan duty cycle (%)" },
+    { "hw.mb.power.poll_ms", { CTL_HW, 9274 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Adaptive thermal poll interval (ms)" },
+    { "hw.mb.power.trips", { CTL_HW, 9275 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Thermal trip count" },
+    { "hw.mb.power.emergency_trip", { CTL_HW, 9276 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Critical thermal emergency trip latched" },
+    { "hw.mb.power.domains", { CTL_HW, 9277 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Performance domain frequencies and budgets" },
 
     /* CTL_USER (8) */
     { "user.cs_path", { CTL_USER, USER_CS_PATH }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -1913,7 +2002,15 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             return sysctl_out_i32(oldp, oldlenp, mb_log_is_consmute() ? 1 : 0);
         }
         case 9013: { /* kern.cp_time */
-            long ct[CPUSTATES] = { 10L, 0L, 20L, 5L, 1000L };
+            uint64_t raw[5] = {};
+            mb_sched_get_cp_time(MB_CPU_NONE, raw);
+            long ct[CPUSTATES] = {
+                (long)raw[0] + 1L,
+                (long)raw[1],
+                (long)raw[2] + 1L,
+                (long)raw[3],
+                (long)raw[4] + 1L,
+            };
             return sysctl_out_bytes(oldp, oldlenp, ct, sizeof(ct));
         }
         case 9014: { /* kern.cp_times */
@@ -1923,9 +2020,13 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             }
             long cts[16U * CPUSTATES] = {};
             for (uint32_t c = 0U; c < nc; c++) {
-                cts[c * CPUSTATES + CP_USER] = 10L;
-                cts[c * CPUSTATES + CP_SYS] = 20L;
-                cts[c * CPUSTATES + CP_IDLE] = 1000L;
+                uint64_t raw[5] = {};
+                mb_sched_get_cp_time(c, raw);
+                cts[c * CPUSTATES + CP_USER] = (long)raw[0] + 1L;
+                cts[c * CPUSTATES + CP_NICE] = (long)raw[1];
+                cts[c * CPUSTATES + CP_SYS] = (long)raw[2] + 1L;
+                cts[c * CPUSTATES + CP_INTR] = (long)raw[3];
+                cts[c * CPUSTATES + CP_IDLE] = (long)raw[4] + 1L;
             }
             return sysctl_out_bytes(oldp, oldlenp, cts, nc * CPUSTATES * sizeof(long));
         }
@@ -1985,6 +2086,11 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             mb_sched_stats_t ss = {};
             mb_sched_get_stats(&ss);
             return sysctl_out_u32(oldp, oldlenp, ss.cpu_classes);
+        }
+        case 9037: { /* kern.sched.thermal_throttled */
+            mb_sched_stats_t ss = {};
+            mb_sched_get_stats(&ss);
+            return sysctl_out_u32(oldp, oldlenp, ss.thermal_throttled);
         }
         default:
             return MB_ENOENT;
@@ -2219,6 +2325,91 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         return sysctl_out_i32(oldp, oldlenp, 0);
     }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9020) { /* debug.mb.power.pulse_island */
+        int32_t id = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &id, sizeof(id));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            err = mb_power_island_demand_pulse((uint16_t)id, ctx);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            return sysctl_out_i32(oldp, oldlenp, id);
+        }
+        return sysctl_out_i32(oldp, oldlenp, 0);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9021) { /* debug.mb.power.inject_fail */
+        int32_t val = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &val, sizeof(val));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            if (val < 0) {
+                uint16_t id = (uint16_t)(-val - 1);
+                (void)mb_power_island_reset_failed(id);
+            } else {
+                uint16_t id = (uint16_t)((uint32_t)val >> 8);
+                int32_t step = (int32_t)((uint32_t)val & 0xffU);
+                mb_power_island_inject_fail(id, step);
+            }
+        }
+        return sysctl_out_i32(oldp, oldlenp, val);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9022) { /* debug.mb.power.synth_load */
+        uint32_t pct = 0U;
+        if (newp != 0ULL && newlen >= sizeof(uint32_t)) {
+            mb_errno_t err = arch_copyin(newp, &pct, sizeof(pct));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            mb_thermal_set_synth_load(pct);
+        }
+        return sysctl_out_u32(oldp, oldlenp, pct);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9023) { /* debug.mb.power.synth_temp_mc */
+        int32_t mc = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &mc, sizeof(mc));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            mb_thermal_set_synth_temp(mc);
+        }
+        mb_power_telemetry_t pt = {};
+        mb_power_get_telemetry(&pt);
+        return sysctl_out_i32(oldp, oldlenp, pt.peak_temp_mc);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9024) { /* debug.mb.power.budget_cap_mw */
+        uint32_t mw = 0U;
+        if (newp != 0ULL && newlen >= sizeof(uint32_t)) {
+            mb_errno_t err = arch_copyin(newp, &mw, sizeof(mw));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            mb_thermal_set_budget_cap(mw);
+        }
+        mb_power_telemetry_t pt = {};
+        mb_power_get_telemetry(&pt);
+        return sysctl_out_u32(oldp, oldlenp, pt.group_budget_mw);
+    }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9025) { /* debug.mb.power.reset_emergency */
+        int32_t v = 0;
+        if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+            mb_errno_t err = arch_copyin(newp, &v, sizeof(v));
+            if (mb_is_err(err)) {
+                return err;
+            }
+            if (v != 0) {
+                mb_thermal_reset_emergency();
+            }
+        }
+        mb_power_telemetry_t pt = {};
+        mb_power_get_telemetry(&pt);
+        return sysctl_out_i32(oldp, oldlenp, pt.emergency_shutdown ? 1 : 0);
+    }
 
     /* CTL_HW (6) */
     if (oid[0] == CTL_HW) {
@@ -2343,6 +2534,212 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             mb_usb_get_stats(&us);
             return sysctl_out_str(oldp, oldlenp,
                                   us.controllers > 0U ? "xHCI (generic) USB 3.0 controller" : "none");
+        }
+        case 9240: { /* hw.acpi.acline */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, pt.ac_online ? 1 : 0);
+        }
+        case 9241: /* hw.acpi.supported_sleep_state */
+            return sysctl_out_str(oldp, oldlenp, "S5");
+        case 9242: { /* hw.acpi.cpu.cx_lowest */
+            if (newp != 0ULL && newlen > 0U) {
+                char s[16] = {};
+                size_t cl = (newlen < sizeof(s) - 1U) ? newlen : (sizeof(s) - 1U);
+                if (mb_is_ok(arch_copyin(newp, s, cl))) {
+                    uint8_t cx = 3U;
+                    if (strncmp(s, "C1", 2U) == 0) {
+                        cx = 1U;
+                    } else if (strncmp(s, "C2", 2U) == 0) {
+                        cx = 2U;
+                    } else if (strncmp(s, "C3", 2U) == 0 || strncmp(s, "Cmax", 4U) == 0) {
+                        cx = 3U;
+                    }
+                    (void)mb_cpupower_set_cx_lowest(MB_CPU_NONE, cx);
+                }
+            }
+            uint8_t c = mb_cpupower_get_cx_lowest(0U);
+            char out_s[8];
+            mb_snprintf(out_s, sizeof(out_s), "C%u", (unsigned int)c);
+            return sysctl_out_str(oldp, oldlenp, out_s);
+        }
+        case 9243: /* hw.acpi.battery.units */
+            return sysctl_out_i32(oldp, oldlenp, 0);
+        case 9244: { /* hw.acpi.thermal.tz0.temperature */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, 2731 + (pt.peak_temp_mc / 100));
+        }
+        case 9245: { /* hw.acpi.thermal.tz0.active */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, pt.fan_pct > 0U ? (int32_t)pt.fan_pct : -1);
+        }
+        case 9246: /* hw.acpi.thermal.tz0.passive_cooling */
+            return sysctl_out_i32(oldp, oldlenp, 1);
+        case 9247: { /* hw.acpi.thermal.tz0._PSV */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, 2731 + (pt.passive_mc / 100));
+        }
+        case 9248: { /* hw.acpi.thermal.tz0._CRT */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, 2731 + (pt.critical_mc / 100));
+        }
+        case 9250: { /* dev.cpu.0.freq */
+            if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+                int32_t mhz = 0;
+                mb_errno_t err = arch_copyin(newp, &mhz, sizeof(mhz));
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                if (mhz > 0) {
+                    (void)mb_cpupower_set_freq_mhz(0U, (uint32_t)mhz);
+                }
+            }
+            return sysctl_out_i32(oldp, oldlenp, (int32_t)mb_cpupower_get_freq_mhz(0U));
+        }
+        case 9251: { /* dev.cpu.0.freq_levels */
+            char buf[192];
+            mb_cpupower_format_freq_levels(0U, buf, sizeof(buf));
+            return sysctl_out_str(oldp, oldlenp, buf);
+        }
+        case 9252: { /* dev.cpu.0.cx_supported */
+            char buf[64];
+            mb_cpupower_format_cx_supported(0U, buf, sizeof(buf));
+            return sysctl_out_str(oldp, oldlenp, buf);
+        }
+        case 9253: { /* dev.cpu.0.cx_lowest */
+            if (newp != 0ULL && newlen > 0U) {
+                char s[16] = {};
+                size_t cl = (newlen < sizeof(s) - 1U) ? newlen : (sizeof(s) - 1U);
+                if (mb_is_ok(arch_copyin(newp, s, cl))) {
+                    uint8_t cx = 3U;
+                    if (strncmp(s, "C1", 2U) == 0) {
+                        cx = 1U;
+                    } else if (strncmp(s, "C2", 2U) == 0) {
+                        cx = 2U;
+                    }
+                    (void)mb_cpupower_set_cx_lowest(0U, cx);
+                }
+            }
+            uint8_t c = mb_cpupower_get_cx_lowest(0U);
+            char out_s[8];
+            mb_snprintf(out_s, sizeof(out_s), "C%u", (unsigned int)c);
+            return sysctl_out_str(oldp, oldlenp, out_s);
+        }
+        case 9254:
+        case 9256:
+        case 9257:
+        case 9258: { /* dev.cpu.{0..3}.cx_usage */
+            uint32_t cid = (oid[1] == 9254) ? 0U : (uint32_t)(oid[1] - 9255);
+            char buf[96];
+            mb_cpupower_format_cx_usage(cid, buf, sizeof(buf));
+            return sysctl_out_str(oldp, oldlenp, buf);
+        }
+        case 9255: /* dev.cpu.0.temperature */
+            return sysctl_out_i32(oldp, oldlenp, mb_cpupower_get_temp_dk(0U));
+        case 9260: { /* hw.mb.power.peer */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_str(oldp, oldlenp, pt.peer_name);
+        }
+        case 9261: { /* hw.mb.power.islands */
+            char *ibuf = (char *)mb_kmalloc(1024U, 16U);
+            if (ibuf == nullptr) {
+                return MB_ENOMEM;
+            }
+            mb_power_format_islands(ibuf, 1024U);
+            mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, ibuf, strnlen(ibuf, 1023U) + 1U);
+            mb_kfree(ibuf, 1024U, 16U);
+            return err;
+        }
+        case 9262: { /* hw.mb.power.islands_total */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.islands_total);
+        }
+        case 9263: { /* hw.mb.power.islands_on */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.islands_on);
+        }
+        case 9264: { /* hw.mb.power.islands_off */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.islands_off);
+        }
+        case 9265: { /* hw.mb.power.islands_failed */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.islands_failed);
+        }
+        case 9266: { /* hw.mb.power.transitions */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u64(oldp, oldlenp, pt.power_transitions);
+        }
+        case 9267: { /* hw.mb.power.active_mw */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.active_power_mw);
+        }
+        case 9268: { /* hw.mb.power.idle_mw */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.idle_power_mw);
+        }
+        case 9269: { /* hw.mb.power.budget_mw */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.group_budget_mw);
+        }
+        case 9270: { /* hw.mb.power.allocated_mw */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.allocated_mw);
+        }
+        case 9271: { /* hw.mb.power.temp_mc */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, pt.peak_temp_mc);
+        }
+        case 9272: { /* hw.mb.power.thermal_state */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_str(oldp, oldlenp,
+                                  mb_thermal_state_name((enum mb_thermal_state)pt.thermal_state));
+        }
+        case 9273: { /* hw.mb.power.fan_pct */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.fan_pct);
+        }
+        case 9274: { /* hw.mb.power.poll_ms */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u32(oldp, oldlenp, pt.poll_interval_ms);
+        }
+        case 9275: { /* hw.mb.power.trips */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_u64(oldp, oldlenp, pt.thermal_trips);
+        }
+        case 9276: { /* hw.mb.power.emergency_trip */
+            mb_power_telemetry_t pt = {};
+            mb_power_get_telemetry(&pt);
+            return sysctl_out_i32(oldp, oldlenp, pt.emergency_shutdown ? 1 : 0);
+        }
+        case 9277: { /* hw.mb.power.domains */
+            char *dbuf = (char *)mb_kmalloc(1024U, 16U);
+            if (dbuf == nullptr) {
+                return MB_ENOMEM;
+            }
+            mb_thermal_format_domains(dbuf, 1024U);
+            mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, dbuf, strnlen(dbuf, 1023U) + 1U);
+            mb_kfree(dbuf, 1024U, 16U);
+            return err;
         }
         default:
             return MB_ENOENT;

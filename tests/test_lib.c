@@ -15,6 +15,7 @@
 #include <lib/maps.h>
 #include <lib/msdos.h>
 #include <lib/netparse.h>
+#include <lib/power.h>
 #include <lib/sched.h>
 #include <lib/signals.h>
 #include <lib/tcp.h>
@@ -900,6 +901,188 @@ static void test_sched(void) {
     check(mb_sched_pick_steal_donor(cpus, 4U, 0U) == 2U, "sched misfit steal from E-core");
 }
 
+typedef struct {
+    uint32_t ups;
+    uint32_t downs;
+    uint32_t pre_downs;
+    int32_t fail_on_id;
+    uint32_t last_down_ids[16];
+    size_t down_log_n;
+} test_pwr_ctx_t;
+
+static mb_errno_t test_pwr_up(void *ctx, const mb_power_step_t *st) {
+    test_pwr_ctx_t *pc = (test_pwr_ctx_t *)ctx;
+    if (pc->fail_on_id >= 0 && (uint32_t)pc->fail_on_id == st->id) {
+        return MB_EIO;
+    }
+    pc->ups++;
+    return MB_OK;
+}
+
+static void test_pwr_down(void *ctx, const mb_power_step_t *st) {
+    test_pwr_ctx_t *pc = (test_pwr_ctx_t *)ctx;
+    pc->downs++;
+    if (pc->down_log_n < 16U) {
+        pc->last_down_ids[pc->down_log_n++] = st->id;
+    }
+}
+
+static void test_pwr_pre_down(void *ctx, uint16_t id) {
+    test_pwr_ctx_t *pc = (test_pwr_ctx_t *)ctx;
+    (void)id;
+    pc->pre_downs++;
+}
+
+static void test_power(void) {
+    /* 1. Power islands: dependencies, shared step refcounting, break-even timers, rollback. */
+    test_pwr_ctx_t pc = { .fail_on_id = -1 };
+    mb_power_step_ops_t ops = {
+        .step_up = test_pwr_up,
+        .step_down = test_pwr_down,
+        .pre_power_down = test_pwr_pre_down,
+    };
+    mb_island_mgr_t mgr;
+    mb_island_mgr_init(&mgr, &ops, &pc);
+
+    mb_island_desc_t d_soc = {
+        .name = "soc",
+        .parent_id = MB_ISLAND_NONE,
+        .breakeven_us = 1000ULL,
+        .active_mw = 1000U,
+        .idle_mw = 200U,
+        .step_count = 1U,
+        .steps = { { .tag = MB_PSTEP_DOMAIN, .shared_key = 0U, .id = 10U } },
+    };
+    uint16_t id_soc = MB_ISLAND_NONE;
+    check(mb_is_ok(mb_island_register(&mgr, &d_soc, &id_soc)) && id_soc == 0U, "power reg soc");
+
+    mb_island_desc_t d_gpu = {
+        .name = "gpu",
+        .parent_id = id_soc,
+        .breakeven_us = 500ULL,
+        .active_mw = 4000U,
+        .idle_mw = 800U,
+        .step_count = 3U,
+        .steps = {
+            { .tag = MB_PSTEP_DOMAIN, .shared_key = 0U, .id = 20U },
+            { .tag = MB_PSTEP_CLOCK, .shared_key = 4U, .id = 99U },
+            { .tag = MB_PSTEP_RESET, .shared_key = 0U, .id = 21U },
+        },
+    };
+    mb_island_desc_t d_npu = {
+        .name = "npu",
+        .parent_id = id_soc,
+        .breakeven_us = 500ULL,
+        .active_mw = 3000U,
+        .idle_mw = 600U,
+        .step_count = 3U,
+        .steps = {
+            { .tag = MB_PSTEP_DOMAIN, .shared_key = 0U, .id = 30U },
+            { .tag = MB_PSTEP_CLOCK, .shared_key = 4U, .id = 99U },
+            { .tag = MB_PSTEP_RESET, .shared_key = 0U, .id = 31U },
+        },
+    };
+    uint16_t id_gpu = MB_ISLAND_NONE, id_npu = MB_ISLAND_NONE;
+    check(mb_is_ok(mb_island_register(&mgr, &d_gpu, &id_gpu)), "power reg gpu");
+    check(mb_is_ok(mb_island_register(&mgr, &d_npu, &id_npu)), "power reg npu");
+
+    check(mb_is_ok(mb_island_hold_sync(&mgr, id_gpu, 100ULL)), "power hold gpu");
+    check(pc.ups == 4U && mgr.shared_refs[4] == 1U && mgr.islands[id_soc].hold_count == 1U,
+          "power gpu+soc up");
+
+    check(mb_is_ok(mb_island_hold_sync(&mgr, id_npu, 110ULL)), "power hold npu");
+    check(pc.ups == 6U && mgr.shared_refs[4] == 2U && mgr.islands[id_soc].hold_count == 2U,
+          "power shared clock ref=2");
+
+    check(mb_is_ok(mb_island_release_at(&mgr, id_gpu, 200ULL)), "power release gpu");
+    check(mgr.islands[id_gpu].state == MB_ISLAND_IDLE_WAIT, "power gpu idle wait");
+    check(mb_is_ok(mb_island_hold_sync(&mgr, id_gpu, 400ULL)), "power cancel breakeven");
+    check(mgr.islands[id_gpu].state == MB_ISLAND_ON && mgr.islands[id_gpu].cancel_count == 1U &&
+              pc.ups == 6U && pc.downs == 0U,
+          "power breakeven cancel zero hw");
+
+    check(mb_is_ok(mb_island_release_at(&mgr, id_gpu, 500ULL)), "power release gpu 2");
+    check(mb_island_tick(&mgr, 999ULL) == 0U, "power not expired yet");
+    check(mb_island_tick(&mgr, 1000ULL) == 1U, "power gpu expired off");
+    check(mgr.islands[id_gpu].state == MB_ISLAND_OFF && mgr.shared_refs[4] == 1U && pc.downs == 2U,
+          "power shared clock still active for npu");
+
+    check(mb_is_ok(mb_island_release_at(&mgr, id_npu, 1100ULL)), "power release npu");
+    check(mb_island_tick(&mgr, 1600ULL) == 1U && mgr.shared_refs[4] == 0U, "power npu off ref=0");
+    check(mgr.islands[id_soc].state == MB_ISLAND_IDLE_WAIT, "power soc now idle wait");
+    check(mb_island_tick(&mgr, 2600ULL) == 1U && mgr.islands[id_soc].state == MB_ISLAND_OFF,
+          "power soc off after child");
+
+    pc.fail_on_id = 21;
+    pc.down_log_n = 0U;
+    check(mb_island_hold_sync(&mgr, id_gpu, 3000ULL).code == MB_EIO.code, "power step fail");
+    check(mgr.islands[id_gpu].state == MB_ISLAND_FAILED && mgr.islands[id_gpu].failed_step == 2U &&
+              mgr.shared_refs[4] == 0U && pc.down_log_n >= 2U && pc.last_down_ids[0] == 99U &&
+              pc.last_down_ids[1] == 20U,
+          "power exact reverse rollback");
+    check(mb_island_hold_sync(&mgr, id_gpu, 3100ULL).code == MB_EIO.code, "power failed rejects hold");
+    pc.fail_on_id = -1;
+    check(mb_is_ok(mb_island_reset_failed(&mgr, id_gpu)), "power reset failed");
+    check(mb_is_ok(mb_island_hold_sync(&mgr, id_gpu, 3200ULL)), "power recover after reset");
+
+    /* 2. SCMI v2.0 reply validator & decoders. */
+    uint32_t good_rep[4] = { 0x00045406U, 0U, 45000U, 0U };
+    mb_scmi_reply_t rep = {};
+    check(mb_is_ok(mb_scmi_validate_reply(good_rep, 4U, 0x00045406U, 16U, &rep)), "scmi valid");
+    int32_t mc = 0;
+    check(mb_is_ok(mb_scmi_decode_sensor_mc(&rep, &mc)) && mc == 45000, "scmi sensor 45C");
+    check(mb_scmi_validate_reply(good_rep, 4U, 0x00045407U, 16U, &rep).code == MB_EPROTO.code,
+          "scmi hdr mismatch");
+    check(mb_scmi_validate_reply(good_rep, 4U, 0x00045406U, 4U, &rep).code == MB_EPROTO.code,
+          "scmi truncated");
+    uint32_t bad_temp[4] = { 0x00045406U, 0U, 999999U, 0U };
+    check(mb_is_ok(mb_scmi_validate_reply(bad_temp, 4U, 0x00045406U, 16U, &rep)) &&
+              mb_scmi_decode_sensor_mc(&rep, &mc).code == MB_ERANGE.code,
+          "scmi out-of-range temp rejected");
+
+    /* 3. Unified thermal group PID & cross-engine budget split + critical trip. */
+    static const mb_opp_t opps[4] = {
+        { .freq_khz = 800000U, .voltage_mv = 700U, .power_mw = 1000U, .capacity = 320U },
+        { .freq_khz = 1400000U, .voltage_mv = 800U, .power_mw = 2500U, .capacity = 600U },
+        { .freq_khz = 2000000U, .voltage_mv = 900U, .power_mw = 4500U, .capacity = 850U },
+        { .freq_khz = 2600000U, .voltage_mv = 1000U, .power_mw = 7000U, .capacity = 1024U },
+    };
+    mb_thermal_group_t grp;
+    mb_thermal_group_init(&grp, "sky1-pkg", 70000, 85000, 95000, 12000U, 4000U, 15000U);
+    (void)mb_thermal_group_add_sensor(&grp, "cpu", 0U, 45000, nullptr);
+    (void)mb_thermal_group_add_sensor(&grp, "gpu", 1U, 42000, nullptr);
+    mb_perf_domain_t d = {};
+    mb_perf_domain_init(&d, "cpu-big", MB_ENG_CPU_PERF, MB_ISLAND_NONE, 0U, 400U, opps, 4U);
+    d.demand_pct = 100U;
+    (void)mb_thermal_group_add_domain(&grp, &d, nullptr);
+    mb_perf_domain_init(&d, "gpu", MB_ENG_GPU, MB_ISLAND_NONE, 1U, 300U, opps, 4U);
+    d.demand_pct = 100U;
+    (void)mb_thermal_group_add_domain(&grp, &d, nullptr);
+    mb_perf_domain_init(&d, "npu", MB_ENG_NPU, MB_ISLAND_NONE, 2U, 200U, opps, 4U);
+    d.demand_pct = 100U;
+    (void)mb_thermal_group_add_domain(&grp, &d, nullptr);
+
+    mb_thermal_group_step(&grp, nullptr);
+    check(grp.allocated_mw <= grp.group_budget_mw && grp.state == MB_THERM_NORMAL,
+          "thermal normal within budget");
+
+    (void)mb_thermal_group_update_sensor(&grp, 0U, 78000, true);
+    mb_thermal_group_step(&grp, nullptr);
+    check(grp.state == MB_THERM_PASSIVE && grp.allocated_mw <= grp.group_budget_mw &&
+              grp.fan_pct >= 50U && grp.poll_interval_ms == 25U,
+          "thermal passive throttle + fan");
+
+    (void)mb_thermal_group_update_sensor(&grp, 1U, 0, false);
+    mb_thermal_group_step(&grp, nullptr);
+    check(grp.state == MB_THERM_HOT && grp.fan_pct == 100U && grp.group_budget_mw == 4000U,
+          "thermal sensor fault fail-safe");
+
+    (void)mb_thermal_group_update_sensor(&grp, 1U, 96000, true);
+    mb_thermal_group_step(&grp, nullptr);
+    check(grp.emergency_shutdown && grp.state == MB_THERM_CRITICAL && grp.domains[0].cur_opp == 0U,
+          "thermal critical trip latched");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -914,6 +1097,7 @@ int main(void) {
     test_tcp();
     test_aml();
     test_sched();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched passed\n");
+    test_power();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power passed\n");
     return 0;
 }

@@ -102,6 +102,10 @@ typedef struct mb_proc_thread {
     mb_list_t proc_link;
 } mb_proc_thread_t;
 
+constexpr uint32_t MB_PFLAG_SIGPEND = 1U << 0;
+constexpr uint32_t MB_PFLAG_KTRACE = 1U << 1;
+constexpr uint32_t MB_PFLAG_CAPMODE = 1U << 2;
+
 /* ---------------- Process State & Structure ---------------- */
 
 enum mb_proc_state : uint8_t {
@@ -172,6 +176,7 @@ struct mb_proc {
     uint32_t thread_count MB_GUARDED_BY(lock);
     mb_file_t *MB_NULLABLE ktrace_file MB_GUARDED_BY(lock);
     int32_t ktrace_facs MB_GUARDED_BY(lock);
+    atomic_uint_least32_t fast_flags;
 
     mb_vmspace_t *MB_NULLABLE vmspace;
     mb_fdtable_t *MB_NULLABLE fds;

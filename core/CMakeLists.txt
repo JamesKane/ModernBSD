@@ -12,6 +12,9 @@ mb_c_module(core
     exec/sleeplock.c
     exec/wait.c
     lease/lease.c
+    power/islands.c
+    power/thermal.c
+    power/cpupower.c
     mem/boot_memory.c
     mem/buddy.c
     mem/dma.c

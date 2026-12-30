@@ -72,14 +72,11 @@ static mb_errno_t read_vnode_exact(mb_vnode_t *MB_NONNULL vp, uint64_t off, void
     return MB_OK;
 }
 
-/* Copy a contiguous file slice from vnode into vs at target_va in 4 KiB chunks. */
+/* Copy a contiguous file slice from vnode into vs at target_va using caller's 4 KiB scratch buf. */
 static mb_errno_t load_segment_data(mb_vmspace_t *MB_NONNULL vs, mb_vnode_t *MB_NONNULL vp,
                                     uint64_t file_off, uint64_t target_va, uint64_t filesz,
+                                    uint8_t buf[MB_NONNULL static 4096],
                                     mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
-    uint8_t *buf = (uint8_t *)mb_kmalloc(4096U, 4096U);
-    if (buf == nullptr) {
-        return MB_ENOMEM;
-    }
     uint64_t done = 0ULL;
     mb_errno_t err = MB_OK;
     while (done < filesz) {
@@ -96,7 +93,6 @@ static mb_errno_t load_segment_data(mb_vmspace_t *MB_NONNULL vs, mb_vnode_t *MB_
         }
         done += chunk;
     }
-    mb_kfree(buf, 4096U, 4096U);
     return err;
 }
 
@@ -282,8 +278,34 @@ typedef struct {
     mb_elf_info_t interp_ei;
 } exec_scratch_t;
 
+constexpr size_t EXEC_SCRATCH_POOL = 4U;
+static exec_scratch_t g_exec_pool[EXEC_SCRATCH_POOL];
+static atomic_uint_least8_t g_exec_pool_used[EXEC_SCRATCH_POOL];
+
+static exec_scratch_t *MB_NULLABLE exec_scratch_alloc(void) {
+    for (size_t i = 0U; i < EXEC_SCRATCH_POOL; i++) {
+        uint8_t exp = 0U;
+        if (atomic_compare_exchange_strong_explicit(&g_exec_pool_used[i], &exp, 1U,
+                                                    memory_order_acquire, memory_order_relaxed)) {
+            return &g_exec_pool[i];
+        }
+    }
+    return (exec_scratch_t *)mb_kmalloc(sizeof(exec_scratch_t), alignof(exec_scratch_t));
+}
+
+static void exec_scratch_free(exec_scratch_t *MB_NONNULL sc) {
+    for (size_t i = 0U; i < EXEC_SCRATCH_POOL; i++) {
+        if (sc == &g_exec_pool[i]) {
+            atomic_store_explicit(&g_exec_pool_used[i], 0U, memory_order_release);
+            return;
+        }
+    }
+    mb_kfree(sc, sizeof(*sc), alignof(exec_scratch_t));
+}
+
 static mb_errno_t map_elf_segments(mb_vmspace_t *MB_NONNULL vs, mb_vnode_t *MB_NONNULL vp,
                                    const mb_elf_info_t *MB_NONNULL ei, uint64_t load_bias,
+                                   uint8_t io_buf[MB_NONNULL static 4096],
                                    uint64_t *MB_NULLABLE out_highest_va,
                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     mb_vm_object_t *file_vmobj =
@@ -300,9 +322,9 @@ static mb_errno_t map_elf_segments(mb_vmspace_t *MB_NONNULL vs, mb_vnode_t *MB_N
         }
         uint64_t out_va = 0ULL;
 
-        bool can_zero_copy = (file_vmobj != nullptr) && ((s->prot & MB_VM_PROT_WRITE) == 0U) &&
-                             (s->filesz == s->memsz) &&
-                             (((s->vaddr + load_bias) & 4095ULL) == (s->offset & 4095ULL));
+        bool page_aligned = (((s->vaddr + load_bias) & 4095ULL) == (s->offset & 4095ULL));
+        bool can_zero_copy = (file_vmobj != nullptr) && (s->filesz == s->memsz) && page_aligned &&
+                             ((s->prot & MB_VM_PROT_WRITE) == 0U || (s->vaddr & 4095ULL) == 0ULL);
         if (can_zero_copy) {
             uint64_t obj_off = align_down_pg(s->offset);
             err = mb_vmspace_map(vs, seg_start, seg_end - seg_start, s->prot,
@@ -321,7 +343,7 @@ static mb_errno_t map_elf_segments(mb_vmspace_t *MB_NONNULL vs, mb_vnode_t *MB_N
             break;
         }
         if (s->filesz > 0ULL) {
-            err = load_segment_data(vs, vp, s->offset, s->vaddr + load_bias, s->filesz, ctx);
+            err = load_segment_data(vs, vp, s->offset, s->vaddr + load_bias, s->filesz, io_buf, ctx);
             if (mb_is_err(err)) {
                 break;
             }
@@ -342,11 +364,12 @@ mb_errno_t mb_proc_execve(mb_proc_t *MB_NONNULL p, const char *MB_NONNULL path,
                           const char *MB_NULLABLE const *MB_NONNULL envp,
                           mb_trapframe_t *MB_NONNULL tf, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
-    exec_scratch_t *sc = (exec_scratch_t *)mb_kmalloc(sizeof(*sc), alignof(exec_scratch_t));
+    exec_scratch_t *sc = exec_scratch_alloc();
     if (sc == nullptr) {
         return MB_ENOMEM;
     }
-    memset(sc, 0, sizeof(*sc));
+    sc->ei = (mb_elf_info_t){};
+    sc->interp_ei = (mb_elf_info_t){};
 
     size_t plen = strnlen(path, sizeof(sc->cur_path) - 1U);
     memcpy(sc->cur_path, path, plen);
@@ -457,7 +480,7 @@ mb_errno_t mb_proc_execve(mb_proc_t *MB_NONNULL p, const char *MB_NONNULL path,
 
     uint64_t load_bias = sc->ei.is_pie ? EXEC_PIE_BASE : 0ULL;
     uint64_t highest_va = 0ULL;
-    err = map_elf_segments(new_vs, vp, &sc->ei, load_bias, &highest_va, ctx);
+    err = map_elf_segments(new_vs, vp, &sc->ei, load_bias, sc->hdr_buf, &highest_va, ctx);
     mb_vnode_release(vp);
     vp = nullptr;
     if (mb_is_err(err)) {
@@ -489,7 +512,8 @@ mb_errno_t mb_proc_execve(mb_proc_t *MB_NONNULL p, const char *MB_NONNULL path,
         }
         if (!mb_is_err(err)) {
             interp_base = EXEC_INTERP_BASE;
-            err = map_elf_segments(new_vs, ivp, &sc->interp_ei, interp_base, nullptr, ctx);
+            err = map_elf_segments(new_vs, ivp, &sc->interp_ei, interp_base, sc->hdr_buf, nullptr,
+                                   ctx);
             entry_pc = sc->interp_ei.entry + interp_base;
         }
         mb_vnode_release(ivp);
@@ -584,13 +608,13 @@ mb_errno_t mb_proc_execve(mb_proc_t *MB_NONNULL p, const char *MB_NONNULL path,
     mb_kq_notify_proc(p->pid, MB_NOTE_EXEC, 0);
 
     arch_user_init_frame(tf, entry_pc, init_sp, init_sp);
-    mb_kfree(sc, sizeof(*sc), alignof(exec_scratch_t));
+    exec_scratch_free(sc);
     return MB_OK;
 
 fail:
     if (vp != nullptr) {
         mb_vnode_release(vp);
     }
-    mb_kfree(sc, sizeof(*sc), alignof(exec_scratch_t));
+    exec_scratch_free(sc);
     return err;
 }

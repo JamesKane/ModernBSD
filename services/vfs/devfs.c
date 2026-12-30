@@ -37,6 +37,7 @@ enum devfs_kind : uint8_t {
     DEV_GEOM = 15,
     DEV_BPF = 16,
     DEV_UKBD = 17,
+    DEV_ACPI = 18,
 };
 
 typedef struct {
@@ -64,6 +65,7 @@ static const devfs_entry_t g_devfs_entries[] = {
     { "bpf", DEV_BPF, 22ULL, 0600U, 0U },
     { "bpf0", DEV_BPF, 23ULL, 0600U, 0U },
     { "ukbd0", DEV_UKBD, 24ULL, 0444U, 0U },
+    { "acpi", DEV_ACPI, 25ULL, 0644U, 0U },
     { "ttyv0", DEV_VT, 30ULL, 0620U, 0U },
     { "ttyv1", DEV_VT, 31ULL, 0620U, 1U },
     { "ttyv2", DEV_VT, 32ULL, 0620U, 2U },
@@ -289,7 +291,7 @@ static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *M
         return MB_ENXIO;
     }
     if (pr->kind == DEV_NULL || pr->kind == DEV_DEVCTL2 || pr->kind == DEV_PCI ||
-        pr->kind == DEV_GEOM_CTL) {
+        pr->kind == DEV_GEOM_CTL || pr->kind == DEV_ACPI) {
         *out_read = 0U;
         return MB_OK;
     }

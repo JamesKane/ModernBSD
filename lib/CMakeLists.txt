@@ -17,5 +17,6 @@ mb_c_module(lib_core
     src/tcp.c
     src/aml.c
     src/sched.c
+    src/power.c
   DEPS foundation
 )

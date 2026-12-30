@@ -13,6 +13,7 @@
 #include <core/debug.h>
 #include <core/exec.h>
 #include <core/mem.h>
+#include <core/power.h>
 #include <core/vm.h>
 #include <lib/sched.h>
 #include <mb/log.h>
@@ -23,7 +24,11 @@ typedef struct {
     mb_list_t ready MB_GUARDED_BY(lock);
     atomic_uint_least32_t ready_count;
     atomic_uint_least32_t is_idle;
+    atomic_uint_least32_t in_spin;
     atomic_uint_least32_t needs_resched;
+    atomic_uint_least64_t cp_user;
+    atomic_uint_least64_t cp_sys;
+    atomic_uint_least64_t cp_idle;
     mb_thread_t *MB_NULLABLE idle_thread;
 } cpu_rq_t;
 
@@ -78,7 +83,11 @@ void mb_sched_init_cpu(uint32_t cpu_id, mb_thread_t *MB_NONNULL idle_th) {
     mb_spin_unlock(&rq->lock);
     atomic_init(&rq->ready_count, 0U);
     atomic_init(&rq->is_idle, 0U);
+    atomic_init(&rq->in_spin, 0U);
     atomic_init(&rq->needs_resched, 0U);
+    atomic_init(&rq->cp_user, 0ULL);
+    atomic_init(&rq->cp_sys, 0ULL);
+    atomic_init(&rq->cp_idle, 0ULL);
     rq->idle_thread = idle_th;
 }
 
@@ -177,6 +186,26 @@ void mb_sched_get_stats(mb_sched_stats_t *MB_NONNULL out) {
     out->thermal_throttled = throttled;
 }
 
+void mb_sched_get_cp_time(uint32_t cpu_id, uint64_t out_states[MB_NONNULL static 5]) {
+    for (size_t i = 0U; i < 5U; i++) {
+        out_states[i] = 0ULL;
+    }
+    if (cpu_id == MB_CPU_NONE) {
+        uint32_t online = mb_online_cpu_count();
+        for (uint32_t c = 0U; c < online && c < MB_MAX_CPUS; c++) {
+            out_states[0] += atomic_load_explicit(&g_rq[c].cp_user, memory_order_relaxed);
+            out_states[2] += atomic_load_explicit(&g_rq[c].cp_sys, memory_order_relaxed);
+            out_states[4] += atomic_load_explicit(&g_rq[c].cp_idle, memory_order_relaxed);
+        }
+        return;
+    }
+    if (cpu_id < MB_MAX_CPUS) {
+        out_states[0] = atomic_load_explicit(&g_rq[cpu_id].cp_user, memory_order_relaxed);
+        out_states[2] = atomic_load_explicit(&g_rq[cpu_id].cp_sys, memory_order_relaxed);
+        out_states[4] = atomic_load_explicit(&g_rq[cpu_id].cp_idle, memory_order_relaxed);
+    }
+}
+
 void mb_sched_register_thread(mb_thread_t *MB_NONNULL t) MB_REQUIRES(!&g_threads_lock);
 void mb_sched_register_thread(mb_thread_t *MB_NONNULL t) {
     mb_spin_lock(&g_threads_lock);
@@ -246,7 +275,8 @@ static uint32_t choose_target_cpu(const mb_thread_t *MB_NONNULL t) {
         snap[i].cpu_id = i;
         snap[i].online = true;
         uint32_t rlen = atomic_load_explicit(&g_rq[i].ready_count, memory_order_relaxed);
-        bool idle = atomic_load_explicit(&g_rq[i].is_idle, memory_order_acquire) != 0U;
+        bool idle = (atomic_load_explicit(&g_rq[i].is_idle, memory_order_acquire) != 0U) ||
+                    (atomic_load_explicit(&g_rq[i].in_spin, memory_order_acquire) != 0U);
         snap[i].load_nr = idle ? rlen : (rlen + 1U);
     }
 
@@ -294,7 +324,7 @@ void mb_sched_make_ready(mb_thread_t *MB_NONNULL t) {
         atomic_store_explicit(&rq->needs_resched, 1U, memory_order_release);
         if (atomic_load_explicit(&rq->is_idle, memory_order_seq_cst) != 0U) {
             mb_send_ipi_to(target, 0U /* MB_IPI_RESCHED */);
-        } else {
+        } else if (atomic_load_explicit(&rq->in_spin, memory_order_seq_cst) == 0U) {
             mb_send_ipi_to(target, 0U);
         }
     } else {
@@ -607,6 +637,16 @@ void mb_platform_post_irq_enable(void) MB_REQUIRES(!&g_threads_lock) {
 
 void mb_sched_tick_irq(void) {
     uint32_t cid = arch_cpu_id();
+    if (cid < MB_MAX_CPUS) {
+        mb_thread_t *cur = (mb_thread_t *)arch_current_thread();
+        if (cur == nullptr || cur->is_idle) {
+            atomic_fetch_add_explicit(&g_rq[cid].cp_idle, 1ULL, memory_order_relaxed);
+        } else if (cur->proc != nullptr) {
+            atomic_fetch_add_explicit(&g_rq[cid].cp_user, 1ULL, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&g_rq[cid].cp_sys, 1ULL, memory_order_relaxed);
+        }
+    }
     if (atomic_load_explicit(&g_rq[cid].ready_count, memory_order_relaxed) > 0U) {
         atomic_store_explicit(&g_rq[cid].needs_resched, 1U, memory_order_release);
     }
@@ -766,6 +806,25 @@ static bool cpu_has_work(uint32_t cid) {
             arch_irq_enable();
             continue;
         }
+        /* Brief adaptive idle poll (~5 us) avoids KVM HLT/IPI VMEXIT overhead on rapid wakeups
+         * while still entering C1/C2/C3 hardware halt for real idle periods. */
+        atomic_store_explicit(&rq->in_spin, 1U, memory_order_seq_cst);
+        arch_irq_enable();
+        bool found_work = false;
+        for (uint32_t sp = 0U; sp < 400U; sp++) {
+            if (cpu_has_work(cid)) {
+                found_work = true;
+                break;
+            }
+            arch_cpu_relax();
+        }
+        arch_irq_disable();
+        atomic_store_explicit(&rq->in_spin, 0U, memory_order_seq_cst);
+        if (found_work || cpu_has_work(cid)) {
+            mb_sched_reschedule(MB_SCHED_YIELD);
+            arch_irq_enable();
+            continue;
+        }
         atomic_store_explicit(&rq->is_idle, 1U, memory_order_seq_cst);
         arch_fence_after_seq_cst();
         if (cpu_has_work(cid)) {
@@ -774,7 +833,7 @@ static bool cpu_has_work(uint32_t cid) {
             arch_irq_enable();
             continue;
         }
-        arch_idle_wait();
+        mb_cpupower_idle_enter(cid);
         atomic_store_explicit(&rq->is_idle, 0U, memory_order_relaxed);
     }
 }

@@ -13,7 +13,8 @@
 
 extern void mb_vfs_notify_sigpipe(void);
 
-constexpr size_t MB_PIPE_CAP = 16384U;
+constexpr size_t MB_PIPE_CAP = 65536U;
+constexpr size_t MB_PIPE_MASK = MB_PIPE_CAP - 1U;
 
 typedef struct {
     uint8_t buf[MB_PIPE_CAP];
@@ -134,12 +135,16 @@ mb_errno_t mb_pipe_read(mb_pipe_t *MB_NONNULL p, bool is_writer, void *MB_NONNUL
         mb_wait_sleep(&p->lock, &r->read_waiters, 0ULL, ctx);
     }
 
-    size_t got = 0U;
-    while (got < len && r->count > 0U) {
-        dst[got++] = r->buf[r->head];
-        r->head = (r->head + 1U) % MB_PIPE_CAP;
-        r->count--;
+    size_t got = (len < r->count) ? len : r->count;
+    size_t first = MB_PIPE_CAP - r->head;
+    if (first >= got) {
+        memcpy(dst, r->buf + r->head, got);
+    } else {
+        memcpy(dst, r->buf + r->head, first);
+        memcpy(dst + first, r->buf, got - first);
     }
+    r->head = (r->head + got) & MB_PIPE_MASK;
+    r->count -= got;
     mb_wait_wake_all(&r->write_waiters);
     mb_spin_unlock(&p->lock);
     mb_kq_notify_io();
@@ -192,11 +197,18 @@ mb_errno_t mb_pipe_write(mb_pipe_t *MB_NONNULL p, bool is_writer, const void *MB
             mb_wait_sleep(&p->lock, &r->write_waiters, 0ULL, ctx);
             continue;
         }
-        while (total < len && r->count < MB_PIPE_CAP) {
-            r->buf[r->tail] = src[total++];
-            r->tail = (r->tail + 1U) % MB_PIPE_CAP;
-            r->count++;
+        size_t space = MB_PIPE_CAP - r->count;
+        size_t chunk = (len - total < space) ? (len - total) : space;
+        size_t first = MB_PIPE_CAP - r->tail;
+        if (first >= chunk) {
+            memcpy(r->buf + r->tail, src + total, chunk);
+        } else {
+            memcpy(r->buf + r->tail, src + total, first);
+            memcpy(r->buf, src + total + first, chunk - first);
         }
+        r->tail = (r->tail + chunk) & MB_PIPE_MASK;
+        r->count += chunk;
+        total += chunk;
         mb_wait_wake_all(&r->read_waiters);
     }
     mb_spin_unlock(&p->lock);

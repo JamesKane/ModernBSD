@@ -145,7 +145,40 @@ amd64_syscall_entry:
     movq %rsp, %rdi
     call arch_syscall_enter
     cli
-    jmp amd64_trap_return
+    /* Fast SYSRETQ path when returning cleanly to canonical ring-3 userland.
+     * Frame offsets from %rsp:
+     *   0=r15 8=r14 16=r13 24=r12 32=r11 40=r10 48=r9 56=r8
+     *   64=rdi 72=rsi 80=rbp 88=rbx 96=rdx 104=rcx 112=rax
+     *   120=trapno 128=err 136=rip 144=cs 152=rflags 160=rsp 168=ss */
+    cmpq $0x80, 120(%rsp)            /* execve/sigreturn clear trapno -> iretq */
+    jne amd64_trap_return
+    cmpq $0x23, 144(%rsp)
+    jne amd64_trap_return
+    movq 136(%rsp), %rcx             /* user RIP for sysretq */
+    movq %rcx, %rax
+    shrq $47, %rax
+    jnz amd64_trap_return            /* non-canonical RIP -> iretq */
+    movq 152(%rsp), %r11             /* user RFLAGS for sysretq */
+    testq $0x100, %r11               /* TF (single-step) -> iretq */
+    jnz amd64_trap_return
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    addq $8, %rsp                    /* skip saved r11 (loaded into %r11 above) */
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rbp
+    popq %rbx
+    popq %rdx
+    addq $8, %rsp                    /* skip saved rcx (loaded into %rcx above) */
+    popq %rax
+    movq 40(%rsp), %rsp              /* restore user RSP (offset 160 - 120 = 40) */
+    swapgs
+    sysretq
 .size amd64_syscall_entry, . - amd64_syscall_entry
 
 /* [[noreturn]] void arch_user_enter(const mb_trapframe_t *tf [%rdi]); */
@@ -226,7 +259,7 @@ amd64_load_cpu_tables:
     wrmsr
     movl $0xc0000081, %ecx
     xorl %eax, %eax
-    movl $0x00100008, %edx           /* kernel CS=0x08, user base=0x10 (SS=0x1b, CS=0x23) */
+    movl $0x00130008, %edx           /* kernel CS=0x08, user base=0x13 (RPL=3 -> SS=0x1b, CS=0x23) */
     wrmsr
     leaq amd64_syscall_entry(%rip), %rax
     movq %rax, %rdx

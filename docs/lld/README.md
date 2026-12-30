@@ -43,3 +43,5 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M6 | [`iommu`](iommu.md) | Accepted & implemented (2026-12-28) |
 | M6 | [`usb`](usb.md) | Accepted & implemented (2026-12-28) |
 | M6 | [`scheduler`](scheduler.md) | Accepted & implemented (2026-12-28) |
+| M7 | [`islands`](islands.md) | Accepted & implemented (2026-12-30) |
+| M7 | [`thermal-budget`](thermal-budget.md) | Accepted & implemented (2026-12-30) |

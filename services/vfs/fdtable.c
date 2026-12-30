@@ -541,15 +541,64 @@ mb_errno_t mb_vnode_flock(mb_vnode_t *MB_NONNULL vp, int32_t owner_pid, int op) 
 
 /* ---------------- Per-Process FD Table ---------------- */
 
+static _Atomic(mb_fdtable_t *MB_NULLABLE) g_fdt_pool[16];
+
 mb_fdtable_t *MB_NULLABLE mb_fdtable_create(void) {
-    mb_fdtable_t *fdt = (mb_fdtable_t *)mb_kmalloc(sizeof(*fdt), alignof(mb_fdtable_t));
-    if (fdt == nullptr) {
-        return nullptr;
+    mb_fdtable_t *fdt = nullptr;
+    for (size_t i = 0U; i < MB_ARRAY_LEN(g_fdt_pool); i++) {
+        mb_fdtable_t *cand = atomic_load_explicit(&g_fdt_pool[i], memory_order_relaxed);
+        if (cand != nullptr &&
+            atomic_compare_exchange_strong_explicit(&g_fdt_pool[i], &cand, nullptr,
+                                                    memory_order_acquire, memory_order_relaxed)) {
+            fdt = cand;
+            break;
+        }
     }
-    memset(fdt, 0, sizeof(*fdt));
+
+    if (fdt == nullptr) {
+        fdt = (mb_fdtable_t *)mb_kmalloc(sizeof(*fdt), alignof(mb_fdtable_t));
+        if (fdt == nullptr) {
+            return nullptr;
+        }
+        memset(fdt, 0, sizeof(*fdt));
+    }
     mb_ref_init(&fdt->refs, 1U);
     mb_spin_init_rank(&fdt->lock, MB_RANK_FD);
     return fdt;
+}
+
+static void fdtable_clone_copy_unpublished(mb_fdtable_t *MB_NONNULL dst,
+                                           const mb_fdtable_t *MB_NONNULL src)
+    __attribute__((no_thread_safety_analysis)) {
+    /* Sound: caller holds src->lock; dst is brand new and unpublished. */
+    uint32_t hi = src->high_fd;
+    if (hi > MB_MAX_FDS) {
+        hi = MB_MAX_FDS;
+    }
+    dst->high_fd = hi;
+    for (uint32_t i = 0U; i < hi; i++) {
+        dst->entries[i] = src->entries[i];
+        if (dst->entries[i].file != nullptr) {
+            mb_file_retain(dst->entries[i].file);
+        }
+    }
+}
+
+static void fdtable_release_unshared(mb_fdtable_t *MB_NONNULL fdt)
+    __attribute__((no_thread_safety_analysis)) {
+    /* Sound: refs reached 0, so no other thread can access fdt. */
+    uint32_t hi = fdt->high_fd;
+    if (hi > MB_MAX_FDS) {
+        hi = MB_MAX_FDS;
+    }
+    for (uint32_t i = 0U; i < hi; i++) {
+        mb_file_t *f = fdt->entries[i].file;
+        if (f != nullptr) {
+            mb_file_release(f);
+        }
+        memset(&fdt->entries[i], 0, sizeof(fdt->entries[i]));
+    }
+    fdt->high_fd = 0U;
 }
 
 mb_fdtable_t *MB_NULLABLE mb_fdtable_clone(mb_fdtable_t *MB_NONNULL src) {
@@ -557,27 +606,9 @@ mb_fdtable_t *MB_NULLABLE mb_fdtable_clone(mb_fdtable_t *MB_NONNULL src) {
     if (dst == nullptr) {
         return nullptr;
     }
-    mb_fd_entry_t *tmp = (mb_fd_entry_t *)mb_kmalloc(sizeof(mb_fd_entry_t) * MB_MAX_FDS,
-                                                     alignof(mb_fd_entry_t));
-    if (tmp == nullptr) {
-        mb_fdtable_release(dst);
-        return nullptr;
-    }
     mb_spin_lock(&src->lock);
-    for (size_t i = 0U; i < MB_MAX_FDS; i++) {
-        tmp[i] = src->entries[i];
-        if (tmp[i].file != nullptr) {
-            mb_file_retain(tmp[i].file);
-        }
-    }
+    fdtable_clone_copy_unpublished(dst, src);
     mb_spin_unlock(&src->lock);
-
-    mb_spin_lock(&dst->lock);
-    for (size_t i = 0U; i < MB_MAX_FDS; i++) {
-        dst->entries[i] = tmp[i];
-    }
-    mb_spin_unlock(&dst->lock);
-    mb_kfree(tmp, sizeof(mb_fd_entry_t) * MB_MAX_FDS, alignof(mb_fd_entry_t));
     return dst;
 }
 
@@ -585,29 +616,40 @@ void mb_fdtable_release(mb_fdtable_t *MB_NONNULL fdt) {
     if (!mb_ref_release(&fdt->refs)) {
         return;
     }
-    for (size_t i = 0U; i < MB_MAX_FDS; i++) {
-        mb_spin_lock(&fdt->lock);
-        mb_file_t *f = fdt->entries[i].file;
-        fdt->entries[i].file = nullptr;
-        mb_spin_unlock(&fdt->lock);
-        if (f != nullptr) {
-            mb_file_release(f);
+    fdtable_release_unshared(fdt);
+    for (size_t i = 0U; i < MB_ARRAY_LEN(g_fdt_pool); i++) {
+        mb_fdtable_t *exp = nullptr;
+        if (atomic_load_explicit(&g_fdt_pool[i], memory_order_relaxed) == nullptr &&
+            atomic_compare_exchange_strong_explicit(&g_fdt_pool[i], &exp, fdt,
+                                                    memory_order_release, memory_order_relaxed)) {
+            return;
         }
     }
     mb_kfree(fdt, sizeof(*fdt), alignof(mb_fdtable_t));
 }
 
 void mb_fdtable_close_cloexec(mb_fdtable_t *MB_NONNULL fdt) {
-    for (size_t i = 0U; i < MB_MAX_FDS; i++) {
-        mb_file_t *drop = nullptr;
+    mb_file_t *drops[32];
+    for (;;) {
+        size_t ndrop = 0U;
         mb_spin_lock(&fdt->lock);
-        if (fdt->entries[i].file != nullptr && (fdt->entries[i].fd_flags & MB_FD_CLOEXEC) != 0U) {
-            drop = fdt->entries[i].file;
-            memset(&fdt->entries[i], 0, sizeof(fdt->entries[i]));
+        uint32_t hi = fdt->high_fd;
+        if (hi > MB_MAX_FDS) {
+            hi = MB_MAX_FDS;
+        }
+        for (uint32_t i = 0U; i < hi && ndrop < MB_ARRAY_LEN(drops); i++) {
+            if (fdt->entries[i].file != nullptr &&
+                (fdt->entries[i].fd_flags & MB_FD_CLOEXEC) != 0U) {
+                drops[ndrop++] = fdt->entries[i].file;
+                memset(&fdt->entries[i], 0, sizeof(fdt->entries[i]));
+            }
         }
         mb_spin_unlock(&fdt->lock);
-        if (drop != nullptr) {
-            mb_file_release(drop);
+        for (size_t i = 0U; i < ndrop; i++) {
+            mb_file_release(drops[i]);
+        }
+        if (ndrop < MB_ARRAY_LEN(drops)) {
+            break;
         }
     }
 }
@@ -632,6 +674,9 @@ mb_errno_t mb_fd_install(mb_fdtable_t *MB_NONNULL fdt, mb_file_t *MB_NONNULL f, 
         if (fdt->entries[i].file == nullptr) {
             mb_file_retain(f);
             init_entry_locked(&fdt->entries[i], f, fd_flags, rights);
+            if ((uint32_t)(i + 1U) > fdt->high_fd) {
+                fdt->high_fd = (uint32_t)(i + 1U);
+            }
             mb_spin_unlock(&fdt->lock);
             *out_fd = (int)i;
             return MB_OK;
@@ -650,6 +695,9 @@ mb_errno_t mb_fd_install_at(mb_fdtable_t *MB_NONNULL fdt, int target_fd, mb_file
     mb_file_t *old = fdt->entries[target_fd].file;
     mb_file_retain(f);
     init_entry_locked(&fdt->entries[target_fd], f, fd_flags, rights);
+    if ((uint32_t)(target_fd + 1) > fdt->high_fd) {
+        fdt->high_fd = (uint32_t)(target_fd + 1);
+    }
     mb_spin_unlock(&fdt->lock);
     if (old != nullptr) {
         mb_file_release(old);
@@ -741,6 +789,9 @@ mb_errno_t mb_fd_dup(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int min_fd, bool c
             mb_file_retain(src.file);
             fdt->entries[i] = src;
             fdt->entries[i].fd_flags = cloexec ? MB_FD_CLOEXEC : 0U;
+            if ((uint32_t)(i + 1U) > fdt->high_fd) {
+                fdt->high_fd = (uint32_t)(i + 1U);
+            }
             mb_spin_unlock(&fdt->lock);
             *out_fd = (int)i;
             return MB_OK;
@@ -771,6 +822,9 @@ mb_errno_t mb_fd_dup2(mb_fdtable_t *MB_NONNULL fdt, int oldfd, int newfd, bool c
     mb_file_retain(src.file);
     fdt->entries[newfd] = src;
     fdt->entries[newfd].fd_flags = cloexec ? MB_FD_CLOEXEC : 0U;
+    if ((uint32_t)(newfd + 1) > fdt->high_fd) {
+        fdt->high_fd = (uint32_t)(newfd + 1);
+    }
     mb_spin_unlock(&fdt->lock);
     if (replaced != nullptr) {
         mb_file_release(replaced);

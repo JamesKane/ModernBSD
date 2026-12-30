@@ -17,6 +17,22 @@ static atomic_uint_least64_t g_pkt_frees = 0ULL;
 static atomic_uint_least64_t g_pkt_fails = 0ULL;
 static atomic_uint_least64_t g_pkt_ext_allocs = 0ULL;
 
+/* Lock-free pool of 18 KiB external buffers for fast 16 KiB loopback TCP segments. */
+constexpr size_t PKT_BIG_SLOTS = 32U;
+constexpr size_t PKT_BIG_CAP = 18432U;
+static alignas(64) uint8_t g_pkt_big_bufs[PKT_BIG_SLOTS][PKT_BIG_CAP];
+static mb_pkt_ext_t g_pkt_big_exts[PKT_BIG_SLOTS];
+static atomic_uint_least32_t g_pkt_big_mask = 0U;
+
+static void pkt_big_free(void *MB_NULLABLE ctx, uint8_t *MB_NONNULL base, size_t cap) {
+    (void)base;
+    (void)cap;
+    uint32_t slot = (uint32_t)(uintptr_t)ctx;
+    if (slot < PKT_BIG_SLOTS) {
+        atomic_fetch_and_explicit(&g_pkt_big_mask, ~(1U << slot), memory_order_release);
+    }
+}
+
 static void pkt_ensure_zone(void) {
     if (g_pkt_zone == nullptr) {
         g_pkt_zone = mb_zone_create("mb_packet", sizeof(mb_packet_t), alignof(mb_packet_t));
@@ -38,23 +54,45 @@ mb_packet_t *MB_NULLABLE mb_pkt_alloc(size_t payload_hint) {
         pkt->len = 0U;
     } else {
         size_t need = payload_hint + MB_PKT_DEFAULT_HEADROOM;
-        mb_pkt_ext_t *ext = (mb_pkt_ext_t *)mb_kmalloc(sizeof(mb_pkt_ext_t), alignof(mb_pkt_ext_t));
-        uint8_t *buf = (uint8_t *)mb_kmalloc(need, 64U);
-        if (ext == nullptr || buf == nullptr) {
-            if (ext != nullptr) {
-                mb_kfree(ext, sizeof(mb_pkt_ext_t), alignof(mb_pkt_ext_t));
+        mb_pkt_ext_t *ext = nullptr;
+        if (need <= PKT_BIG_CAP) {
+            uint32_t cur = atomic_load_explicit(&g_pkt_big_mask, memory_order_relaxed);
+            while (cur != 0xffffffffU) {
+                uint32_t slot = (uint32_t)__builtin_ctz(~cur);
+                if (atomic_compare_exchange_weak_explicit(&g_pkt_big_mask, &cur,
+                                                          cur | (1U << slot),
+                                                          memory_order_acquire,
+                                                          memory_order_relaxed)) {
+                    ext = &g_pkt_big_exts[slot];
+                    mb_ref_init(&ext->refs, 1U);
+                    ext->base = g_pkt_big_bufs[slot];
+                    ext->cap = PKT_BIG_CAP;
+                    ext->free_fn = pkt_big_free;
+                    ext->free_ctx = (void *)(uintptr_t)slot;
+                    need = PKT_BIG_CAP;
+                    break;
+                }
             }
-            if (buf != nullptr) {
-                mb_kfree(buf, need, 64U);
-            }
-            mb_zone_free(g_pkt_zone, pkt);
-            atomic_fetch_add_explicit(&g_pkt_fails, 1ULL, memory_order_relaxed);
-            return nullptr;
         }
-        memset(ext, 0, sizeof(*ext));
-        mb_ref_init(&ext->refs, 1U);
-        ext->base = buf;
-        ext->cap = need;
+        if (ext == nullptr) {
+            ext = (mb_pkt_ext_t *)mb_kmalloc(sizeof(mb_pkt_ext_t), alignof(mb_pkt_ext_t));
+            uint8_t *buf = (uint8_t *)mb_kmalloc(need, 64U);
+            if (ext == nullptr || buf == nullptr) {
+                if (ext != nullptr) {
+                    mb_kfree(ext, sizeof(mb_pkt_ext_t), alignof(mb_pkt_ext_t));
+                }
+                if (buf != nullptr) {
+                    mb_kfree(buf, need, 64U);
+                }
+                mb_zone_free(g_pkt_zone, pkt);
+                atomic_fetch_add_explicit(&g_pkt_fails, 1ULL, memory_order_relaxed);
+                return nullptr;
+            }
+            memset(ext, 0, sizeof(*ext));
+            mb_ref_init(&ext->refs, 1U);
+            ext->base = buf;
+            ext->cap = need;
+        }
         pkt->storage = MB_PKT_STOR_EXTERNAL;
         pkt->ext = ext;
         pkt->head_off = MB_PKT_DEFAULT_HEADROOM;
@@ -102,8 +140,8 @@ void mb_pkt_free(mb_packet_t *MB_NULLABLE pkt) {
                 ext->free_fn(ext->free_ctx, ext->base, ext->cap);
             } else {
                 mb_kfree(ext->base, ext->cap, 64U);
+                mb_kfree(ext, sizeof(mb_pkt_ext_t), alignof(mb_pkt_ext_t));
             }
-            mb_kfree(ext, sizeof(mb_pkt_ext_t), alignof(mb_pkt_ext_t));
         }
     }
     atomic_fetch_add_explicit(&g_pkt_frees, 1ULL, memory_order_relaxed);

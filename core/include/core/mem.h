@@ -93,6 +93,12 @@ typedef struct {
                                    const mb_pt_ops_t *MB_NONNULL ops, mb_paddr_t root_pa,
                                    mb_kvaddr_t va, mb_paddr_t pa, uint64_t size, enum mb_prot prot,
                                    enum mb_memtype memtype, bool user, bool global);
+[[nodiscard]] mb_errno_t mb_pt_map_page_tracked(const mb_mmu_layout_t *MB_NONNULL lay,
+                                                const mb_pt_ops_t *MB_NONNULL ops,
+                                                mb_paddr_t root_pa, mb_kvaddr_t va, mb_paddr_t pa,
+                                                enum mb_prot prot, enum mb_memtype memtype,
+                                                bool user, bool global,
+                                                bool *MB_NULLABLE out_was_present);
 void mb_pt_unmap(const mb_mmu_layout_t *MB_NONNULL lay, const mb_pt_ops_t *MB_NONNULL ops,
                  mb_paddr_t root_pa, mb_kvaddr_t va, uint64_t size);
 bool mb_pt_lookup(const mb_mmu_layout_t *MB_NONNULL lay, const mb_pt_ops_t *MB_NONNULL ops,

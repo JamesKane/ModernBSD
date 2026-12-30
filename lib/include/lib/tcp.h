@@ -27,8 +27,8 @@ enum mb_tcp_state : uint8_t {
     MB_TCP_TIME_WAIT = 10,
 };
 
-constexpr size_t MB_TCP_SND_CAP = 65536U;
-constexpr size_t MB_TCP_RCV_CAP = 65536U;
+constexpr size_t MB_TCP_SND_CAP = 131072U;
+constexpr size_t MB_TCP_RCV_CAP = 131072U;
 constexpr size_t MB_TCP_OOO_SLOTS = 32U;
 constexpr size_t MB_TCP_OOO_SEG_CAP = 1500U;
 
@@ -129,6 +129,7 @@ typedef struct mb_tcp_conn {
     size_t rcv_len;
 
     /* Out-of-order reassembly queue */
+    uint8_t ooo_count;
     mb_tcp_ooo_seg_t ooo[MB_TCP_OOO_SLOTS];
 
     /* Diagnostics / stats */

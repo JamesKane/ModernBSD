@@ -11,6 +11,7 @@
 #include <arch/boot.h>
 #include <arch/platform.h>
 #include <core/mem.h>
+#include <core/power.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 
@@ -852,6 +853,9 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
         mb_spin_lock(&p->lock);
         mb_errno_t err = mb_sigstate_procmask(&p->sigs, how, set_ua != 0ULL ? &in_set : nullptr,
                                               oset_ua != 0ULL ? &old_set : nullptr);
+        if (mb_sigstate_has_deliverable(&p->sigs)) {
+            atomic_fetch_or_explicit(&p->fast_flags, MB_PFLAG_SIGPEND, memory_order_release);
+        }
         mb_spin_unlock(&p->lock);
 
         if (!mb_is_err(err) && oset_ua != 0ULL) {
@@ -889,6 +893,7 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
         (void)mb_sigstate_procmask(&p->sigs, MB_SIG_SETMASK, &temp_mask, &old_mask);
         p->sigsuspend_saved_mask = old_mask;
         p->sigsuspend_active = true;
+        atomic_fetch_or_explicit(&p->fast_flags, MB_PFLAG_SIGPEND, memory_order_release);
         mb_spin_unlock(&p->lock);
 
         for (;;) {
@@ -1637,6 +1642,7 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
             old = t->ktrace_file;
             t->ktrace_file = nullptr;
             t->ktrace_facs = 0;
+            atomic_fetch_and_explicit(&t->fast_flags, ~MB_PFLAG_KTRACE, memory_order_release);
             mb_spin_unlock(&t->lock);
             if (old != nullptr) {
                 mb_file_release(old);
@@ -1658,6 +1664,7 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
                     old = t->ktrace_file;
                     t->ktrace_file = kf;
                     t->ktrace_facs = facs;
+                    atomic_fetch_or_explicit(&t->fast_flags, MB_PFLAG_KTRACE, memory_order_release);
                     mb_spin_unlock(&t->lock);
                     if (old != nullptr) {
                         mb_file_release(old);
@@ -1712,6 +1719,7 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
 
     case SYS_reboot:
         mb_vfs_shutdown_clean(ctx);
+        (void)mb_power_system_shutdown();
         mb_logf("MB_BOOT_OK\n");
         mb_stop_other_cpus();
         arch_halt_forever();

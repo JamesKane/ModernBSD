@@ -274,6 +274,43 @@ mb_errno_t mb_vm_obj_get_page(mb_vm_object_t *MB_NONNULL obj, uint64_t pgoff, bo
         return MB_EINVAL;
     }
 
+    /* Fast path for pure anonymous demand-zero faults: allocate & zero outside lock,
+     * then install directly into radix tree in a single lock + single walk. */
+    if (obj->pager == nullptr && obj->backing == nullptr) {
+        mb_paddr_t pre_pa = {};
+        if (mb_frame_alloc(MB_USE_USER, &pre_pa)) {
+            memset(mb_mem_phys_to_va(pre_pa), 0, 4096U);
+            mb_spin_lock(&obj->lock);
+            uint64_t *slot = radix_slot_ptr(obj, pgoff, true);
+            if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_EMPTY) {
+                *slot = mb_slot_make_resident(pre_pa);
+                if (pgoff >= obj->pages) {
+                    obj->pages = pgoff + 1ULL;
+                }
+                bool can_write =
+                    shared ||
+                    (atomic_load_explicit(&obj->shadow_children, memory_order_acquire) == 0U);
+                mb_spin_unlock(&obj->lock);
+                *out_pa = pre_pa;
+                *out_writable = can_write;
+                return MB_OK;
+            }
+            if (slot != nullptr && mb_slot_get_state(*slot) == MB_SLOT_RESIDENT) {
+                mb_paddr_t pa = mb_slot_get_pa(*slot);
+                bool can_write =
+                    shared ||
+                    (atomic_load_explicit(&obj->shadow_children, memory_order_acquire) == 0U);
+                mb_spin_unlock(&obj->lock);
+                mb_frame_free(pre_pa, MB_USE_USER);
+                *out_pa = pa;
+                *out_writable = can_write;
+                return MB_OK;
+            }
+            mb_spin_unlock(&obj->lock);
+            mb_frame_free(pre_pa, MB_USE_USER);
+        }
+    }
+
     mb_spin_lock(&obj->lock);
     for (;;) {
         uint64_t *slot = radix_slot_ptr(obj, pgoff, false);

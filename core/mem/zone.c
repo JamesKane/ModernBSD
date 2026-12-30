@@ -45,10 +45,22 @@ bool mb_alloc_should_fail(void) {
 
 static void poison_item(void *MB_NONNULL ptr, size_t size) {
 #if defined(MB_DEBUG)
-    uint32_t *p = (uint32_t *)ptr;
-    size_t words = size / sizeof(uint32_t);
-    for (size_t i = 0U; i < words; i++) {
-        p[i] = MB_POISON_U32;
+    constexpr uint64_t k_poison64 = ((uint64_t)MB_POISON_U32 << 32) | (uint64_t)MB_POISON_U32;
+    uint64_t *p64 = (uint64_t *)ptr;
+    size_t qwords = size / sizeof(uint64_t);
+    size_t i = 0U;
+    for (; i + 4U <= qwords; i += 4U) {
+        p64[i] = k_poison64;
+        p64[i + 1U] = k_poison64;
+        p64[i + 2U] = k_poison64;
+        p64[i + 3U] = k_poison64;
+    }
+    for (; i < qwords; i++) {
+        p64[i] = k_poison64;
+    }
+    if ((size & 7U) >= sizeof(uint32_t)) {
+        uint32_t *tail = (uint32_t *)(void *)(p64 + qwords);
+        *tail = MB_POISON_U32;
     }
 #else
     (void)ptr;
@@ -58,10 +70,24 @@ static void poison_item(void *MB_NONNULL ptr, size_t size) {
 
 static void check_poison(const void *MB_NONNULL ptr, size_t size) {
 #if defined(MB_DEBUG)
-    const uint32_t *p = (const uint32_t *)ptr;
-    size_t words = size / sizeof(uint32_t);
-    for (size_t i = 0U; i < words; i++) {
-        if (p[i] != MB_POISON_U32) {
+    constexpr uint64_t k_poison64 = ((uint64_t)MB_POISON_U32 << 32) | (uint64_t)MB_POISON_U32;
+    const uint64_t *p64 = (const uint64_t *)ptr;
+    size_t qwords = size / sizeof(uint64_t);
+    size_t i = 0U;
+    for (; i + 4U <= qwords; i += 4U) {
+        if (((p64[i] ^ k_poison64) | (p64[i + 1U] ^ k_poison64) |
+             (p64[i + 2U] ^ k_poison64) | (p64[i + 3U] ^ k_poison64)) != 0ULL) {
+            mb_platform_panic("slab use-after-free poison corrupted");
+        }
+    }
+    for (; i < qwords; i++) {
+        if (p64[i] != k_poison64) {
+            mb_platform_panic("slab use-after-free poison corrupted");
+        }
+    }
+    if ((size & 7U) >= sizeof(uint32_t)) {
+        const uint32_t *tail = (const uint32_t *)(const void *)(p64 + qwords);
+        if (*tail != MB_POISON_U32) {
             mb_platform_panic("slab use-after-free poison corrupted");
         }
     }
@@ -91,7 +117,7 @@ void mb_zone_init_custom(mb_zone_t *MB_NONNULL z, const char *MB_NONNULL name, s
     }
     z->item_align = align;
     z->item_size = round_up_align(size, align);
-    z->use_magazines = (z->item_size <= 8192U);
+    z->use_magazines = (z->item_size <= 16384U);
     if (z->item_size <= 4096U) {
         z->slab_pages = 1U;
     } else {

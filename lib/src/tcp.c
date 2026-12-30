@@ -227,7 +227,7 @@ static uint16_t tcp_advertised_window(const mb_tcp_conn_t *MB_NONNULL c) {
 }
 
 static void tcp_build_sack_blocks(const mb_tcp_conn_t *MB_NONNULL c, mb_tcp_hdr_t *MB_NONNULL hdr) {
-    if (!c->sack_enabled) {
+    if (!c->sack_enabled || c->ooo_count == 0U) {
         return;
     }
     /* Collect up to 4 contiguous OOO runs as SACK blocks. */
@@ -348,18 +348,6 @@ static void tcp_update_rtt(mb_tcp_conn_t *MB_NONNULL c, uint32_t sample_ms) {
     c->rto_ms = rto;
 }
 
-static void tcp_snd_read_at(const mb_tcp_conn_t *MB_NONNULL c, size_t offset,
-                            uint8_t *MB_NONNULL dst, size_t len) {
-    size_t pos = (c->snd_head + offset) % MB_TCP_SND_CAP;
-    size_t first = MB_TCP_SND_CAP - pos;
-    if (first >= len) {
-        memcpy(dst, c->snd_buf + pos, len);
-    } else {
-        memcpy(dst, c->snd_buf + pos, first);
-        memcpy(dst + first, c->snd_buf, len - first);
-    }
-}
-
 static void tcp_snd_drop(mb_tcp_conn_t *MB_NONNULL c, size_t n) {
     if (n > c->snd_len) {
         n = c->snd_len;
@@ -388,6 +376,9 @@ static size_t tcp_rcv_push(mb_tcp_conn_t *MB_NONNULL c, const uint8_t *MB_NONNUL
 }
 
 static void tcp_drain_ooo(mb_tcp_conn_t *MB_NONNULL c) {
+    if (c->ooo_count == 0U) {
+        return;
+    }
     bool progressed = true;
     while (progressed) {
         progressed = false;
@@ -399,6 +390,9 @@ static void tcp_drain_ooo(mb_tcp_conn_t *MB_NONNULL c) {
             uint32_t seg_end = s->seq + s->len;
             if (seq_leq(seg_end, c->rcv_nxt)) {
                 s->used = false;
+                if (c->ooo_count > 0U) {
+                    c->ooo_count--;
+                }
                 continue;
             }
             if (seq_leq(s->seq, c->rcv_nxt)) {
@@ -407,6 +401,9 @@ static void tcp_drain_ooo(mb_tcp_conn_t *MB_NONNULL c) {
                 size_t pushed = tcp_rcv_push(c, s->data + trim, rem);
                 if (pushed == rem) {
                     s->used = false;
+                    if (c->ooo_count > 0U) {
+                        c->ooo_count--;
+                    }
                     progressed = true;
                 } else if (pushed > 0U) {
                     uint32_t new_trim = trim + (uint32_t)pushed;
@@ -434,6 +431,7 @@ static void tcp_store_ooo(mb_tcp_conn_t *MB_NONNULL c, uint32_t seq, const uint8
     for (size_t i = 0U; i < MB_TCP_OOO_SLOTS; i++) {
         if (!c->ooo[i].used) {
             c->ooo[i].used = true;
+            c->ooo_count++;
             c->ooo[i].seq = seq;
             c->ooo[i].len = (uint16_t)len;
             memcpy(c->ooo[i].data, data, len);
@@ -459,9 +457,8 @@ static void tcp_output(mb_tcp_conn_t *MB_NONNULL c, uint64_t now_ms,
     }
 
     uint32_t win = u32_min(c->snd_wnd, c->cc.cwnd);
-    uint8_t seg_buf[1500];
 
-    for (uint32_t burst = 0U; burst < 16U; burst++) {
+    for (uint32_t burst = 0U; burst < 32U; burst++) {
         uint32_t in_flight = c->snd_nxt - c->snd_una;
         if (in_flight >= c->snd_len) {
             break;
@@ -479,15 +476,18 @@ static void tcp_output(mb_tcp_conn_t *MB_NONNULL c, uint64_t now_ms,
         }
         uint32_t can_send = win - in_flight;
         uint32_t chunk = u32_min(unsent, u32_min(can_send, eff_mss));
-        if (chunk > sizeof(seg_buf)) {
-            chunk = (uint32_t)sizeof(seg_buf);
+        /* Zero-copy slice directly from snd_buf ring (supports 16 KiB loopback MSS). */
+        size_t pos = (c->snd_head + in_flight) % MB_TCP_SND_CAP;
+        size_t contig = MB_TCP_SND_CAP - pos;
+        if (chunk > contig) {
+            chunk = (uint32_t)contig;
         }
         /* Nagle: hold tiny sub-MSS write if unacked data is in flight and !nodelay. */
-        if (!c->nodelay && chunk < eff_mss && in_flight > 0U && !c->fin_queued) {
+        if (!c->nodelay && chunk < eff_mss && chunk < contig && in_flight > 0U && !c->fin_queued) {
             break;
         }
 
-        tcp_snd_read_at(c, in_flight, seg_buf, chunk);
+        const uint8_t *seg_ptr = c->snd_buf + pos;
         bool send_fin = (c->fin_queued && !c->fin_sent && (in_flight + chunk == c->snd_len));
 
         mb_tcp_hdr_t h = {};
@@ -525,7 +525,7 @@ static void tcp_output(mb_tcp_conn_t *MB_NONNULL c, uint64_t now_ms,
         c->delack_deadline_ms = 0ULL;
         c->unacked_segs = 0U;
         c->tx_segs++;
-        emit(ctx, &h, seg_buf, chunk);
+        emit(ctx, &h, seg_ptr, chunk);
     }
 
     /* Standalone FIN if send buffer is completely empty. */
@@ -566,9 +566,10 @@ static void tcp_retransmit_one(mb_tcp_conn_t *MB_NONNULL c, uint64_t now_ms,
         if (c->ts_enabled && eff_mss > 12U) {
             eff_mss -= 12U;
         }
-        uint8_t seg_buf[1500];
-        uint32_t chunk = u32_min((uint32_t)c->snd_len, u32_min(eff_mss, (uint32_t)sizeof(seg_buf)));
-        tcp_snd_read_at(c, 0U, seg_buf, chunk);
+        size_t pos = c->snd_head;
+        size_t contig = MB_TCP_SND_CAP - pos;
+        uint32_t chunk = u32_min((uint32_t)c->snd_len, u32_min(eff_mss, (uint32_t)contig));
+        const uint8_t *seg_ptr = c->snd_buf + pos;
         mb_tcp_hdr_t h = {};
         h.src_port = c->local_port;
         h.dst_port = c->remote_port;
@@ -587,7 +588,7 @@ static void tcp_retransmit_one(mb_tcp_conn_t *MB_NONNULL c, uint64_t now_ms,
         tcp_build_sack_blocks(c, &h);
         c->tx_segs++;
         c->rtx_segs++;
-        emit(ctx, &h, seg_buf, chunk);
+        emit(ctx, &h, seg_ptr, chunk);
         return;
     }
     if (c->fin_sent && seq_leq(c->snd_una, c->fin_seq)) {
@@ -600,7 +601,19 @@ static void tcp_retransmit_one(mb_tcp_conn_t *MB_NONNULL c, uint64_t now_ms,
 
 void mb_tcp_init(mb_tcp_conn_t *MB_NONNULL c, uint16_t local_port, uint16_t remote_port,
                  uint32_t iss, uint16_t mss, const mb_tcp_cc_ops_t *MB_NULLABLE cc_ops) {
-    memset(c, 0, sizeof(*c));
+    /* Zero control metadata only; avoid zeroing 256+ KiB of ring/OOO payload buffers. */
+    memset(c, 0, offsetof(mb_tcp_conn_t, snd_buf));
+    c->snd_head = 0U;
+    c->snd_len = 0U;
+    c->rcv_head = 0U;
+    c->rcv_len = 0U;
+    c->ooo_count = 0U;
+    for (size_t i = 0U; i < MB_TCP_OOO_SLOTS; i++) {
+        c->ooo[i].used = false;
+    }
+    c->tx_segs = 0ULL;
+    c->rx_segs = 0ULL;
+    c->rtx_segs = 0ULL;
     c->state = MB_TCP_CLOSED;
     c->local_port = local_port;
     c->remote_port = remote_port;
@@ -609,7 +622,7 @@ void mb_tcp_init(mb_tcp_conn_t *MB_NONNULL c, uint16_t local_port, uint16_t remo
     c->snd_nxt = iss;
     c->snd_max = iss;
     c->snd_wnd = 65535U;
-    c->mss = (mss >= 536U && mss <= 1460U) ? mss : 1460U;
+    c->mss = (mss >= 536U && mss <= 16384U) ? mss : 1460U;
     c->rcv_wscale = TCP_OUR_WSCALE;
     c->rto_ms = TCP_RTO_INIT_MS;
     c->cc_ops = (cc_ops != nullptr) ? cc_ops : &mb_tcp_cc_cubic;
@@ -929,13 +942,17 @@ size_t mb_tcp_recv(mb_tcp_conn_t *MB_NONNULL c, uint8_t *MB_NONNULL buf, size_t 
         memcpy(buf + first, c->rcv_buf, take - first);
     }
     if (!peek) {
+        size_t old_avail = (c->rcv_len < MB_TCP_RCV_CAP) ? (MB_TCP_RCV_CAP - c->rcv_len) : 0U;
         c->rcv_head = (c->rcv_head + take) % MB_TCP_RCV_CAP;
         c->rcv_len -= take;
         tcp_drain_ooo(c);
+        size_t new_avail = (c->rcv_len < MB_TCP_RCV_CAP) ? (MB_TCP_RCV_CAP - c->rcv_len) : 0U;
         uint16_t new_win = tcp_advertised_window(c);
-        /* Send window update ACK if window opened significantly from zero/small. */
-        if (old_win < (c->mss >> (c->wscale_enabled ? c->rcv_wscale : 0U)) &&
-            new_win > old_win &&
+        /* Send immediate window update ACK whenever receive window opens substantially
+         * or crosses above 2*MSS from a constrained state (eliminates loopback stalls). */
+        bool big_open = (old_avail < (size_t)c->mss * 2U) ||
+                        (new_avail > old_avail && (new_avail - old_avail) >= (MB_TCP_RCV_CAP / 4U));
+        if (big_open && new_win > old_win &&
             (c->state == MB_TCP_ESTABLISHED || c->state == MB_TCP_FIN_WAIT_1 ||
              c->state == MB_TCP_FIN_WAIT_2)) {
             tcp_emit_ctrl(c, MB_TCP_ACK, c->snd_nxt, c->rcv_nxt, false, now_ms, emit, ctx);

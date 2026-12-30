@@ -27,6 +27,9 @@ void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
     if (p == nullptr) {
         return;
     }
+    if ((atomic_load_explicit(&p->fast_flags, memory_order_acquire) & MB_PFLAG_SIGPEND) == 0U) {
+        return;
+    }
     mb_proc_thread_t *pt = mb_current_proc_thread();
     if (pt != nullptr) {
         pt->last_tf = *tf;
@@ -38,6 +41,11 @@ void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
         uint64_t sfb_ua = (pt != nullptr && pt->sigfastblock_ua != 0ULL) ? pt->sigfastblock_ua
                                                                          : p->sigfastblock_ua;
         bool has_deliv = mb_sigstate_has_deliverable(&p->sigs);
+        if (!has_deliv && !p->sigsuspend_active) {
+            atomic_fetch_and_explicit(&p->fast_flags, ~MB_PFLAG_SIGPEND, memory_order_release);
+            mb_spin_unlock(&p->lock);
+            return;
+        }
         mb_spin_unlock(&p->lock);
 
         if (has_deliv && sfb_ua != 0ULL) {
@@ -64,6 +72,9 @@ void mb_proc_before_user_return(mb_trapframe_t *MB_NONNULL tf) {
                 p->sigs.blocked = p->sigsuspend_saved_mask;
             }
             p->sigsuspend_active = false;
+        }
+        if (!has && !mb_sigstate_has_deliverable(&p->sigs)) {
+            atomic_fetch_and_explicit(&p->fast_flags, ~MB_PFLAG_SIGPEND, memory_order_release);
         }
         mb_spin_unlock(&p->lock);
         if (!has) {

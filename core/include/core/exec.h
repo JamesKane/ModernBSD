@@ -187,6 +187,7 @@ typedef struct {
 void mb_sched_init_topology(const mb_graph_t *MB_NONNULL g);
 void mb_sched_set_thermal_ceiling(uint32_t cpu_id, uint16_t cap);
 void mb_sched_get_stats(mb_sched_stats_t *MB_NONNULL out);
+void mb_sched_get_cp_time(uint32_t cpu_id, uint64_t out_states[MB_NONNULL static 5]);
 
 /* User-mode hooks registered by L5/L6 (proc/tty/syscall) into L3 platform. */
 typedef struct {

@@ -274,6 +274,7 @@ typedef struct {
 typedef struct mb_fdtable {
     mb_refcount_t refs;
     mb_spinlock_t lock;
+    uint32_t high_fd MB_GUARDED_BY(lock);
     mb_fd_entry_t entries[MB_MAX_FDS] MB_GUARDED_BY(lock);
 } mb_fdtable_t;
 

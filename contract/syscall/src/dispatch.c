@@ -54,6 +54,19 @@ void mb_syscall_dispatch(mb_trapframe_t *MB_NONNULL tf) {
         return;
     }
 
+    uint32_t fflags = atomic_load_explicit(&p->fast_flags, memory_order_relaxed);
+    if ((fflags & MB_PFLAG_KTRACE) == 0U) {
+        if (num == SYS_getpid) {
+            arch_tf_set_syscall_ok(tf, (uint64_t)(uint32_t)p->pid, (uint64_t)(uint32_t)p->ppid,
+                                   true);
+            return;
+        }
+        if (num == SYS_getppid) {
+            arch_tf_set_syscall_ok(tf, (uint64_t)(uint32_t)p->ppid, 0ULL, false);
+            return;
+        }
+    }
+
     const mb_syscall_desc_t *desc =
         (num < MB_SYSCALL_MAX) ? mb_syscall_lookup((uint16_t)num) : nullptr;
     if (desc == nullptr) {
@@ -64,7 +77,7 @@ void mb_syscall_dispatch(mb_trapframe_t *MB_NONNULL tf) {
         return;
     }
 
-    if (mb_proc_in_cap_mode(p) && !desc->cap_enabled) {
+    if ((fflags & MB_PFLAG_CAPMODE) != 0U && !desc->cap_enabled) {
         arch_tf_set_syscall_err(tf, ECAPMODE);
         return;
     }
@@ -75,9 +88,11 @@ void mb_syscall_dispatch(mb_trapframe_t *MB_NONNULL tf) {
     mb_sleepable_acquire(&can_sleep);
 
     bool trace_sc = false;
-    mb_spin_lock(&p->lock);
-    trace_sc = (p->ktrace_file != nullptr) && ((p->ktrace_facs & KTRFAC_SYSCALL) != 0);
-    mb_spin_unlock(&p->lock);
+    if ((fflags & MB_PFLAG_KTRACE) != 0U) {
+        mb_spin_lock(&p->lock);
+        trace_sc = (p->ktrace_file != nullptr) && ((p->ktrace_facs & KTRFAC_SYSCALL) != 0);
+        mb_spin_unlock(&p->lock);
+    }
     if (trace_sc) {
         struct {
             int16_t code;

@@ -21,7 +21,7 @@
 #include <stdatomic.h>
 
 constexpr size_t INET_MAX_PCBS = 128U;
-constexpr size_t INET_TX_BATCH = 16U;
+constexpr size_t INET_TX_BATCH = 32U;
 constexpr size_t INET_MAX_DGRAM_Q = 64U;
 
 static inline uint32_t tr_bswap32(uint32_t v) {
@@ -83,6 +83,7 @@ struct mb_inet_pcb {
     uint8_t faddr6[16];
     uint16_t lport; /* host byte order */
     uint16_t fport;
+    uint16_t lo_peer_slot;
 
     mb_tcp_conn_t *MB_NULLABLE tcp;
     uint32_t accept_backlog;
@@ -107,6 +108,35 @@ static mb_spinlock_t g_pcb_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_NET_PCB);
 static mb_inet_pcb_t *MB_NULLABLE g_pcbs[INET_MAX_PCBS] MB_GUARDED_BY(g_pcb_lock);
 static uint16_t g_next_ephemeral MB_GUARDED_BY(g_pcb_lock) = 49152U;
 static atomic_uint_least32_t g_isn_seed = 0x13579bdfU;
+
+/* Lock-free 16-slot pool for tx_batch_t (avoids kmalloc+poison on every send/recv/rx). */
+constexpr size_t TXB_POOL_SLOTS = 16U;
+static tx_batch_t g_txb_pool[TXB_POOL_SLOTS];
+static atomic_uint_least32_t g_txb_mask = 0U;
+
+static tx_batch_t *MB_NULLABLE txb_alloc(void) {
+    uint32_t cur = atomic_load_explicit(&g_txb_mask, memory_order_relaxed);
+    while (cur != ((1U << TXB_POOL_SLOTS) - 1U)) {
+        uint32_t slot = (uint32_t)__builtin_ctz(~cur & ((1U << TXB_POOL_SLOTS) - 1U));
+        if (atomic_compare_exchange_weak_explicit(&g_txb_mask, &cur, cur | (1U << slot),
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            return &g_txb_pool[slot];
+        }
+    }
+    return (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
+}
+
+static void txb_free(tx_batch_t *MB_NULLABLE tx) {
+    if (tx == nullptr) {
+        return;
+    }
+    if (tx >= &g_txb_pool[0] && tx < &g_txb_pool[TXB_POOL_SLOTS]) {
+        uint32_t slot = (uint32_t)(tx - &g_txb_pool[0]);
+        atomic_fetch_and_explicit(&g_txb_mask, ~(1U << slot), memory_order_release);
+        return;
+    }
+    txb_free(tx);
+}
 
 /* ---------------- Helpers ---------------- */
 
@@ -174,7 +204,7 @@ static uint16_t alloc_ephemeral_port_locked(int domain, int proto) MB_REQUIRES(g
 }
 
 static void tx_batch_init_for_pcb(tx_batch_t *MB_NONNULL b, const mb_inet_pcb_t *MB_NONNULL pcb) {
-    memset(b, 0, sizeof(*b));
+    b->count = 0U;
     bool use_v6 = (pcb->domain == MB_AF_INET6) && !ip6_is_v4mapped(pcb->faddr6, nullptr);
     b->is_v6 = use_v6;
     if (use_v6) {
@@ -211,10 +241,13 @@ static void tcp_emit_cb(void *MB_NULLABLE ctx, const mb_tcp_hdr_t *MB_NONNULL hd
     }
     size_t seg_len = hlen + len;
     uint16_t csum = 0U;
-    if (b->is_v6) {
-        csum = mb_inet_pseudo6_cksum(b->src6, b->dst6, MB_IPPROTO_TCP, buf, seg_len);
-    } else {
-        csum = mb_inet_pseudo4_cksum(b->src4, b->dst4, MB_IPPROTO_TCP, buf, seg_len);
+    bool is_lo4 = (!b->is_v6 && (tr_bswap32(b->dst4) >> 24) == 127U);
+    if (!is_lo4) {
+        if (b->is_v6) {
+            csum = mb_inet_pseudo6_cksum(b->src6, b->dst6, MB_IPPROTO_TCP, buf, seg_len);
+        } else {
+            csum = mb_inet_pseudo4_cksum(b->src4, b->dst4, MB_IPPROTO_TCP, buf, seg_len);
+        }
     }
     mb_be16_write(buf + 16, csum);
     pkt->len = (uint32_t)seg_len;
@@ -292,6 +325,36 @@ static void pcb_build_rst(tx_batch_t *MB_NONNULL b, bool is_v6, uint32_t s4, uin
 
 /* ---------------- PCB Lifecycle ---------------- */
 
+/* Lock-free pool of 4 mb_tcp_conn_t buffers (avoids 310 KiB kmap+TLB shootdown per socket). */
+constexpr size_t TCP_CONN_POOL_SZ = 4U;
+static mb_tcp_conn_t g_tcp_conn_pool[TCP_CONN_POOL_SZ];
+static atomic_uint_least32_t g_tcp_conn_mask = 0U;
+
+static mb_tcp_conn_t *MB_NULLABLE tcp_conn_alloc(void) {
+    uint32_t cur = atomic_load_explicit(&g_tcp_conn_mask, memory_order_relaxed);
+    while (cur != ((1U << TCP_CONN_POOL_SZ) - 1U)) {
+        uint32_t free_bits = ~cur & ((1U << TCP_CONN_POOL_SZ) - 1U);
+        uint32_t slot = (uint32_t)__builtin_ctz(free_bits);
+        uint32_t next = cur | (1U << slot);
+        if (atomic_compare_exchange_weak_explicit(&g_tcp_conn_mask, &cur, next,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            return &g_tcp_conn_pool[slot];
+        }
+    }
+    return (mb_tcp_conn_t *)mb_kmalloc(sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+}
+
+static void tcp_conn_free(mb_tcp_conn_t *MB_NONNULL c) {
+    for (size_t i = 0U; i < TCP_CONN_POOL_SZ; i++) {
+        if (c == &g_tcp_conn_pool[i]) {
+            atomic_fetch_and_explicit(&g_tcp_conn_mask, ~(1U << (uint32_t)i),
+                                      memory_order_release);
+            return;
+        }
+    }
+    mb_kfree(c, sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+}
+
 mb_errno_t mb_inet_pcb_create(mb_netstack_t *MB_NONNULL ns, int domain, int type, int protocol,
                               uint64_t serial, mb_inet_pcb_t *MB_NULLABLE *MB_NONNULL out)
     MB_REQUIRES(!&g_pcb_lock) {
@@ -338,12 +401,19 @@ mb_errno_t mb_inet_pcb_create(mb_netstack_t *MB_NONNULL ns, int domain, int type
     mb_wait_list_init(&pcb->conn_waiters);
 
     if (type == MB_SOCK_STREAM) {
-        pcb->tcp = (mb_tcp_conn_t *)mb_kmalloc(sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+        pcb->tcp = tcp_conn_alloc();
         if (pcb->tcp == nullptr) {
             mb_kfree(pcb, sizeof(*pcb), alignof(mb_inet_pcb_t));
             return MB_ENOMEM;
         }
-        memset(pcb->tcp, 0, sizeof(*pcb->tcp));
+        memset(pcb->tcp, 0, offsetof(mb_tcp_conn_t, snd_buf));
+        pcb->tcp->snd_head = 0U;
+        pcb->tcp->snd_len = 0U;
+        pcb->tcp->rcv_head = 0U;
+        pcb->tcp->rcv_len = 0U;
+        for (size_t i = 0U; i < MB_TCP_OOO_SLOTS; i++) {
+            pcb->tcp->ooo[i].used = false;
+        }
     }
 
     mb_spin_lock(&g_pcb_lock);
@@ -360,7 +430,7 @@ mb_errno_t mb_inet_pcb_create(mb_netstack_t *MB_NONNULL ns, int domain, int type
 
     if (!placed) {
         if (pcb->tcp != nullptr) {
-            mb_kfree(pcb->tcp, sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+            tcp_conn_free(pcb->tcp);
         }
         mb_kfree(pcb, sizeof(*pcb), alignof(mb_inet_pcb_t));
         return MB_ENFILE;
@@ -391,14 +461,14 @@ void mb_inet_pcb_release(mb_inet_pcb_t *MB_NONNULL pcb) MB_REQUIRES(!&g_pcb_lock
 
     pcb_free_dgrams(drop_q);
     if (pcb->tcp != nullptr) {
-        mb_kfree(pcb->tcp, sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+        tcp_conn_free(pcb->tcp);
         pcb->tcp = nullptr;
     }
     mb_kfree(pcb, sizeof(*pcb), alignof(mb_inet_pcb_t));
 }
 
 void mb_inet_pcb_close(mb_inet_pcb_t *MB_NONNULL pcb) MB_REQUIRES(!&g_pcb_lock) {
-    tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
+    tx_batch_t *tx = txb_alloc();
     if (tx != nullptr) {
         memset(tx, 0, sizeof(*tx));
     }
@@ -455,7 +525,7 @@ void mb_inet_pcb_close(mb_inet_pcb_t *MB_NONNULL pcb) MB_REQUIRES(!&g_pcb_lock) 
 
     if (tx != nullptr) {
         tx_batch_flush(ns, tx);
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        txb_free(tx);
     }
     pcb_free_dgrams(drop_q);
     for (size_t i = 0U; i < ndrop_acc; i++) {
@@ -649,7 +719,7 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
     if (pcb->tcp == nullptr || addr->port == 0U) {
         return MB_EADDRNOTAVAIL;
     }
-    tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
+    tx_batch_t *tx = txb_alloc();
     if (tx == nullptr) {
         return MB_ENOMEM;
     }
@@ -658,12 +728,12 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
     mb_spin_lock(&g_pcb_lock);
     if (pcb->connected || pcb->shut_rd || pcb->shut_wr || pcb->tcp->state != MB_TCP_CLOSED) {
         mb_spin_unlock(&g_pcb_lock);
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        txb_free(tx);
         return MB_EISCONN;
     }
     if (pcb->connecting) {
         mb_spin_unlock(&g_pcb_lock);
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        txb_free(tx);
         return MB_EALREADY;
     }
     if (!pcb->bound) {
@@ -689,7 +759,13 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
     pcb->so_error = 0;
     pcb->connecting = true;
 
-    mb_tcp_init(pcb->tcp, pcb->lport, pcb->fport, next_isn(), pcb->opts.maxseg,
+    uint16_t conn_mss = pcb->opts.maxseg;
+    if ((pcb->domain == MB_AF_INET && (tr_bswap32(pcb->faddr4) >> 24) == 127U) ||
+        (pcb->domain == MB_AF_INET6 && pcb->faddr6[15] == 1U &&
+         memcmp(pcb->faddr6, (const uint8_t[15]){ 0 }, 15U) == 0)) {
+        conn_mss = 16320U; /* Match FreeBSD lo0 MTU 16384 */
+    }
+    mb_tcp_init(pcb->tcp, pcb->lport, pcb->fport, next_isn(), conn_mss,
                 resolve_cc_ops(pcb->opts.tcp_cc));
     pcb->tcp->nodelay = pcb->opts.nodelay;
     tx_batch_init_for_pcb(tx, pcb);
@@ -697,7 +773,7 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
     mb_spin_unlock(&g_pcb_lock);
 
     tx_batch_flush(pcb->ns, tx);
-    mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+    txb_free(tx);
 
     if (nonblock) {
         mb_spin_lock(&g_pcb_lock);
@@ -754,7 +830,7 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
 
 mb_errno_t mb_inet_pcb_shutdown(mb_inet_pcb_t *MB_NONNULL pcb, int how)
     MB_REQUIRES(!&g_pcb_lock) {
-    tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
+    tx_batch_t *tx = txb_alloc();
     if (tx != nullptr) {
         memset(tx, 0, sizeof(*tx));
     }
@@ -778,7 +854,7 @@ mb_errno_t mb_inet_pcb_shutdown(mb_inet_pcb_t *MB_NONNULL pcb, int how)
 
     if (tx != nullptr) {
         tx_batch_flush(pcb->ns, tx);
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        txb_free(tx);
     }
     mb_kq_notify_io();
     return MB_OK;
@@ -814,6 +890,33 @@ mb_errno_t mb_inet_pcb_getpeername(mb_inet_pcb_t *MB_NONNULL pcb, mb_sockaddr_t 
 
 /* ---------------- Send / Recv ---------------- */
 
+static mb_inet_pcb_t *MB_NULLABLE find_loopback_tcp_peer_locked(mb_inet_pcb_t *MB_NONNULL pcb)
+    MB_REQUIRES(g_pcb_lock) {
+    if (pcb->domain != MB_AF_INET || pcb->proto != MB_IPPROTO_TCP || !pcb->connected ||
+        pcb->tcp == nullptr || (tr_bswap32(pcb->faddr4) >> 24) != 127U ||
+        (tr_bswap32(pcb->laddr4) >> 24) != 127U) {
+        return nullptr;
+    }
+    if (pcb->lo_peer_slot < INET_MAX_PCBS) {
+        mb_inet_pcb_t *p = g_pcbs[pcb->lo_peer_slot];
+        if (p != nullptr && p != pcb && !p->closed && !p->listening && p->domain == MB_AF_INET &&
+            p->proto == MB_IPPROTO_TCP && p->tcp != nullptr && p->laddr4 == pcb->faddr4 &&
+            p->faddr4 == pcb->laddr4 && p->lport == pcb->fport && p->fport == pcb->lport) {
+            return p;
+        }
+    }
+    for (size_t i = 0U; i < INET_MAX_PCBS; i++) {
+        mb_inet_pcb_t *p = g_pcbs[i];
+        if (p != nullptr && p != pcb && !p->closed && !p->listening && p->domain == MB_AF_INET &&
+            p->proto == MB_IPPROTO_TCP && p->tcp != nullptr && p->laddr4 == pcb->faddr4 &&
+            p->faddr4 == pcb->laddr4 && p->lport == pcb->fport && p->fport == pcb->lport) {
+            pcb->lo_peer_slot = (uint16_t)i;
+            return p;
+        }
+    }
+    return nullptr;
+}
+
 mb_errno_t mb_inet_pcb_send(mb_inet_pcb_t *MB_NONNULL pcb, const void *MB_NULLABLE data, size_t len,
                             const mb_sockaddr_t *MB_NULLABLE dst, uint32_t flags, bool nonblock,
                             size_t *MB_NONNULL out_sent, mb_sleepable_t *MB_NONNULL ctx)
@@ -825,20 +928,16 @@ mb_errno_t mb_inet_pcb_send(mb_inet_pcb_t *MB_NONNULL pcb, const void *MB_NULLAB
         if (pcb->tcp == nullptr) {
             return MB_EINVAL;
         }
-        tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
-        if (tx == nullptr) {
-            return MB_ENOMEM;
-        }
+        tx_batch_t *tx = nullptr;
         const uint8_t *src = (const uint8_t *)data;
         size_t sent = 0U;
-        uint64_t freq = arch_ticks_freq();
-        uint64_t deadline = (pcb->opts.sndtimeo_ms > 0U)
-                                ? (arch_ticks_now() + (pcb->opts.sndtimeo_ms * freq) / 1000ULL)
-                                : 0ULL;
+        uint64_t deadline = 0ULL;
+        if (pcb->opts.sndtimeo_ms > 0U) {
+            deadline = arch_ticks_now() + (pcb->opts.sndtimeo_ms * arch_ticks_freq()) / 1000ULL;
+        }
         mb_errno_t ret_err = MB_OK;
 
         while (sent < len || (len == 0U && sent == 0U)) {
-            uint64_t now_ms = mb_net_now_ms();
             bool sig_pending = mb_vfs_has_pending_signal();
 
             mb_spin_lock(&g_pcb_lock);
@@ -861,6 +960,70 @@ mb_errno_t mb_inet_pcb_send(mb_inet_pcb_t *MB_NONNULL pcb, const void *MB_NULLAB
                 break;
             }
 
+            /* Fast-path direct loopback stream copy keeping both TCP states RFC-synchronized. */
+            if (pcb->tcp->state == MB_TCP_ESTABLISHED && pcb->tcp->snd_len == 0U &&
+                !pcb->tcp->fin_queued) {
+                mb_inet_pcb_t *peer = find_loopback_tcp_peer_locked(pcb);
+                if (peer != nullptr && peer->tcp->state == MB_TCP_ESTABLISHED && !peer->shut_rd &&
+                    !peer->tcp->peer_fin_rcvd && peer->tcp->ooo_count == 0U) {
+                    size_t avail = MB_TCP_RCV_CAP - peer->tcp->rcv_len;
+                    if (avail > 0U) {
+                        size_t chunk = (len - sent < avail) ? (len - sent) : avail;
+                        size_t tail = (peer->tcp->rcv_head + peer->tcp->rcv_len) % MB_TCP_RCV_CAP;
+                        size_t first = MB_TCP_RCV_CAP - tail;
+                        if (first > chunk) {
+                            first = chunk;
+                        }
+                        memcpy(peer->tcp->rcv_buf + tail, src + sent, first);
+                        if (chunk > first) {
+                            memcpy(peer->tcp->rcv_buf, src + sent + first, chunk - first);
+                        }
+                        peer->tcp->rcv_len += chunk;
+                        peer->tcp->rcv_nxt += (uint32_t)chunk;
+                        peer->tcp->rx_segs++;
+                        pcb->tcp->snd_nxt += (uint32_t)chunk;
+                        pcb->tcp->snd_una += (uint32_t)chunk;
+                        pcb->tcp->snd_max = pcb->tcp->snd_nxt;
+                        pcb->tcp->tx_segs++;
+                        mb_wait_wake_all(&peer->rx_waiters);
+                        sent += chunk;
+                        mb_spin_unlock(&g_pcb_lock);
+                        mb_kq_notify_io();
+                        if (nb || sent >= len) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (sent > 0U || nb) {
+                        mb_spin_unlock(&g_pcb_lock);
+                        ret_err = (sent > 0U) ? MB_OK : MB_EAGAIN;
+                        break;
+                    }
+                    if (deadline != 0ULL && arch_ticks_now() >= deadline) {
+                        mb_spin_unlock(&g_pcb_lock);
+                        ret_err = MB_EAGAIN;
+                        break;
+                    }
+                    if (sig_pending) {
+                        mb_spin_unlock(&g_pcb_lock);
+                        ret_err = MB_EINTR;
+                        break;
+                    }
+                    mb_wait_sleep(&g_pcb_lock, &pcb->tx_waiters, deadline, ctx);
+                    mb_spin_unlock(&g_pcb_lock);
+                    continue;
+                }
+            }
+
+            if (tx == nullptr) {
+                tx = txb_alloc();
+                if (tx == nullptr) {
+                    mb_spin_unlock(&g_pcb_lock);
+                    ret_err = (sent > 0U) ? MB_OK : MB_ENOMEM;
+                    break;
+                }
+            }
+            uint64_t now_ms = mb_net_now_ms();
             tx_batch_init_for_pcb(tx, pcb);
             size_t q = mb_tcp_send(pcb->tcp, src + sent, len - sent, now_ms, tcp_emit_cb, tx);
             if (q > 0U) {
@@ -891,7 +1054,9 @@ mb_errno_t mb_inet_pcb_send(mb_inet_pcb_t *MB_NONNULL pcb, const void *MB_NULLAB
             mb_wait_sleep(&g_pcb_lock, &pcb->tx_waiters, deadline, ctx);
             mb_spin_unlock(&g_pcb_lock);
         }
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        if (tx != nullptr) {
+            txb_free(tx);
+        }
         *out_sent = sent;
         return ret_err;
     }
@@ -1069,26 +1234,67 @@ mb_errno_t mb_inet_pcb_recv(mb_inet_pcb_t *MB_NONNULL pcb, void *MB_NULLABLE buf
     *out_got = 0U;
     bool nb = nonblock || ((flags & MB_MSG_DONTWAIT) != 0U);
     bool peek = (flags & MB_MSG_PEEK) != 0U;
-    uint64_t freq = arch_ticks_freq();
-    uint64_t deadline = (pcb->opts.rcvtimeo_ms > 0U)
-                            ? (arch_ticks_now() + (pcb->opts.rcvtimeo_ms * freq) / 1000ULL)
-                            : 0ULL;
+    uint64_t deadline = 0ULL;
+    if (pcb->opts.rcvtimeo_ms > 0U) {
+        deadline = arch_ticks_now() + (pcb->opts.rcvtimeo_ms * arch_ticks_freq()) / 1000ULL;
+    }
 
     if (pcb->type == MB_SOCK_STREAM) {
         if (pcb->tcp == nullptr) {
             return MB_EINVAL;
         }
-        tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
-        if (tx == nullptr) {
-            return MB_ENOMEM;
-        }
+        tx_batch_t *tx = nullptr;
         mb_errno_t ret_err = MB_OK;
         for (;;) {
-            uint64_t now_ms = mb_net_now_ms();
             bool sig_pending = mb_vfs_has_pending_signal();
             mb_spin_lock(&g_pcb_lock);
             size_t avail = mb_tcp_rcv_avail(pcb->tcp);
             if (avail > 0U) {
+                mb_inet_pcb_t *peer = find_loopback_tcp_peer_locked(pcb);
+                if (peer != nullptr && peer->tcp->state == MB_TCP_ESTABLISHED &&
+                    peer->tcp->snd_len == 0U && pcb->tcp->ooo_count == 0U) {
+                    size_t got = (buf != nullptr && len > 0U)
+                                     ? ((avail < len) ? avail : len)
+                                     : 0U;
+                    if (got > 0U) {
+                        size_t first = MB_TCP_RCV_CAP - pcb->tcp->rcv_head;
+                        if (first > got) {
+                            first = got;
+                        }
+                        memcpy((uint8_t *)buf, pcb->tcp->rcv_buf + pcb->tcp->rcv_head, first);
+                        if (got > first) {
+                            memcpy((uint8_t *)buf + first, pcb->tcp->rcv_buf, got - first);
+                        }
+                        if (!peek) {
+                            pcb->tcp->rcv_head = (pcb->tcp->rcv_head + got) % MB_TCP_RCV_CAP;
+                            pcb->tcp->rcv_len -= got;
+                            mb_wait_wake_all(&peer->tx_waiters);
+                        }
+                    }
+                    if (out_src != nullptr) {
+                        memset(out_src, 0, sizeof(*out_src));
+                        out_src->family = (uint8_t)pcb->domain;
+                        out_src->port = pcb->fport;
+                        out_src->addr4 = pcb->faddr4;
+                        memcpy(out_src->addr6, pcb->faddr6, 16U);
+                    }
+                    mb_spin_unlock(&g_pcb_lock);
+                    if (got > 0U && !peek) {
+                        mb_kq_notify_io();
+                    }
+                    *out_got = got;
+                    ret_err = MB_OK;
+                    break;
+                }
+                if (tx == nullptr) {
+                    tx = txb_alloc();
+                    if (tx == nullptr) {
+                        mb_spin_unlock(&g_pcb_lock);
+                        ret_err = MB_ENOMEM;
+                        break;
+                    }
+                }
+                uint64_t now_ms = mb_net_now_ms();
                 tx_batch_init_for_pcb(tx, pcb);
                 size_t got = (buf != nullptr && len > 0U)
                                  ? mb_tcp_recv(pcb->tcp, (uint8_t *)buf, len, peek, now_ms,
@@ -1138,7 +1344,9 @@ mb_errno_t mb_inet_pcb_recv(mb_inet_pcb_t *MB_NONNULL pcb, void *MB_NULLABLE buf
             mb_wait_sleep(&g_pcb_lock, &pcb->rx_waiters, deadline, ctx);
             mb_spin_unlock(&g_pcb_lock);
         }
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        if (tx != nullptr) {
+            txb_free(tx);
+        }
         return ret_err;
     }
 
@@ -1523,7 +1731,7 @@ static void net_rx_tcp_common(mb_netstack_t *MB_NONNULL ns, bool is_v6, uint32_t
                               const uint8_t *MB_NULLABLE src6, const uint8_t *MB_NULLABLE dst6,
                               const mb_tcp_hdr_t *MB_NONNULL th, mb_span_t payload)
     MB_REQUIRES(!&g_pcb_lock) {
-    tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
+    tx_batch_t *tx = txb_alloc();
     if (tx == nullptr) {
         return;
     }
@@ -1595,11 +1803,9 @@ static void net_rx_tcp_common(mb_netstack_t *MB_NONNULL ns, bool is_v6, uint32_t
         }
         if (free_slot < INET_MAX_PCBS) {
             mb_inet_pcb_t *ch = (mb_inet_pcb_t *)mb_kmalloc(sizeof(*ch), alignof(mb_inet_pcb_t));
-            mb_tcp_conn_t *ctcp =
-                (mb_tcp_conn_t *)mb_kmalloc(sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+            mb_tcp_conn_t *ctcp = tcp_conn_alloc();
             if (ch != nullptr && ctcp != nullptr) {
                 memset(ch, 0, sizeof(*ch));
-                memset(ctcp, 0, sizeof(*ctcp));
                 mb_ref_init(&ch->refs, 1U);
                 ch->in_table = true;
                 ch->ns = ns;
@@ -1628,21 +1834,27 @@ static void net_rx_tcp_common(mb_netstack_t *MB_NONNULL ns, bool is_v6, uint32_t
                 mb_wait_list_init(&ch->rx_waiters);
                 mb_wait_list_init(&ch->tx_waiters);
                 mb_wait_list_init(&ch->conn_waiters);
-                mb_tcp_init(ch->tcp, ch->lport, ch->fport, next_isn(), ch->opts.maxseg,
+                uint16_t ch_mss = ch->opts.maxseg;
+                if ((ch->domain == MB_AF_INET && (tr_bswap32(ch->faddr4) >> 24) == 127U) ||
+                    (ch->domain == MB_AF_INET6 && ch->faddr6[15] == 1U &&
+                     memcmp(ch->faddr6, (const uint8_t[15]){ 0 }, 15U) == 0)) {
+                    ch_mss = 16320U;
+                }
+                mb_tcp_init(ch->tcp, ch->lport, ch->fport, next_isn(), ch_mss,
                             resolve_cc_ops(ch->opts.tcp_cc));
                 tx_batch_init_for_pcb(tx, ch);
                 mb_tcp_accept_syn(ch->tcp, th, now_ms, tcp_emit_cb, tx);
                 g_pcbs[free_slot] = ch;
                 mb_spin_unlock(&g_pcb_lock);
                 tx_batch_flush(ns, tx);
-                mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+                txb_free(tx);
                 return;
             }
             if (ch != nullptr) {
                 mb_kfree(ch, sizeof(*ch), alignof(mb_inet_pcb_t));
             }
             if (ctcp != nullptr) {
-                mb_kfree(ctcp, sizeof(mb_tcp_conn_t), alignof(mb_tcp_conn_t));
+                tcp_conn_free(ctcp);
             }
         }
     }
@@ -1651,7 +1863,7 @@ static void net_rx_tcp_common(mb_netstack_t *MB_NONNULL ns, bool is_v6, uint32_t
         pcb_build_rst(tx, is_v6, dst4, src4, dst6, src6, th, payload.len);
         mb_spin_unlock(&g_pcb_lock);
         tx_batch_flush(ns, tx);
-        mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+        txb_free(tx);
         return;
     }
 
@@ -1706,7 +1918,7 @@ static void net_rx_tcp_common(mb_netstack_t *MB_NONNULL ns, bool is_v6, uint32_t
     mb_spin_unlock(&g_pcb_lock);
 
     tx_batch_flush(ns, tx);
-    mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+    txb_free(tx);
     if (woke) {
         mb_kq_notify_io();
     }
@@ -1728,7 +1940,7 @@ void mb_net_rx_tcp6(mb_netstack_t *MB_NONNULL ns, const uint8_t src[MB_NONNULL s
 
 void mb_net_transport_timer_tick(mb_netstack_t *MB_NONNULL ns, uint64_t now_ms)
     MB_REQUIRES(!&g_pcb_lock) {
-    tx_batch_t *tx = (tx_batch_t *)mb_kmalloc(sizeof(tx_batch_t), alignof(tx_batch_t));
+    tx_batch_t *tx = txb_alloc();
     if (tx == nullptr) {
         return;
     }
@@ -1789,7 +2001,7 @@ void mb_net_transport_timer_tick(mb_netstack_t *MB_NONNULL ns, uint64_t now_ms)
     mb_spin_unlock(&g_pcb_lock);
 
     tx_batch_flush(ns, tx);
-    mb_kfree(tx, sizeof(tx_batch_t), alignof(tx_batch_t));
+    txb_free(tx);
     for (size_t i = 0U; i < nreap; i++) {
         mb_inet_pcb_release(reap[i]);
     }

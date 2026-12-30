@@ -26,6 +26,21 @@ arch_copy_raw:
     beqz a2, .Lcopy_ok_nosum
     li t1, (1 << 18)                 /* SSTATUS.SUM */
     csrs sstatus, t1
+    li t2, 8
+    bltu a2, t2, .Lcopy_loop
+    or t3, a0, a1
+    andi t3, t3, 7
+    bnez t3, .Lcopy_loop
+.Lcopy8_loop:
+.Lcopy8_ld:
+    ld t0, 0(a1)
+.Lcopy8_st:
+    sd t0, 0(a0)
+    addi a1, a1, 8
+    addi a0, a0, 8
+    addi a2, a2, -8
+    bgeu a2, t2, .Lcopy8_loop
+    beqz a2, .Lcopy_done
 .Lcopy_loop:
 .Lcopy_ld:
     lbu t0, 0(a1)
@@ -35,6 +50,7 @@ arch_copy_raw:
     addi a0, a0, 1
     addi a2, a2, -1
     bnez a2, .Lcopy_loop
+.Lcopy_done:
     csrc sstatus, t1
 .Lcopy_ok_nosum:
     li a0, 1
@@ -79,6 +95,10 @@ arch_cas32_raw:
 .balign 8
     .quad .Lprobe_load
     .quad .Lprobe_fail
+    .quad .Lcopy8_ld
+    .quad .Lcopy_fail
+    .quad .Lcopy8_st
+    .quad .Lcopy_fail
     .quad .Lcopy_ld
     .quad .Lcopy_fail
     .quad .Lcopy_st

@@ -102,7 +102,11 @@ static void free_user_pt_subtree(const mb_mmu_layout_t *MB_NONNULL lay, mb_paddr
     }
     uint64_t *tbl = (uint64_t *)mb_mem_phys_to_va(tbl_pa);
     for (size_t i = 0U; i < 512U; i++) {
-        mb_pte_decoded_t d = lay->decode(tbl[i], level);
+        uint64_t raw = tbl[i];
+        if (raw == 0ULL) {
+            continue;
+        }
+        mb_pte_decoded_t d = lay->decode(raw, level);
         if (d.kind == MB_PTE_TABLE) {
             free_user_pt_subtree(lay, d.pa, (uint8_t)(level - 1U));
             mb_frame_free(d.pa, MB_USE_PAGETABLE);
@@ -172,7 +176,11 @@ void mb_vmspace_release(mb_vmspace_t *MB_NONNULL vs) {
         size_t user_entries = 256U;
 #endif
         for (size_t i = 0U; i < user_entries; i++) {
-            mb_pte_decoded_t d = lay->decode(root[i], lay->top_level);
+            uint64_t raw = root[i];
+            if (raw == 0ULL) {
+                continue;
+            }
+            mb_pte_decoded_t d = lay->decode(raw, lay->top_level);
             if (d.kind == MB_PTE_TABLE) {
                 free_user_pt_subtree(lay, d.pa, (uint8_t)(lay->top_level - 1U));
                 mb_frame_free(d.pa, MB_USE_PAGETABLE);
@@ -208,7 +216,11 @@ static void unmap_pt_range(mb_vmspace_t *MB_NONNULL vs, uint64_t va, uint64_t le
     mb_spin_lock(&vs->pt_lock);
     mb_pt_unmap(mb_mem_layout(), mb_mem_pt_ops(), vs->root_pa, (mb_kvaddr_t){ va }, len);
     mb_spin_unlock(&vs->pt_lock);
-    mb_tlb_shootdown((mb_kvaddr_t){ va }, (size_t)(len >> 12));
+    if (mb_ref_load(&vs->refs) <= 1U) {
+        arch_tlb_invl_local((mb_kvaddr_t){ va }, (size_t)(len >> 12));
+    } else {
+        mb_tlb_shootdown((mb_kvaddr_t){ va }, (size_t)(len >> 12));
+    }
 }
 
 mb_errno_t mb_vmspace_map_aligned(mb_vmspace_t *MB_NONNULL vs, uint64_t hint_va, uint64_t len,
@@ -394,40 +406,73 @@ mb_errno_t mb_vmspace_fault(mb_vmspace_t *MB_NONNULL vs, uint64_t fault_va, bool
     }
 
     mb_spin_lock(&vs->pt_lock);
-    err = mb_pt_map(mb_mem_layout(), mb_mem_pt_ops(), vs->root_pa, (mb_kvaddr_t){ page_va }, pa,
-                    4096ULL, mmu_prot, MB_MEM_NORMAL, true, false);
+    bool was_present = false;
+    err = mb_pt_map_page_tracked(mb_mem_layout(), mb_mem_pt_ops(), vs->root_pa,
+                                 (mb_kvaddr_t){ page_va }, pa, mmu_prot, MB_MEM_NORMAL, true, false,
+                                 &was_present);
     mb_spin_unlock(&vs->pt_lock);
     if (mb_is_err(err)) {
         return err;
     }
 
-    if (is_write) {
-        mb_tlb_shootdown((mb_kvaddr_t){ page_va }, 1U);
+    if (was_present) {
+        if (mb_ref_load(&vs->refs) <= 1U) {
+            arch_tlb_invl_local((mb_kvaddr_t){ page_va }, 1U);
+        } else {
+            mb_tlb_shootdown((mb_kvaddr_t){ page_va }, 1U);
+        }
     } else {
         arch_mmu_publish((mb_kvaddr_t){ page_va }, 1U);
     }
     return MB_OK;
 }
 
-static void downgrade_range_ro(mb_vmspace_t *MB_NONNULL vs, uint64_t start, uint64_t end) {
-    const mb_mmu_layout_t *lay = mb_mem_layout();
-    const mb_pt_ops_t *ops = mb_mem_pt_ops();
+static bool downgrade_pt_subtree(const mb_mmu_layout_t *MB_NONNULL lay, mb_paddr_t tbl_pa,
+                                 uint8_t level, uint64_t tbl_base, uint64_t start, uint64_t end) {
+    uint64_t entry_span = 1ULL << (12U + 9U * (uint32_t)level);
+    uint64_t *tbl = (uint64_t *)mb_mem_phys_to_va(tbl_pa);
+    size_t i0 = (start > tbl_base) ? (size_t)((start - tbl_base) / entry_span) : 0U;
+    uint64_t end_off = (end > tbl_base) ? (end - tbl_base) : 0ULL;
+    size_t i1 = (size_t)((end_off + entry_span - 1ULL) / entry_span);
+    if (i1 > 512U) {
+        i1 = 512U;
+    }
     bool changed = false;
-
-    mb_spin_lock(&vs->pt_lock);
-    for (uint64_t va = start; va < end; va += 4096ULL) {
-        mb_pte_decoded_t dec = {};
-        if (mb_pt_lookup(lay, ops, vs->root_pa, (mb_kvaddr_t){ va }, &dec, nullptr) &&
-            dec.kind == MB_PTE_LEAF && dec.prot == MB_PROT_RW) {
-            (void)mb_pt_map(lay, ops, vs->root_pa, (mb_kvaddr_t){ va }, dec.pa, 4096ULL, MB_PROT_RO,
-                            MB_MEM_NORMAL, true, false);
-            changed = true;
+    for (size_t i = i0; i < i1; i++) {
+        uint64_t raw = tbl[i];
+        if (raw == 0ULL) {
+            continue;
+        }
+        mb_pte_decoded_t dec = lay->decode(raw, level);
+        uint64_t entry_va = tbl_base + (uint64_t)i * entry_span;
+        if (dec.kind == MB_PTE_TABLE && level > 0U) {
+            if (downgrade_pt_subtree(lay, dec.pa, (uint8_t)(level - 1U), entry_va, start, end)) {
+                changed = true;
+            }
+        } else if (dec.kind == MB_PTE_LEAF && dec.prot == MB_PROT_RW) {
+            uint64_t new_pte = 0ULL;
+            if (lay->make_leaf(dec.pa, level, MB_PROT_RO, MB_MEM_NORMAL, true, false, &new_pte)) {
+                tbl[i] = new_pte;
+                changed = true;
+            }
         }
     }
+    return changed;
+}
+
+static void downgrade_range_ro(mb_vmspace_t *MB_NONNULL vs, uint64_t start, uint64_t end) {
+    const mb_mmu_layout_t *lay = mb_mem_layout();
+
+    mb_spin_lock(&vs->pt_lock);
+    bool changed = downgrade_pt_subtree(lay, vs->root_pa, lay->top_level, 0ULL, start, end);
     mb_spin_unlock(&vs->pt_lock);
 
     if (changed) {
-        mb_tlb_shootdown((mb_kvaddr_t){ start }, (size_t)((end - start) >> 12));
+        if (mb_ref_load(&vs->refs) <= 1U) {
+            arch_tlb_invl_local((mb_kvaddr_t){ start }, (size_t)((end - start) >> 12));
+        } else {
+            mb_tlb_shootdown((mb_kvaddr_t){ start }, (size_t)((end - start) >> 12));
+        }
     }
 }
 
@@ -443,6 +488,10 @@ mb_errno_t mb_vmspace_fork(mb_vmspace_t *MB_NONNULL parent,
     mb_sharedlock_wlock(&parent->lock, ctx);
     child->brk_base = parent->brk_base;
     child->brk_cur = parent->brk_cur;
+
+    bool any_downgraded = false;
+    uint64_t dg_min = UINT64_MAX;
+    uint64_t dg_max = 0ULL;
 
     for (mb_map_node_t *n = mb_map_first(&parent->map); n != nullptr; n = mb_map_next(n)) {
         mb_map_entry_t *e = &n->entry;
@@ -481,13 +530,48 @@ mb_errno_t mb_vmspace_fork(mb_vmspace_t *MB_NONNULL parent,
         bool writable_ever = ((e->prot | e->max_prot) & MB_VM_PROT_WRITE) != 0U;
 
         if (is_private && writable_ever) {
+            /* Collapse empty anonymous shadow layers so repeated fork() never builds deep chains. */
+            uint64_t base_off_pages = e->offset >> 12;
+            mb_vm_object_t *base = orig;
+            while (base->kind == MB_VMOBJ_ANON && base->pager == nullptr && base->backing != nullptr) {
+                mb_spin_lock(&base->lock);
+                bool empty = (base->root == nullptr);
+                mb_spin_unlock(&base->lock);
+                if (!empty) {
+                    break;
+                }
+                base_off_pages += base->backing_offset;
+                base = base->backing;
+            }
+            /* Untouched pure anonymous object: skip shadow wrapping altogether. */
+            if (base->kind == MB_VMOBJ_ANON && base->pager == nullptr && base->backing == nullptr) {
+                mb_spin_lock(&base->lock);
+                bool empty = (base->root == nullptr);
+                mb_spin_unlock(&base->lock);
+                if (empty) {
+                    mb_vm_object_t *c_empty = nullptr;
+                    err = mb_vm_obj_create(region_pages, MB_VMOBJ_ANON, &c_empty);
+                    if (mb_is_err(err)) {
+                        break;
+                    }
+                    child_e.object = c_empty;
+                    child_e.offset = 0ULL;
+                    err = mb_map_insert(&child->map, &child_e);
+                    mb_vm_obj_release(c_empty);
+                    if (mb_is_err(err)) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
             mb_vm_object_t *p_shadow = nullptr;
             mb_vm_object_t *c_shadow = nullptr;
-            err = mb_vm_obj_create_shadow(orig, e->offset >> 12, region_pages, &p_shadow);
+            err = mb_vm_obj_create_shadow(base, base_off_pages, region_pages, &p_shadow);
             if (mb_is_err(err)) {
                 break;
             }
-            err = mb_vm_obj_create_shadow(orig, e->offset >> 12, region_pages, &c_shadow);
+            err = mb_vm_obj_create_shadow(base, base_off_pages, region_pages, &c_shadow);
             if (mb_is_err(err)) {
                 mb_vm_obj_release(p_shadow);
                 break;
@@ -496,7 +580,15 @@ mb_errno_t mb_vmspace_fork(mb_vmspace_t *MB_NONNULL parent,
             e->object = p_shadow;
             e->offset = 0ULL;
             mb_vm_obj_release(orig);
-            downgrade_range_ro(parent, e->start, e->end);
+            if ((e->prot & MB_VM_PROT_WRITE) != 0U) {
+                if (e->start < dg_min) {
+                    dg_min = e->start;
+                }
+                if (e->end > dg_max) {
+                    dg_max = e->end;
+                }
+                any_downgraded = true;
+            }
 
             child_e.object = c_shadow;
             child_e.offset = 0ULL;
@@ -512,6 +604,9 @@ mb_errno_t mb_vmspace_fork(mb_vmspace_t *MB_NONNULL parent,
                 break;
             }
         }
+    }
+    if (mb_is_ok(err) && any_downgraded && dg_min < dg_max) {
+        downgrade_range_ro(parent, dg_min, dg_max);
     }
     mb_sharedlock_wunlock(&parent->lock);
 

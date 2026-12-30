@@ -20,6 +20,7 @@
 #include <core/iommu.h>
 #include <core/lease.h>
 #include <core/mem.h>
+#include <core/power.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
 #include <drivers/pci.h>
@@ -584,10 +585,12 @@ static void usb_kbd_to_console(uint8_t ch) {
 }
 
 static void init_pci_and_geom(void) {
+    mb_power_init(&g_machine_graph);
     mb_iommu_init(&g_machine_graph);
     mb_geom_init();
     mb_usb_set_kbd_callback(usb_kbd_to_console);
     mb_platform_bus_init(&g_machine_graph);
+    mb_power_start_worker();
     const mb_block_t *pci_blk = mb_graph_find_first(&g_machine_graph, MB_BLK_PCI_HOST, 0U);
     if (pci_blk != nullptr) {
         const mb_reg_range_t *r0 = mb_graph_block_range(&g_machine_graph, pci_blk, 0U);

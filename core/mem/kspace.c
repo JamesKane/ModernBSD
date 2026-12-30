@@ -23,6 +23,7 @@ extern void mb_zones_bootstrap(void);
 constexpr size_t BOOT_PT_POOL_PAGES = 256U;
 constexpr uint32_t DYN_SLOT_COUNT = 8192U; /* 8192 * 32 KiB = 256 MiB dynamic VA */
 constexpr size_t PCPU_STACK_CACHE_CAP = 8U;
+constexpr size_t GLOBAL_STACK_CACHE_CAP = 64U;
 
 static alignas(4096) uint8_t g_boot_pt_pool[BOOT_PT_POOL_PAGES][4096];
 static size_t g_boot_pt_used = 0U;
@@ -37,6 +38,8 @@ static bool g_direct_map_active = false;
 static mb_spinlock_t g_kspace_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_KSPACE);
 static mb_buddy_t g_dyn_buddy MB_GUARDED_BY(g_kspace_lock);
 static mb_buddy_node_t g_dyn_nodes[DYN_SLOT_COUNT];
+static uint64_t g_stack_global[GLOBAL_STACK_CACHE_CAP] MB_GUARDED_BY(g_kspace_lock);
+static uint32_t g_stack_global_count MB_GUARDED_BY(g_kspace_lock) = 0U;
 
 typedef struct {
     uint32_t count;
@@ -494,8 +497,13 @@ mb_errno_t mb_kstack_alloc(uint64_t *MB_NONNULL out_stack_top) MB_REQUIRES(!&g_k
     }
     mb_platform_irq_restore(irq);
 
-    /* Allocate one 32 KiB slot: lower 16 KiB unmapped guard, upper 16 KiB mapped RW (bit 14 = 1). */
+    /* Second-level global recycle pool avoids cross-CPU TLB shootdowns on fork/exit. */
     mb_spin_lock(&g_kspace_lock);
+    if (g_stack_global_count > 0U) {
+        *out_stack_top = g_stack_global[--g_stack_global_count];
+        mb_spin_unlock(&g_kspace_lock);
+        return MB_OK;
+    }
     uint32_t slot = 0U;
     if (!mb_buddy_alloc(&g_dyn_buddy, 0U, &slot)) {
         mb_spin_unlock(&g_kspace_lock);
@@ -555,6 +563,14 @@ void mb_kstack_free(uint64_t stack_top) MB_REQUIRES(!&g_kspace_lock) {
         return;
     }
     mb_platform_irq_restore(irq);
+
+    mb_spin_lock(&g_kspace_lock);
+    if (g_stack_global_count < GLOBAL_STACK_CACHE_CAP) {
+        g_stack_global[g_stack_global_count++] = stack_top;
+        mb_spin_unlock(&g_kspace_lock);
+        return;
+    }
+    mb_spin_unlock(&g_kspace_lock);
 
     uint64_t slot_va = stack_top - MB_STACK_SLOT_SIZE;
     uint64_t stack_va = slot_va + MB_STACK_SIZE;

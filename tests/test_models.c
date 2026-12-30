@@ -10,6 +10,7 @@
 #include <core/mem.h>
 #include <lib/epoch.h>
 #include <lib/lease.h>
+#include <lib/power.h>
 #include <mb/log.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2379,6 +2380,255 @@ static bool run_m21_sched_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 22 (M7): Power Island Hold vs Break-Even Idle Timer Power-Down Race
+ * =========================================================================
+ * Driver thread acquires a power hold while the break-even timer thread sees
+ * IDLE_WAIT and tries to power the island OFF. Planted bug skips re-checking
+ * hold_count == 0 under the power lock, powering down an island while held!
+ */
+static bool g_m22_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_state;      /* 0=OFF, 2=ON, 3=IDLE_WAIT */
+    uint32_t w_holds;
+    uint32_t w_viol;
+} m22_island_t;
+
+static void m22_init(chk_engine_t *eng, void *raw) {
+    m22_island_t *c = (m22_island_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_state = chk_word_alloc(eng, 3ULL); /* IDLE_WAIT */
+    c->w_holds = chk_word_alloc(eng, 0ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m22_driver_hold(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m22_island_t *c = (m22_island_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_state, 2ULL, CHK_MO_SEQ_CST); /* ON */
+    chk_word_fetch_add(eng, c->w_holds, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+
+    chk_yield(eng);
+    /* Driver uses live registers: island MUST still be ON while hold > 0! */
+    if (chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST) != 2ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+
+    m21_lock(eng, c->w_lock);
+    chk_word_fetch_add(eng, c->w_holds, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_state, 3ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m22_breakeven_timer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m22_island_t *c = (m22_island_t *)raw;
+    /* Timer peeks IDLE_WAIT before taking lock. */
+    uint64_t pre = chk_word_load(eng, c->w_state, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_lock);
+    bool can_off = g_m22_bug
+                       ? (pre == 3ULL)
+                       : (chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST) == 3ULL &&
+                          chk_word_load(eng, c->w_holds, CHK_MO_SEQ_CST) == 0ULL);
+    if (can_off) {
+        chk_word_store(eng, c->w_state, 0ULL, CHK_MO_SEQ_CST); /* OFF */
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m22_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m22_island_t *c = (m22_island_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "break-even timer powered down island while driver held live registers");
+}
+
+static bool run_m22_power_breakeven_model(bool bug) {
+    g_m22_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "driver_hold", .fn = m22_driver_hold, .cpu = 0U, .is_irq = false },
+        { .name = "breakeven_tmr", .fn = m22_breakeven_timer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "power_breakeven_bug" : "power_breakeven_clean",
+        .state_size = sizeof(m22_island_t),
+        .init_fn = m22_init,
+        .invariant_fn = m22_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 23 (M7): Power Island Failure Rollback vs Concurrent Waiter
+ * =========================================================================
+ * Actor 0 powers up an island whose step 1 fails; it must roll back step 0
+ * (decrementing shared clock ref) BEFORE transitioning to FAILED and waking
+ * Actor 1. Planted bug marks FAILED before rolling back step 0!
+ */
+static bool g_m23_bug = false;
+
+typedef struct {
+    uint32_t w_state;      /* 1=POWERING_UP, 5=FAILED */
+    uint32_t w_shared_ref; /* shared clock refcount */
+    uint32_t w_viol;
+} m23_rollback_t;
+
+static void m23_init(chk_engine_t *eng, void *raw) {
+    m23_rollback_t *c = (m23_rollback_t *)raw;
+    c->w_state = chk_word_alloc(eng, 1ULL);
+    c->w_shared_ref = chk_word_alloc(eng, 1ULL); /* step 0 acquired shared ref */
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m23_power_up_fail(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m23_rollback_t *c = (m23_rollback_t *)raw;
+    /* Step 1 fails! */
+    if (g_m23_bug) {
+        chk_word_store(eng, c->w_state, 5ULL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_shared_ref, 0ULL, CHK_MO_SEQ_CST);
+    } else {
+        chk_word_store(eng, c->w_shared_ref, 0ULL, CHK_MO_SEQ_CST);
+        chk_word_store(eng, c->w_state, 5ULL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+    }
+}
+
+static void m23_waiter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m23_rollback_t *c = (m23_rollback_t *)raw;
+    while (chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST) == 1ULL) {
+        chk_block(eng);
+    }
+    /* Once waiter observes FAILED, shared step rollback MUST already be complete! */
+    if (chk_word_load(eng, c->w_shared_ref, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m23_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m23_rollback_t *c = (m23_rollback_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "waiter observed FAILED before shared step rollback finished");
+}
+
+static bool run_m23_power_rollback_model(bool bug) {
+    g_m23_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "power_up_fail", .fn = m23_power_up_fail, .cpu = 0U, .is_irq = false },
+        { .name = "waiter", .fn = m23_waiter, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "power_rollback_bug" : "power_rollback_clean",
+        .state_size = sizeof(m23_rollback_t),
+        .init_fn = m23_init,
+        .invariant_fn = m23_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 24 (M7): Thermal Critical Emergency Trip Latch vs powerd User Write
+ * =========================================================================
+ * Thermal sensor trips critical_mc, latching emergency_trip=1 and clamping
+ * OPP to 0. Concurrently, powerd writes dev.cpu.0.freq requesting max OPP.
+ * Planted bug lets powerd overwrite cur_opp without checking emergency latch!
+ */
+static bool g_m24_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_emerg;
+    uint32_t w_opp;
+    uint32_t w_viol;
+} m24_therm_t;
+
+static void m24_init(chk_engine_t *eng, void *raw) {
+    m24_therm_t *c = (m24_therm_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_emerg = chk_word_alloc(eng, 0ULL);
+    c->w_opp = chk_word_alloc(eng, 2ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m24_sensor_trip(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m24_therm_t *c = (m24_therm_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_emerg, 1ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_opp, 0ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m24_powerd_set(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m24_therm_t *c = (m24_therm_t *)raw;
+    uint64_t pre_em = chk_word_load(eng, c->w_emerg, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_lock);
+    bool allow = g_m24_bug ? (pre_em == 0ULL)
+                           : (chk_word_load(eng, c->w_emerg, CHK_MO_SEQ_CST) == 0ULL);
+    if (allow) {
+        chk_word_store(eng, c->w_opp, 4ULL, CHK_MO_SEQ_CST);
+    }
+    if (chk_word_load(eng, c->w_emerg, CHK_MO_SEQ_CST) != 0ULL &&
+        chk_word_load(eng, c->w_opp, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m24_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m24_therm_t *c = (m24_therm_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "powerd raised CPU OPP after thermal critical emergency trip latched");
+}
+
+static bool run_m24_thermal_trip_model(bool bug) {
+    g_m24_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "sensor_trip", .fn = m24_sensor_trip, .cpu = 0U, .is_irq = false },
+        { .name = "powerd_set", .fn = m24_powerd_set, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "thermal_trip_bug" : "thermal_trip_clean",
+        .state_size = sizeof(m24_therm_t),
+        .init_fn = m24_init,
+        .invariant_fn = m24_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -2467,6 +2717,18 @@ int main(void) {
     must(run_m21_sched_model(false), "clean work-steal pin check must pass");
     must(!run_m21_sched_model(true), "planted bug: stale pre-lock pin peek must be caught");
 
-    printf("test_models: 21 kernel models passed, 24/24 planted bugs caught by check/\n");
+    /* 22. M7 Power island hold vs break-even idle timer power-down race */
+    must(run_m22_power_breakeven_model(false), "clean power break-even check must pass");
+    must(!run_m22_power_breakeven_model(true), "planted bug: stale break-even power-down must be caught");
+
+    /* 23. M7 Power island failure rollback before waking waiters */
+    must(run_m23_power_rollback_model(false), "clean power rollback ordering must pass");
+    must(!run_m23_power_rollback_model(true), "planted bug: wake before rollback must be caught");
+
+    /* 24. M7 Thermal critical emergency trip latch vs powerd OPP write */
+    must(run_m24_thermal_trip_model(false), "clean thermal emergency latch must pass");
+    must(!run_m24_thermal_trip_model(true), "planted bug: powerd overriding critical trip must be caught");
+
+    printf("test_models: 24 kernel models passed, 27/27 planted bugs caught by check/\n");
     return 0;
 }
