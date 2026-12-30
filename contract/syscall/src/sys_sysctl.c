@@ -17,6 +17,7 @@
 #include <core/mem.h>
 #include <core/power.h>
 #include <core/vm.h>
+#include <drivers/accel.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
 #include <drivers/pci.h>
@@ -345,6 +346,9 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       MB_CTLTYPE_UINT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "IU", "Thermal group budget cap (mW)" },
     { "debug.mb.power.reset_emergency", { CTL_DEBUG, 9025 }, 2U,
       MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Reset latched thermal emergency trip" },
+    { "debug.mb.accel.unbind", { CTL_DEBUG, 9030 }, 2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A",
+      "Trigger mid-stream lease unbind of accel engine (vpu|gpu|disp|npu)" },
 
     /* CTL_HW (6) */
     { "hw.machine", { CTL_HW, HW_MACHINE }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -485,6 +489,44 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Critical thermal emergency trip latched" },
     { "hw.mb.power.domains", { CTL_HW, 9277 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "Performance domain frequencies and budgets" },
+    { "hw.dri.count", { CTL_HW, 9280 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Number of native DRM devices" },
+    { "hw.dri.0.name", { CTL_HW, 9281 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "DRM device 0 driver name" },
+    { "hw.dri.0.busid", { CTL_HW, 9282 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "DRM device 0 bus identifier" },
+    { "hw.dri.1.name", { CTL_HW, 9283 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "DRM device 1 driver name" },
+    { "hw.dri.1.busid", { CTL_HW, 9284 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "DRM device 1 bus identifier" },
+    { "dev.drm.0.name", { CTL_HW, 9285 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Primary DRM driver name" },
+    { "hw.mb.accel.engines", { CTL_HW, 9286 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Active heterogeneous compute/display/media engines" },
+    { "hw.mb.accel.zero_copy_handoffs", { CTL_HW, 9287 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Zero-copy cross-engine dma-buf handoffs" },
+    { "hw.mb.accel.cpu_copy_bytes", { CTL_HW, 9288 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "CPU bounce-copy bytes in heterogeneous pipeline" },
+    { "hw.mb.accel.vpu_frames", { CTL_HW, 9289 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Hardware VPU decoded frames" },
+    { "hw.mb.accel.gpu_frames", { CTL_HW, 9290 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "GPU composited/rendered frames" },
+    { "hw.mb.accel.disp_flips", { CTL_HW, 9291 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Display DPU atomic page-flips" },
+    { "hw.mb.accel.npu_jobs", { CTL_HW, 9292 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "NPU inference jobs completed" },
+    { "hw.mb.accel.active_dmabufs", { CTL_HW, 9293 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active dma-buf buffer objects" },
+    { "hw.mb.accel.active_fences", { CTL_HW, 9294 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Active sync_file / engine fences" },
+    { "hw.mb.accel.qos_tier", { CTL_HW, 9295 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Current heterogeneous thermal QoS tier (0=nominal..3=clamp)" },
+    { "hw.mb.accel.fps_cap", { CTL_HW, 9296 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Current heterogeneous thermal frame-rate cap" },
+    { "hw.mb.accel.fwfb_handed_over", { CTL_HW, 9297 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
+      "Whether UEFI GOP simpledrm handed over to native display" },
+    { "hw.mb.accel.last_unbind_ledger_rem", { CTL_HW, 9298 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD,
+      "IU", "Remaining lease ledger entries after last engine unbind" },
 
     /* CTL_USER (8) */
     { "user.cs_path", { CTL_USER, USER_CS_PATH }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
@@ -805,6 +847,22 @@ static bool kp_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx) {
             break;
         case MB_FILE_SHM:
             kf->kf_type = KF_TYPE_SHM;
+            break;
+        case MB_FILE_DRM:
+        case MB_FILE_MEDIA:
+        case MB_FILE_NPU:
+            kf->kf_type = KF_TYPE_VNODE;
+            if (f->vnode != nullptr) {
+                (void)mb_vfs_realpath(f->vnode, pathbuf, sizeof(pathbuf));
+            }
+            break;
+        case MB_FILE_DMABUF:
+            kf->kf_type = KF_TYPE_SHM;
+            memcpy(pathbuf, "dma-buf", 8U);
+            break;
+        case MB_FILE_SYNC_FILE:
+            kf->kf_type = KF_TYPE_KQUEUE;
+            memcpy(pathbuf, "sync_file", 10U);
             break;
         }
         mb_file_release(f);
@@ -1127,7 +1185,16 @@ static bool xfile_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx)
             xf->xf_type = DTYPE_INOTIFY;
             break;
         case MB_FILE_BPF:
+        case MB_FILE_DRM:
+        case MB_FILE_MEDIA:
+        case MB_FILE_NPU:
             xf->xf_type = DTYPE_VNODE;
+            break;
+        case MB_FILE_DMABUF:
+            xf->xf_type = DTYPE_SHM;
+            break;
+        case MB_FILE_SYNC_FILE:
+            xf->xf_type = DTYPE_KQUEUE;
             break;
         }
         mb_file_release(f);
@@ -2410,6 +2477,29 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         mb_power_get_telemetry(&pt);
         return sysctl_out_i32(oldp, oldlenp, pt.emergency_shutdown ? 1 : 0);
     }
+    if (oid[0] == CTL_DEBUG && oid[1] == 9030) { /* debug.mb.accel.unbind */
+        char eng[32] = {};
+        if (newp != 0ULL && newlen > 0U) {
+            size_t clen = (newlen < sizeof(eng) - 1U) ? newlen : (sizeof(eng) - 1U);
+            mb_errno_t err = arch_copyin(newp, eng, clen);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            eng[clen] = '\0';
+            while (clen > 0U && (eng[clen - 1U] == '\n' || eng[clen - 1U] == '\r')) {
+                eng[--clen] = '\0';
+            }
+            uint32_t rem = 999U;
+            err = mb_accel_force_unbind(eng, &rem);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            char resp[48];
+            mb_snprintf(resp, sizeof(resp), "unbound:%s:ledger=%u", eng, (unsigned int)rem);
+            return sysctl_out_str(oldp, oldlenp, resp);
+        }
+        return sysctl_out_str(oldp, oldlenp, "ready");
+    }
 
     /* CTL_HW (6) */
     if (oid[0] == CTL_HW) {
@@ -2740,6 +2830,90 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             mb_errno_t err = sysctl_out_bytes(oldp, oldlenp, dbuf, strnlen(dbuf, 1023U) + 1U);
             mb_kfree(dbuf, 1024U, 16U);
             return err;
+        }
+        case 9280: /* hw.dri.count */
+            return sysctl_out_u32(oldp, oldlenp, (uint32_t)mb_accel_drm_count());
+        case 9281: /* hw.dri.0.name */
+        case 9285: { /* dev.drm.0.name */
+            mb_drm_dev_t *d = mb_accel_drm_get(0U);
+            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->name : "none");
+        }
+        case 9282: { /* hw.dri.0.busid */
+            mb_drm_dev_t *d = mb_accel_drm_get(0U);
+            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
+        }
+        case 9283: { /* hw.dri.1.name */
+            mb_drm_dev_t *d = mb_accel_drm_get(1U);
+            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->name : "none");
+        }
+        case 9284: { /* hw.dri.1.busid */
+            mb_drm_dev_t *d = mb_accel_drm_get(1U);
+            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
+        }
+        case 9286: { /* hw.mb.accel.engines */
+            char ebuf[512];
+            mb_accel_format_engines(ebuf, sizeof(ebuf));
+            return sysctl_out_str(oldp, oldlenp, ebuf);
+        }
+        case 9287: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u64(oldp, oldlenp, at.zero_copy_handoffs);
+        }
+        case 9288: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u64(oldp, oldlenp, at.cpu_copy_bytes);
+        }
+        case 9289: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u64(oldp, oldlenp, at.vpu_frames);
+        }
+        case 9290: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u64(oldp, oldlenp, at.gpu_frames);
+        }
+        case 9291: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u64(oldp, oldlenp, at.disp_flips);
+        }
+        case 9292: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u64(oldp, oldlenp, at.npu_jobs);
+        }
+        case 9293: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u32(oldp, oldlenp, at.active_dmabufs);
+        }
+        case 9294: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u32(oldp, oldlenp, at.active_fences);
+        }
+        case 9295: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u32(oldp, oldlenp, at.qos_tier);
+        }
+        case 9296: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u32(oldp, oldlenp, at.fps_cap);
+        }
+        case 9297: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_i32(oldp, oldlenp, at.fwfb_handed_over ? 1 : 0);
+        }
+        case 9298: {
+            mb_accel_telemetry_t at = {};
+            mb_accel_get_telemetry(&at);
+            return sysctl_out_u32(oldp, oldlenp, at.last_unbind_ledger_rem);
         }
         default:
             return MB_ENOENT;

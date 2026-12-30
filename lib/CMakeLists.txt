@@ -18,5 +18,6 @@ mb_c_module(lib_core
     src/aml.c
     src/sched.c
     src/power.c
+    src/accel.c
   DEPS foundation
 )

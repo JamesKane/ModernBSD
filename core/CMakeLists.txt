@@ -6,6 +6,7 @@ mb_c_module(core
   SOURCES
     debug/debug.c
     exec/epoch.c
+    exec/fence.c
     exec/platform.c
     exec/rank.c
     exec/sched.c
@@ -16,6 +17,7 @@ mb_c_module(core
     power/thermal.c
     power/cpupower.c
     mem/boot_memory.c
+    mem/buffer.c
     mem/buddy.c
     mem/dma.c
     mem/iommu.c

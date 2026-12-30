@@ -137,7 +137,7 @@ Decisions settled by the owner (baseline carried from KaneBSD plus ModernBSD C23
 | D11 | **Settled.** Graphics userland is unmodified libdrm and Mesa over `/dev/dri` with FreeBSD's ioctl encoding and discovery | Custom graphics userspace interface |
 | D12 | **Settled (2026-12-28).** Performance bar: within ~5% of stock on micro-benchmarks and ~1% on broad benchmarks, measured interleaved from M6 (`./mb bench`) and enforced from M7 | Set bar after M6 measurements |
 | D13 | **Settled (2026-12-27).** Front-door CLI (`./mb`), ABI generators, and model checker (`check/`) are written in standard C23 so the entire repository uses one language | Python or Rust for host tooling |
-| D14 | **Proposed.** Native C23 DRM core and GPU drivers (following AbyssBSD-v2 / KaneBSD), no LinuxKPI, no `drm-kmod`, zero raw-boundary escapes in drivers | LinuxKPI + `drm-kmod` |
+| D14 | **Settled (2026-12-30).** Native C23 DRM core and GPU/display/media drivers (following AbyssBSD-v2 / KaneBSD), no LinuxKPI, no `drm-kmod`, zero raw-boundary escapes in drivers | LinuxKPI + `drm-kmod` |
 | D15 | **Proposed.** Native NVIDIA driver written solely from `../chinese-wall/specs/nvidia-nova` | NVIDIA binary/foreign kernel modules |
 | D16 | **Settled (2026-12-27): Out of scope.** No Darwin/macOS compatibility contract (Track X) and no custom desktop project (Track U); ModernBSD focuses exclusively on FreeBSD modernization | Add a second Darwin contract and custom desktop |
 

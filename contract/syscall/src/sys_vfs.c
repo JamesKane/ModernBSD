@@ -12,6 +12,7 @@
 #include <core/power.h>
 #include <drivers/pci.h>
 #include <mb/mem.h>
+#include <services/accel.h>
 #include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
@@ -398,7 +399,7 @@ static mb_errno_t do_write_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t le
 }
 
 static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNULL f, uint64_t req,
-                           uint64_t arg_ua) {
+                           uint64_t arg_ua, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     if (req == FIOCLEX || req == FIONCLEX) {
         if (p->fds != nullptr) {
             return mb_fd_set_flags(p->fds, fd, (req == FIOCLEX) ? MB_FD_CLOEXEC : 0U);
@@ -472,6 +473,47 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
             return berr;
         }
         return MB_ENOTTY;
+    }
+
+    if (f->kind == MB_FILE_DRM || f->kind == MB_FILE_DMABUF || f->kind == MB_FILE_SYNC_FILE ||
+        f->kind == MB_FILE_MEDIA || f->kind == MB_FILE_NPU) {
+        uint8_t grp = (uint8_t)((req >> 8) & 0xffU);
+        uint8_t nr = (uint8_t)(req & 0xffU);
+        size_t ulen = (size_t)((req >> 16) & 0x1fffU);
+        bool dir_in = (req & 0x80000000ULL) != 0ULL;
+        bool dir_out = (req & 0x40000000ULL) != 0ULL;
+        uint8_t kbuf[256] = {};
+        if (ulen > sizeof(kbuf)) {
+            return MB_EINVAL;
+        }
+        if (dir_in && ulen > 0U) {
+            mb_errno_t cerr = arch_copyin(arg_ua, kbuf, ulen);
+            if (mb_is_err(cerr)) {
+                return cerr;
+            }
+        }
+        mb_errno_t aerr = MB_ENOTTY;
+        if (f->kind == MB_FILE_DRM && f->drm_client != nullptr && grp == MB_DRM_IOCTL_BASE) {
+            /* DRM struct versioning: pass full zero-padded kbuf capacity to handler. */
+            aerr = mb_drm_ioctl(f->drm_client, p->fds, nr, kbuf, sizeof(kbuf), ctx);
+        } else if (f->kind == MB_FILE_DMABUF && f->dmabuf != nullptr &&
+                   grp == MB_DMABUF_IOCTL_BASE) {
+            aerr = mb_dmabuf_ioctl(f->dmabuf, nr, kbuf, sizeof(kbuf));
+        } else if (f->kind == MB_FILE_SYNC_FILE && f->sync_fence != nullptr &&
+                   grp == MB_SYNC_IOCTL_BASE) {
+            aerr = mb_sync_file_ioctl(f->sync_fence, p->fds, nr, kbuf, sizeof(kbuf));
+        } else if (f->kind == MB_FILE_MEDIA && grp == MB_MEDIA_IOCTL_BASE) {
+            aerr = mb_media_ioctl(f->accel_unit, p->fds, nr, kbuf, sizeof(kbuf), ctx);
+        } else if (f->kind == MB_FILE_NPU && grp == MB_NPU_IOCTL_BASE) {
+            aerr = mb_npu_ioctl(f->accel_unit, p->fds, nr, kbuf, sizeof(kbuf), ctx);
+        }
+        if (mb_is_err(aerr)) {
+            return aerr;
+        }
+        if (dir_out && ulen > 0U) {
+            return arch_copyout(kbuf, arg_ua, ulen);
+        }
+        return MB_OK;
     }
 
     if (f->kind == MB_FILE_VNODE && f->vnode != nullptr) {
@@ -1676,7 +1718,7 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             *out_err = mb_is_err(err) ? err : MB_EBADF;
             return true;
         }
-        err = do_ioctl(p, fd, f, args[1], args[2]);
+        err = do_ioctl(p, fd, f, args[1], args[2], ctx);
         mb_file_release(f);
         *out_err = err;
         ret->r0 = 0ULL;

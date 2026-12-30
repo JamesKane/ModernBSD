@@ -15,5 +15,11 @@ mb_c_module(drivers
     src/xhci.c
     src/sdhci.c
     src/platform_bus.c
+    src/accel_core.c
+    src/fwfb.c
+    src/virtio_gpu.c
+    src/sky1_display.c
+    src/panthor.c
+    src/sky1_media.c
   DEPS foundation core lib_core machine
 )

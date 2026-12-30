@@ -7,8 +7,10 @@
  * Zero raw-boundary lines.
  */
 
+#include <core/accel.h>
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/accel.h>
 #include <services/event.h>
 #include <services/ipc.h>
 #include <services/net.h>
@@ -129,6 +131,69 @@ mb_file_t *MB_NULLABLE mb_file_alloc_bpf(mb_bpf_desc_t *MB_NONNULL bpf, mb_vnode
     return f;
 }
 
+mb_file_t *MB_NULLABLE mb_file_alloc_drm(mb_drm_client_t *MB_NONNULL cl,
+                                         mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_DRM, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_drm_client_retain(cl);
+    f->drm_client = cl;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_dmabuf(mb_buffer_t *MB_NONNULL buf, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_DMABUF, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_buffer_retain(buf);
+    f->dmabuf = buf;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_sync_file(mb_fence_t *MB_NONNULL fence, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_SYNC_FILE, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_fence_retain(fence);
+    f->sync_fence = fence;
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_media(uint32_t unit, mb_vnode_t *MB_NULLABLE vp,
+                                           uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_MEDIA, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    f->accel_unit = unit;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_npu(uint32_t unit, mb_vnode_t *MB_NULLABLE vp,
+                                         uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_NPU, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    f->accel_unit = unit;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags) {
     mb_file_t *f = file_alloc_common(MB_FILE_PROCDESC, open_flags);
@@ -193,6 +258,27 @@ void mb_file_release(mb_file_t *MB_NONNULL f) {
             mb_bpf_release(f->bpf);
             f->bpf = nullptr;
         }
+        break;
+    case MB_FILE_DRM:
+        if (f->drm_client != nullptr) {
+            mb_drm_client_release(f->drm_client);
+            f->drm_client = nullptr;
+        }
+        break;
+    case MB_FILE_DMABUF:
+        if (f->dmabuf != nullptr) {
+            mb_buffer_release(f->dmabuf);
+            f->dmabuf = nullptr;
+        }
+        break;
+    case MB_FILE_SYNC_FILE:
+        if (f->sync_fence != nullptr) {
+            mb_fence_release(f->sync_fence);
+            f->sync_fence = nullptr;
+        }
+        break;
+    case MB_FILE_MEDIA:
+    case MB_FILE_NPU:
         break;
     case MB_FILE_PROCDESC:
         if (!f->procdesc_daemon && f->procdesc_pid > 1 && g_procdesc_close_cb != nullptr) {
@@ -371,7 +457,8 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
                          uint64_t *MB_NONNULL out_pos) {
     if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY || f->kind == MB_FILE_PTY_MASTER ||
         f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY ||
-        f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_BPF) {
+        f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM ||
+        f->kind == MB_FILE_SYNC_FILE || f->kind == MB_FILE_MEDIA || f->kind == MB_FILE_NPU) {
         return MB_ESPIPE;
     }
     uint64_t base = 0ULL;
@@ -384,6 +471,8 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
     } else if (whence == MB_SEEK_END) {
         if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
             base = mb_shm_size(f->shm);
+        } else if (f->kind == MB_FILE_DMABUF && f->dmabuf != nullptr) {
+            base = f->dmabuf->size;
         } else {
             mb_vattr_t va = {};
             if (f->vnode == nullptr || f->vnode->ops->getattr == nullptr) {
@@ -445,8 +534,24 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
         out->ino = (uint64_t)(uintptr_t)f->shm;
         return MB_OK;
     }
+    if (f->kind == MB_FILE_DMABUF && f->dmabuf != nullptr) {
+        out->vtype = MB_VREG;
+        out->mode = 0660U;
+        out->size = f->dmabuf->size;
+        out->nlink = 1U;
+        out->ino = 0x444d41000000ULL | f->dmabuf->id;
+        return MB_OK;
+    }
+    if (f->kind == MB_FILE_SYNC_FILE && f->sync_fence != nullptr) {
+        out->vtype = MB_VCHR;
+        out->mode = 0660U;
+        out->nlink = 1U;
+        out->ino = (uint64_t)(uintptr_t)f->sync_fence;
+        return MB_OK;
+    }
     if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC ||
-        f->kind == MB_FILE_BPF) {
+        f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM || f->kind == MB_FILE_MEDIA ||
+        f->kind == MB_FILE_NPU) {
         out->vtype = MB_VCHR;
         out->mode = 0600U;
         out->nlink = 1U;
@@ -486,7 +591,21 @@ uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events) {
     case MB_FILE_PROCDESC:
         return f->procdesc_exited ? MB_POLLHUP : 0U;
     case MB_FILE_SHM:
+    case MB_FILE_DMABUF:
+    case MB_FILE_DRM:
+    case MB_FILE_MEDIA:
+    case MB_FILE_NPU:
         return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+    case MB_FILE_SYNC_FILE:
+        if (f->sync_fence != nullptr && mb_fence_is_done(f->sync_fence)) {
+            enum mb_fence_state st = mb_fence_get_state(f->sync_fence);
+            uint16_t rev = (uint16_t)(events & MB_POLLIN);
+            if (st == MB_FENCE_FAILED) {
+                rev |= MB_POLLERR;
+            }
+            return rev;
+        }
+        return 0U;
     case MB_FILE_VNODE:
         if (f->vnode != nullptr && f->vnode->ops->poll != nullptr) {
             return f->vnode->ops->poll(f->vnode, events);

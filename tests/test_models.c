@@ -8,6 +8,7 @@
 
 #include <check/checker.h>
 #include <core/mem.h>
+#include <lib/accel.h>
 #include <lib/epoch.h>
 #include <lib/lease.h>
 #include <lib/power.h>
@@ -2629,6 +2630,382 @@ static bool run_m24_thermal_trip_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* ============================================================================
+ * Model 25 (M8): Fence completer abandon auto-fail prevents waiter deadlock
+ * ============================================================================ */
+
+typedef struct {
+    mb_fence_core_t fence;
+    mb_fence_completer_core_t comp;
+    uint32_t w_published;
+    uint32_t w_waiter_done;
+    uint32_t w_viol;
+} m25_fence_t;
+
+static bool g_m25_bug = false;
+
+static void m25_init(chk_engine_t *eng, void *raw) {
+    m25_fence_t *s = (m25_fence_t *)raw;
+    memset(s, 0, sizeof(*s));
+    mb_fence_core_init(&s->fence, 1U, 1ULL, &s->comp);
+    s->fence.bug_skip_abandon_fail = g_m25_bug;
+    s->w_published = chk_word_alloc(eng, 0ULL);
+    s->w_waiter_done = chk_word_alloc(eng, 0ULL);
+    s->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m25_producer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m25_fence_t *s = (m25_fence_t *)raw;
+    chk_word_store(eng, s->w_published, 1ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+    chk_yield(eng);
+    /* Producer aborts early and drops unconsumed completer handle! */
+    mb_fence_completer_core_drop(&s->comp, 42ULL);
+    if (mb_fence_core_state(&s->fence) != MB_FENCE_PENDING) {
+        chk_unblock_all(eng);
+    }
+}
+
+static void m25_waiter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m25_fence_t *s = (m25_fence_t *)raw;
+    while (chk_word_load(eng, s->w_published, CHK_MO_SEQ_CST) == 0ULL &&
+           mb_fence_core_state(&s->fence) == MB_FENCE_PENDING) {
+        chk_block(eng);
+    }
+    while (mb_fence_core_state(&s->fence) == MB_FENCE_PENDING) {
+        chk_block(eng);
+    }
+    chk_word_store(eng, s->w_waiter_done, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m25_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m25_fence_t *s = (m25_fence_t *)raw;
+    if (at_end) {
+        CHK_ASSERT(eng, mb_fence_core_state(&s->fence) != MB_FENCE_PENDING,
+                   "abandoned fence remained PENDING");
+        CHK_ASSERT(eng, chk_word_peek(eng, s->w_waiter_done) == 1ULL,
+                   "fence waiter deadlocked on abandoned completer");
+    }
+}
+
+static bool run_m25_fence_abandon_model(bool bug) {
+    g_m25_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "producer", .fn = m25_producer, .cpu = 0U, .is_irq = false },
+        { .name = "waiter", .fn = m25_waiter, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "fence_abandon_bug" : "fence_abandon_clean",
+        .state_size = sizeof(m25_fence_t),
+        .init_fn = m25_init,
+        .invariant_fn = m25_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* ============================================================================
+ * Model 26 (M8): Wound/Wait multi-buffer lock deadlock freedom ((A,B) vs (B,A))
+ * ============================================================================ */
+
+typedef struct {
+    mb_ww_lock_core_t lk[2];
+    uint32_t w_done0;
+    uint32_t w_done1;
+    uint32_t w_viol;
+} m26_ww_t;
+
+static bool g_m26_bug = false;
+
+static void m26_init(chk_engine_t *eng, void *raw) {
+    m26_ww_t *s = (m26_ww_t *)raw;
+    memset(s, 0, sizeof(*s));
+    mb_ww_lock_core_init(&s->lk[0]);
+    mb_ww_lock_core_init(&s->lk[1]);
+    s->lk[0].bug_ignore_wound = g_m26_bug;
+    s->lk[1].bug_ignore_wound = g_m26_bug;
+    s->w_done0 = chk_word_alloc(eng, 0ULL);
+    s->w_done1 = chk_word_alloc(eng, 0ULL);
+    s->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m26_run_pair(chk_engine_t *eng, m26_ww_t *s, uint64_t stamp, uint32_t id, int first,
+                         int second, uint32_t w_done) {
+    mb_ww_ctx_t ctx = {};
+    mb_ww_ctx_init(&ctx, stamp, id);
+    int a = first;
+    int b = second;
+    for (;;) {
+        mb_errno_t e1 = mb_ww_lock_core_try(&s->lk[a], &ctx);
+        if (mb_is_err(e1)) {
+            chk_block(eng);
+            continue;
+        }
+        chk_yield(eng);
+        mb_errno_t e2 = mb_ww_lock_core_try(&s->lk[b], &ctx);
+        if (mb_is_ok(e2)) {
+            mb_ww_lock_core_unlock(&s->lk[b], &ctx);
+            mb_ww_lock_core_unlock(&s->lk[a], &ctx);
+            chk_word_store(eng, w_done, 1ULL, CHK_MO_RELEASE);
+            chk_unblock_all(eng);
+            return;
+        }
+        if (e2.code == MB_EDEADLK.code) {
+            /* Wounded by older ticket: release A, wake older, retry B-then-A. */
+            mb_ww_lock_core_unlock(&s->lk[a], &ctx);
+            chk_unblock_all(eng);
+            int tmp = a;
+            a = b;
+            b = tmp;
+            chk_yield(eng);
+        } else {
+            /* Held by younger ticket: wait while holding A (if bug ignores wound, both block!). */
+            chk_block(eng);
+            mb_errno_t e2b = mb_ww_lock_core_try(&s->lk[b], &ctx);
+            if (mb_is_ok(e2b)) {
+                mb_ww_lock_core_unlock(&s->lk[b], &ctx);
+                mb_ww_lock_core_unlock(&s->lk[a], &ctx);
+                chk_word_store(eng, w_done, 1ULL, CHK_MO_RELEASE);
+                chk_unblock_all(eng);
+                return;
+            }
+            mb_ww_lock_core_unlock(&s->lk[a], &ctx);
+            chk_unblock_all(eng);
+        }
+    }
+}
+
+static void m26_actor0(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m26_ww_t *s = (m26_ww_t *)raw;
+    m26_run_pair(eng, s, 10ULL, 1U, 0, 1, s->w_done0);
+}
+
+static void m26_actor1(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m26_ww_t *s = (m26_ww_t *)raw;
+    m26_run_pair(eng, s, 20ULL, 2U, 1, 0, s->w_done1);
+}
+
+static void m26_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m26_ww_t *s = (m26_ww_t *)raw;
+    if (at_end) {
+        CHK_ASSERT(eng,
+                   chk_word_peek(eng, s->w_done0) == 1ULL &&
+                       chk_word_peek(eng, s->w_done1) == 1ULL,
+                   "AB-BA wound/wait multi-buffer deadlock detected");
+    }
+}
+
+static bool run_m26_ww_mutex_model(bool bug) {
+    g_m26_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "gpu_sub_AB", .fn = m26_actor0, .cpu = 0U, .is_irq = false },
+        { .name = "gpu_sub_BA", .fn = m26_actor1, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "ww_mutex_bug" : "ww_mutex_clean",
+        .state_size = sizeof(m26_ww_t),
+        .init_fn = m26_init,
+        .invariant_fn = m26_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* ============================================================================
+ * Model 27 (M8): Display chain component teardown vs concurrent atomic commit
+ * ============================================================================ */
+
+typedef struct {
+    mb_comp_agg_t agg;
+    uint32_t w_in_commit;
+    uint32_t w_gate_closed;
+    uint32_t w_member_freed;
+    uint32_t w_viol;
+} m27_disp_t;
+
+static bool g_m27_bug = false;
+
+static void m27_init(chk_engine_t *eng, void *raw) {
+    m27_disp_t *s = (m27_disp_t *)raw;
+    memset(s, 0, sizeof(*s));
+    mb_comp_agg_init(&s->agg);
+    uint8_t i0 = 0U, i1 = 0U;
+    (void)mb_comp_agg_require(&s->agg, "dpu", &i0);
+    (void)mb_comp_agg_require(&s->agg, "dptx", &i1);
+    (void)mb_comp_agg_attach(&s->agg, i0);
+    (void)mb_comp_agg_attach(&s->agg, i1);
+    s->w_in_commit = chk_word_alloc(eng, 0ULL);
+    s->w_gate_closed = chk_word_alloc(eng, 0ULL);
+    s->w_member_freed = chk_word_alloc(eng, 0ULL);
+    s->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m27_commit(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m27_disp_t *s = (m27_disp_t *)raw;
+    if (chk_word_load(eng, s->w_gate_closed, CHK_MO_SEQ_CST) != 0ULL) {
+        return;
+    }
+    chk_word_store(eng, s->w_in_commit, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, s->w_gate_closed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, s->w_in_commit, 0ULL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+        return;
+    }
+    chk_yield(eng);
+    if (chk_word_load(eng, s->w_member_freed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, s->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, s->w_in_commit, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m27_detach(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m27_disp_t *s = (m27_disp_t *)raw;
+    if (mb_comp_agg_begin_detach(&s->agg, 1U)) {
+        chk_word_store(eng, s->w_gate_closed, 1ULL, CHK_MO_SEQ_CST);
+        if (!g_m27_bug) {
+            while (chk_word_load(eng, s->w_in_commit, CHK_MO_SEQ_CST) != 0ULL) {
+                chk_block(eng);
+            }
+        }
+        mb_comp_agg_finish_detach(&s->agg);
+        chk_word_store(eng, s->w_member_freed, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m27_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m27_disp_t *s = (m27_disp_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, s->w_viol) == 0ULL,
+               "display component freed while atomic commit still active");
+}
+
+static bool run_m27_display_comp_model(bool bug) {
+    g_m27_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "atomic_commit", .fn = m27_commit, .cpu = 0U, .is_irq = false },
+        { .name = "dptx_detach", .fn = m27_detach, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "disp_comp_bug" : "disp_comp_clean",
+        .state_size = sizeof(m27_disp_t),
+        .init_fn = m27_init,
+        .invariant_fn = m27_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* ============================================================================
+ * Model 28 (M8): 3-stage VPU->GPU->Display pipeline mid-stream engine unbind
+ * ============================================================================ */
+
+typedef struct {
+    mb_fence_core_t gpu_fence;
+    mb_fence_completer_core_t gpu_comp;
+    uint32_t w_gpu_gate;
+    uint32_t w_gpu_queued;
+    uint32_t w_ledger_rem;
+    uint32_t w_viol;
+} m28_hetero_t;
+
+static bool g_m28_bug = false;
+
+static void m28_init(chk_engine_t *eng, void *raw) {
+    m28_hetero_t *s = (m28_hetero_t *)raw;
+    memset(s, 0, sizeof(*s));
+    mb_fence_core_init(&s->gpu_fence, 2U, 1ULL, &s->gpu_comp);
+    s->w_gpu_gate = chk_word_alloc(eng, 1ULL);   /* 1 = live */
+    s->w_gpu_queued = chk_word_alloc(eng, 0ULL); /* 1 = job in flight */
+    s->w_ledger_rem = chk_word_alloc(eng, 1ULL); /* 1 = active grant */
+    s->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m28_pipeline_display(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m28_hetero_t *s = (m28_hetero_t *)raw;
+    if (chk_word_load(eng, s->w_gpu_gate, CHK_MO_ACQUIRE) == 0ULL) {
+        (void)mb_fence_core_fail(&s->gpu_comp, MB_ENXIO, 10ULL);
+        return;
+    }
+    chk_word_store(eng, s->w_gpu_queued, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    if (chk_word_load(eng, s->w_gpu_gate, CHK_MO_ACQUIRE) != 0ULL) {
+        (void)mb_fence_core_signal(&s->gpu_comp, 20ULL);
+    }
+    if (mb_fence_core_state(&s->gpu_fence) == MB_FENCE_PENDING) {
+        chk_block(eng);
+    }
+}
+
+static void m28_gpu_unbind(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m28_hetero_t *s = (m28_hetero_t *)raw;
+    chk_word_store(eng, s->w_gpu_gate, 0ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    if (!g_m28_bug) {
+        (void)mb_fence_core_fail(&s->gpu_comp, MB_ENXIO, 30ULL);
+        chk_unblock_all(eng);
+    }
+    chk_word_store(eng, s->w_ledger_rem, 0ULL, CHK_MO_RELEASE);
+}
+
+static void m28_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m28_hetero_t *s = (m28_hetero_t *)raw;
+    if (at_end) {
+        CHK_ASSERT(eng, mb_fence_core_state(&s->gpu_fence) != MB_FENCE_PENDING,
+                   "downstream display hung after mid-stream GPU unbind leaked fence");
+        CHK_ASSERT(eng, chk_word_peek(eng, s->w_ledger_rem) == 0ULL,
+                   "lease ledger not empty after unbind");
+    }
+}
+
+static bool run_m28_hetero_unbind_model(bool bug) {
+    g_m28_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "pipe_gpu_disp", .fn = m28_pipeline_display, .cpu = 0U, .is_irq = false },
+        { .name = "gpu_unbind", .fn = m28_gpu_unbind, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug ? "hetero_unbind_bug" : "hetero_unbind_clean",
+        .state_size = sizeof(m28_hetero_t),
+        .init_fn = m28_init,
+        .invariant_fn = m28_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -2729,6 +3106,22 @@ int main(void) {
     must(run_m24_thermal_trip_model(false), "clean thermal emergency latch must pass");
     must(!run_m24_thermal_trip_model(true), "planted bug: powerd overriding critical trip must be caught");
 
-    printf("test_models: 24 kernel models passed, 27/27 planted bugs caught by check/\n");
+    /* 25. M8 Abandoned fence completer auto-fails so downstream waiters never hang */
+    must(run_m25_fence_abandon_model(false), "clean fence abandon auto-fail must pass");
+    must(!run_m25_fence_abandon_model(true), "planted bug: skipped abandon fail must be caught");
+
+    /* 26. M8 Wound/Wait multi-buffer lock deadlock freedom across AB/BA lock order */
+    must(run_m26_ww_mutex_model(false), "clean wound/wait AB-BA locking must pass");
+    must(!run_m26_ww_mutex_model(true), "planted bug: ignored wound ticket deadlock must be caught");
+
+    /* 27. M8 Display chain component teardown gate drain vs concurrent atomic commit */
+    must(run_m27_display_comp_model(false), "clean display component teardown must pass");
+    must(!run_m27_display_comp_model(true), "planted bug: premature member free must be caught");
+
+    /* 28. M8 3-stage heterogeneous pipeline mid-stream GPU unbind fence propagation */
+    must(run_m28_hetero_unbind_model(false), "clean mid-stream engine unbind must pass");
+    must(!run_m28_hetero_unbind_model(true), "planted bug: leaked in-flight fence on unbind must be caught");
+
+    printf("test_models: 28 kernel models passed, 31/31 planted bugs caught by check/\n");
     return 0;
 }

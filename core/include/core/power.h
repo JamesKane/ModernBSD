@@ -94,6 +94,11 @@ void mb_thermal_set_budget_cap(uint32_t cap_mw);
 void mb_thermal_set_emergency_trap(bool trap_only);
 void mb_thermal_reset_emergency(void);
 void mb_thermal_format_domains(char *MB_NONNULL buf, size_t cap);
+void mb_thermal_set_engine_demand(enum mb_engine_kind kind, uint8_t demand_pct);
+void mb_thermal_get_engine_state(enum mb_engine_kind kind, uint32_t *MB_NULLABLE out_freq_khz,
+                                 uint32_t *MB_NULLABLE out_power_mw,
+                                 uint16_t *MB_NULLABLE out_cap,
+                                 uint32_t *MB_NULLABLE out_budget_mw);
 void mb_power_get_telemetry(mb_power_telemetry_t *MB_NONNULL out);
 
 /* CPU C-states, P-states, and powerd(8) support. */

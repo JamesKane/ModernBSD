@@ -89,6 +89,7 @@ int cmd_nettest(int argc, char **argv);
 /* metal_harness.c */
 int cmd_metaltest(int argc, char **argv);
 int cmd_powertest(int argc, char **argv);
+int cmd_heterotest(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
 int cmd_metalimg(int argc, char **argv);
 

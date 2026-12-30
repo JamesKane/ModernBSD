@@ -21,6 +21,7 @@
 #include <core/lease.h>
 #include <core/mem.h>
 #include <core/power.h>
+#include <drivers/accel.h>
 #include <drivers/net.h>
 #include <drivers/nvme.h>
 #include <drivers/pci.h>
@@ -28,6 +29,7 @@
 #include <drivers/rng.h>
 #include <drivers/sdhci.h>
 #include <drivers/usb.h>
+#include <services/accel.h>
 #include <services/event.h>
 #include <services/fs.h>
 #include <services/geom.h>
@@ -590,6 +592,10 @@ static void init_pci_and_geom(void) {
     mb_geom_init();
     mb_usb_set_kbd_callback(usb_kbd_to_console);
     mb_platform_bus_init(&g_machine_graph);
+    mb_accel_service_init();
+    mb_accel_drivers_init(g_boot_info.has_efi_fb, g_boot_info.fb_addr, g_boot_info.fb_size,
+                          g_boot_info.fb_width, g_boot_info.fb_height, g_boot_info.fb_stride,
+                          &g_machine_graph);
     mb_power_start_worker();
     const mb_block_t *pci_blk = mb_graph_find_first(&g_machine_graph, MB_BLK_PCI_HOST, 0U);
     if (pci_blk != nullptr) {
@@ -746,6 +752,18 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     }
     if (mb_rng_is_ready()) {
         mb_devctl_notify("+vtrng0 at slot=2 function=0 on pci0\n");
+    }
+    if (mb_accel_drm_find_card(0U) != nullptr) {
+        mb_devctl_notify("+drm0 at sky1_dpu0 on platform0\n");
+    }
+    if (mb_accel_drm_find_render(128U) != nullptr) {
+        mb_devctl_notify("+panthor0 at renderD128 on platform0\n");
+    }
+    if (mb_accel_media_get(0U) != nullptr) {
+        mb_devctl_notify("+vpu0 at sky1_vpu0 on platform0\n");
+    }
+    if (mb_accel_npu_get(0U) != nullptr) {
+        mb_devctl_notify("+npu0 at sky1_npu0 on platform0\n");
     }
     size_t n_nics = mb_nic_count();
     for (size_t i = 0U; i < n_nics; i++) {

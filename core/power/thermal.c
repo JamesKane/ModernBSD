@@ -330,6 +330,59 @@ void mb_thermal_format_domains(char *MB_NONNULL buf, size_t cap) MB_REQUIRES(!&g
     mb_spin_unlock(&g_therm_lock);
 }
 
+void mb_thermal_set_engine_demand(enum mb_engine_kind kind, uint8_t demand_pct)
+    MB_REQUIRES(!&g_therm_lock) {
+    if (!g_therm_inited) {
+        return;
+    }
+    if (demand_pct > 100U) {
+        demand_pct = 100U;
+    }
+    mb_spin_lock(&g_therm_lock);
+    for (uint8_t i = 0U; i < g_therm_grp.domain_count; i++) {
+        if (g_therm_grp.domains[i].used && g_therm_grp.domains[i].kind == kind) {
+            mb_thermal_group_set_demand(&g_therm_grp, i, demand_pct);
+        }
+    }
+    mb_spin_unlock(&g_therm_lock);
+    mb_thermal_step_now();
+}
+
+void mb_thermal_get_engine_state(enum mb_engine_kind kind, uint32_t *MB_NULLABLE out_freq_khz,
+                                 uint32_t *MB_NULLABLE out_power_mw,
+                                 uint16_t *MB_NULLABLE out_cap,
+                                 uint32_t *MB_NULLABLE out_budget_mw) MB_REQUIRES(!&g_therm_lock) {
+    uint32_t freq = 0U;
+    uint32_t mw = 0U;
+    uint16_t cap = 1024U;
+    uint32_t bud = 15000U;
+    if (g_therm_inited) {
+        mb_spin_lock(&g_therm_lock);
+        bud = g_therm_grp.group_budget_mw;
+        for (uint8_t i = 0U; i < g_therm_grp.domain_count; i++) {
+            if (g_therm_grp.domains[i].used && g_therm_grp.domains[i].kind == kind) {
+                freq = g_therm_grp.domains[i].cur_freq_khz;
+                mw = g_therm_grp.domains[i].cur_power_mw;
+                cap = g_therm_grp.domains[i].cur_capacity;
+                break;
+            }
+        }
+        mb_spin_unlock(&g_therm_lock);
+    }
+    if (out_freq_khz != nullptr) {
+        *out_freq_khz = freq;
+    }
+    if (out_power_mw != nullptr) {
+        *out_power_mw = mw;
+    }
+    if (out_cap != nullptr) {
+        *out_cap = cap;
+    }
+    if (out_budget_mw != nullptr) {
+        *out_budget_mw = bud;
+    }
+}
+
 void mb_power_get_telemetry(mb_power_telemetry_t *MB_NONNULL out) MB_REQUIRES(!&g_therm_lock) {
     memset(out, 0, sizeof(*out));
     const char *pname = mb_power_peer_name();

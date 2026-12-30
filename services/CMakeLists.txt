@@ -6,6 +6,7 @@ mb_c_module(services
   SOURCES
     fs/ufs.c
     fs/msdos.c
+    accel/accel_svc.c
     geom/geom.c
     event/kqueue.c
     event/inotify.c

@@ -8,6 +8,7 @@
 #include <core/epoch.h>
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/accel.h>
 #include <services/netstack.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -551,7 +552,36 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
         }
         f = mb_file_alloc_bpf(bpf, vp, flags);
         mb_bpf_release(bpf);
-    } else if (vp->vtype == MB_VCHR && vp->ops->get_tty != nullptr) {
+    }
+    if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->get_accel_dev != nullptr) {
+        uint8_t akind = 0U;
+        uint32_t aminor = 0U;
+        if (vp->ops->get_accel_dev(vp, &akind, &aminor)) {
+            if (akind == 1U || akind == 2U) {
+                mb_drm_client_t *cl = nullptr;
+                mb_errno_t derr = mb_drm_client_open(akind == 2U, aminor, &cl);
+                if (mb_is_err(derr) || cl == nullptr) {
+                    mb_vnode_release(vp);
+                    return mb_is_err(derr) ? derr : MB_ENXIO;
+                }
+                f = mb_file_alloc_drm(cl, vp, flags);
+                mb_drm_client_release(cl);
+            } else if (akind == 3U) {
+                if (mb_accel_media_get(aminor) == nullptr) {
+                    mb_vnode_release(vp);
+                    return MB_ENXIO;
+                }
+                f = mb_file_alloc_media(aminor, vp, flags);
+            } else if (akind == 4U) {
+                if (mb_accel_npu_get(aminor) == nullptr) {
+                    mb_vnode_release(vp);
+                    return MB_ENXIO;
+                }
+                f = mb_file_alloc_npu(aminor, vp, flags);
+            }
+        }
+    }
+    if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->get_tty != nullptr) {
         mb_tty_t *tty = vp->ops->get_tty(vp);
         if (tty != nullptr) {
             f = mb_file_alloc_tty(tty, vp, flags);

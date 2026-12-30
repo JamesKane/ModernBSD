@@ -115,13 +115,15 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
     const char *qbin = nullptr;
     const char *qmach = nullptr;
     const char *iommu_dev = "";
+    bool add_virtio_gpu = (iommu_mode == 3);
+    int eff_iommu = add_virtio_gpu ? 0 : iommu_mode;
     switch (isa) {
     case ISA_AMD64:
         qbin = "qemu-system-x86_64";
-        if (iommu_mode == 0) {
+        if (eff_iommu == 0) {
             qmach = "-machine q35,kernel-irqchip=split -accel kvm -accel tcg -cpu max";
             iommu_dev = "-device intel-iommu,intremap=off";
-        } else if (iommu_mode == 1) {
+        } else if (eff_iommu == 1) {
             qmach = "-machine q35,kernel-irqchip=split -accel kvm -accel tcg -cpu max";
             iommu_dev = "-device amd-iommu,intremap=off,dma-remap=on";
         } else {
@@ -131,8 +133,8 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
         break;
     case ISA_ARM64:
         qbin = "qemu-system-aarch64";
-        qmach = (iommu_mode == 0) ? "-machine virt,gic-version=3,iommu=smmuv3 -cpu neoverse-n1"
-                                  : "-machine virt,gic-version=3 -cpu neoverse-n1";
+        qmach = (eff_iommu == 0) ? "-machine virt,gic-version=3,iommu=smmuv3 -cpu neoverse-n1"
+                                 : "-machine virt,gic-version=3 -cpu neoverse-n1";
         break;
     case ISA_RISCV64:
         qbin = "qemu-system-riscv64";
@@ -142,6 +144,10 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
 
     char extra_devs[2048] = {};
     size_t ep = 0U;
+    if (add_virtio_gpu) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -device virtio-gpu-pci ");
+    }
     if (nvme2_disk != nullptr) {
         ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
                                " -drive if=none,id=nv2,format=raw,file='%s' "
@@ -1018,6 +1024,173 @@ int cmd_powertest(int argc, char **argv) {
             return 1;
         }
         if (powertest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- `./mb heterotest [isa...]` (M8 Heterogeneous Proof) ---------------- */
+
+static int heterotest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/heterotest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char bin_m8[PATH_MAX];
+    snprintf(bin_m8, sizeof(bin_m8), "%s/%s/m8_hetero_test", cwd, work);
+    char cc[2048];
+    snprintf(cc, sizeof(cc),
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "tests/m8/m8_hetero_test.c -o '%s'",
+             freebsd_clang_target(isa), fb.oracle_dir, bin_m8);
+    if (run_sh(cc) != 0) {
+        fprintf(stderr, "heterotest (%s): cross-compile m8_hetero_test failed\n", isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-m8\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/m8_hetero_test type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/m8_hetero_inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/m8/m8_hetero_inspect.sh\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, bin_m8, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    printf("==> heterotest (%s): booting ModernBSD for M8 VPU->Mali->Display zero-copy, thermal QoS & unbind\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, nullptr, nullptr, nullptr, nullptr, nullptr, 3,
+                         &vm)) {
+        goto cleanup;
+    }
+
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "heterotest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "heterotest (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/m8_hetero_inspect.sh; printf 'M8_SCRIPT_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M8_SCRIPT_DONE", mark, 90) ||
+        strstr(vm.log + mark, "=== M8_HETERO_OK ===") == nullptr) {
+        fprintf(stderr, "heterotest (%s): m8_hetero_inspect.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30) ||
+        strstr(vm.log + mark, "power: system shutdown quiesced") == nullptr) {
+        fprintf(stderr, "heterotest (%s): clean shutdown island quiesce check FAILED\n",
+                isa_name(isa));
+        goto cleanup;
+    }
+
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- heterotest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (!ok) {
+        return 1;
+    }
+    printf("heterotest (%s): PASSED (DRM/virtio_gpu/sky1_dpu/panthor/VPU/NPU, zero-copy dma-buf+sync_file+SCM_RIGHTS+kqueue, thermal QoS, mid-stream unbind)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_heterotest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> heterotest: building & running 50,000 libFuzzer inputs on fuzz_m8 (EDID + KMS + media + ww_mutex + comp_agg)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include tests/fuzz_m8.c "
+               "lib/src/accel.c -o build/host/fuzz_m8 && "
+               "./build/host/fuzz_m8 -runs=50000 -max_len=256 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_m8 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("heterotest: fuzz_m8 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (heterotest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (heterotest_one_isa(isa) != 0) {
             return 1;
         }
     }

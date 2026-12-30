@@ -6,6 +6,7 @@
  * lib/elf (ELF64 + #! shebang), and lib/signals (FreeBSD signal state machine).
  */
 
+#include <lib/accel.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
 #include <lib/elf.h>
@@ -1083,6 +1084,134 @@ static void test_power(void) {
           "thermal critical trip latched");
 }
 
+static void test_accel(void) {
+    /* 1. Pixel format FourCC & overflow-safe surface math. */
+    uint64_t bytes = 0ULL;
+    check(mb_is_ok(mb_format_validate_surface(MB_FMT_XRGB8888, 1920U, 1080U, 0U, &bytes)) &&
+              bytes == 1920ULL * 1080ULL * 4ULL,
+          "XRGB8888 1080p size");
+    check(mb_is_ok(mb_format_validate_surface(MB_FMT_NV12, 1920U, 1080U, 0U, &bytes)) &&
+              bytes == 1920ULL * 1080ULL * 3ULL / 2ULL,
+          "NV12 1080p size");
+    check(mb_is_err(mb_format_validate_surface(MB_FMT_NV12, 1921U, 1080U, 0U, &bytes)),
+          "NV12 rejects odd width");
+
+    /* 2. EDID 1.3/1.4 parser + checksum + DP link calculator. */
+    uint8_t edid[128] = {};
+    static const uint8_t hdr[8] = { 0x00U, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0x00U };
+    memcpy(edid, hdr, 8U);
+    /* Mfg "MBD" -> M=13(01101), B=2(00010), D=4(00100) => 0x3444 */
+    edid[8] = 0x34U;
+    edid[9] = 0x44U;
+    edid[10] = 0x34U;
+    edid[11] = 0x12U;
+    edid[18] = 1U;
+    edid[19] = 4U;
+    /* DTD #0: 1920x1080 @ 60Hz (pclk=14850 * 10kHz, htotal=2200, vtotal=1125) */
+    edid[54] = (uint8_t)(14850U & 0xffU);
+    edid[55] = (uint8_t)(14850U >> 8);
+    edid[56] = (uint8_t)(1920U & 0xffU);
+    edid[57] = (uint8_t)(280U & 0xffU);
+    edid[58] = (uint8_t)(((1920U >> 8) << 4) | (280U >> 8));
+    edid[59] = (uint8_t)(1080U & 0xffU);
+    edid[60] = (uint8_t)(45U & 0xffU);
+    edid[61] = (uint8_t)(((1080U >> 8) << 4) | (45U >> 8));
+    uint8_t sum = 0U;
+    for (size_t i = 0U; i < 127U; i++) {
+        sum = (uint8_t)(sum + edid[i]);
+    }
+    edid[127] = (uint8_t)(0U - sum);
+    mb_edid_info_t ei = {};
+    check(mb_is_ok(mb_edid_parse(edid, sizeof(edid), &ei)) && ei.width == 1920U &&
+              ei.height == 1080U && ei.refresh_mhz == 60000U && strcmp(ei.mfg, "MBD") == 0,
+          "EDID 1.4 1080p60 parse");
+    edid[127] ^= 1U;
+    check(mb_edid_parse(edid, sizeof(edid), &ei).code == MB_EIO.code, "EDID bad checksum rejected");
+
+    mb_dp_link_cfg_t dp = {};
+    check(mb_is_ok(mb_dp_calc_link(148500U, 24U, 4U, 8100U, &dp)) && dp.lanes >= 1U &&
+              dp.capacity_kbps >= dp.required_kbps,
+          "DP link math 1080p60");
+
+    /* 3. KMS atomic validator. */
+    mb_kms_atomic_req_t req = {};
+    req.crtc_count = 1U;
+    req.plane_count = 1U;
+    req.crtcs[0] = (mb_kms_crtc_req_t){
+        .crtc_id = 31U, .active = true, .mode_w = 1920U, .mode_h = 1080U, .refresh_mhz = 60000U
+    };
+    req.planes[0] = (mb_kms_plane_req_t){
+        .plane_id = 61U,
+        .crtc_id = 31U,
+        .fb_id = 100U,
+        .type = MB_DRM_PLANE_PRIMARY,
+        .fourcc = MB_FMT_XRGB8888,
+        .fb_w = 1920U,
+        .fb_h = 1080U,
+        .fb_pitch = 1920U * 4U,
+        .fb_buf_bytes = 1920ULL * 1080ULL * 4ULL,
+        .src_w = 1920U,
+        .src_h = 1080U,
+        .crtc_w = 1920U,
+        .crtc_h = 1080U,
+    };
+    check(mb_is_ok(mb_kms_atomic_check(&req)), "KMS atomic valid commit");
+    req.planes[0].fb_buf_bytes = 4096ULL;
+    check(mb_is_err(mb_kms_atomic_check(&req)), "KMS atomic undersized buffer rejected");
+
+    /* 4. Fence completer single-use & abandon auto-fail. */
+    mb_fence_core_t f1 = {};
+    mb_fence_completer_core_t c1 = {};
+    mb_fence_core_init(&f1, 1U, 1ULL, &c1);
+    check(mb_fence_core_signal(&c1, 1234ULL) && !mb_fence_core_signal(&c1, 5678ULL) &&
+              mb_fence_core_state(&f1) == MB_FENCE_SIGNALLED,
+          "fence signal single-use");
+    mb_fence_core_t f2 = {};
+    mb_fence_completer_core_t c2 = {};
+    mb_fence_core_init(&f2, 1U, 2ULL, &c2);
+    mb_fence_completer_core_drop(&c2, 9999ULL);
+    check(mb_fence_core_state(&f2) == MB_FENCE_FAILED &&
+              mb_fence_core_error(&f2).code == MB_ECANCELED.code,
+          "abandoned fence completer auto-fails");
+
+    /* 5. Wound/Wait multi-buffer lock ticket ordering. */
+    mb_ww_lock_core_t lA, lB;
+    mb_ww_lock_core_init(&lA);
+    mb_ww_lock_core_init(&lB);
+    mb_ww_ctx_t old_ctx, young_ctx;
+    mb_ww_ctx_init(&old_ctx, 10ULL, 1U);
+    mb_ww_ctx_init(&young_ctx, 20ULL, 2U);
+    check(mb_is_ok(mb_ww_lock_core_try(&lA, &old_ctx)), "ww old acquires A");
+    check(mb_is_ok(mb_ww_lock_core_try(&lB, &young_ctx)), "ww young acquires B");
+    check(mb_ww_lock_core_try(&lB, &old_ctx).code == MB_EBUSY.code, "ww old waits on younger B");
+    check(mb_ww_lock_core_try(&lA, &young_ctx).code == MB_EDEADLK.code,
+          "ww young wounded by older A");
+    mb_ww_lock_core_unlock(&lB, &young_ctx);
+    check(mb_is_ok(mb_ww_lock_core_try(&lB, &old_ctx)), "ww old acquires B after young unwinds");
+
+    /* 6. Sky1 display component aggregator & heterogeneous QoS degradation. */
+    mb_comp_agg_t agg;
+    mb_comp_agg_init(&agg);
+    uint8_t i0 = 0U, i1 = 0U, i2 = 0U;
+    check(mb_is_ok(mb_comp_agg_require(&agg, "dpu", &i0)) &&
+              mb_is_ok(mb_comp_agg_require(&agg, "dptx", &i1)) &&
+              mb_is_ok(mb_comp_agg_require(&agg, "panel", &i2)),
+          "comp_agg require 3");
+    check(!mb_comp_agg_attach(&agg, i0) && !mb_comp_agg_attach(&agg, i1) &&
+              mb_comp_agg_attach(&agg, i2) && mb_comp_agg_is_bound(&agg),
+          "comp_agg binds when all 3 ready");
+    check(mb_comp_agg_begin_detach(&agg, i1) && !mb_comp_agg_is_bound(&agg),
+          "comp_agg tears down on single member detach");
+    mb_comp_agg_finish_detach(&agg);
+
+    mb_hetero_qos_t q_nom = {}, q_deg = {};
+    mb_hetero_eval_qos(15000U, 15000U, 48000, false, &q_nom);
+    mb_hetero_eval_qos(5000U, 15000U, 83000, false, &q_deg);
+    check(q_nom.tier == MB_QOS_NOMINAL && q_nom.fps_cap == 60U &&
+              q_deg.tier == MB_QOS_DEGRADED && q_deg.fps_cap == 24U,
+          "hetero thermal QoS graceful degradation");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -1098,6 +1227,7 @@ int main(void) {
     test_aml();
     test_sched();
     test_power();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power passed\n");
+    test_accel();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel passed\n");
     return 0;
 }

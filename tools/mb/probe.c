@@ -22,6 +22,7 @@ int cmd_probe(void) {
     static const char *const k_neg_probes[] = {
         "tests/probes/probe_neg_lock_missing.c",
         "tests/probes/probe_neg_sleep_in_irq.c",
+        "tests/probes/probe_neg_sleep_in_fence.c",
         "tests/probes/probe_neg_power_missing.c",
         "tests/probes/probe_neg_ro_write.c",
         "tests/probes/probe_neg_switch_missing.c",

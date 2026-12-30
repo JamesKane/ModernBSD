@@ -159,6 +159,16 @@ typedef struct MB_CAPABILITY("fence_signal_context") {
     uint8_t _opaque;
 } mb_fence_signal_ctx_t;
 
+static inline void mb_fence_signal_enter(mb_fence_signal_ctx_t *MB_NONNULL fctx)
+    MB_ACQUIRE(fctx) MB_NO_THREAD_SAFETY_ANALYSIS {
+    (void)fctx;
+}
+
+static inline void mb_fence_signal_leave(mb_fence_signal_ctx_t *MB_NONNULL fctx)
+    MB_RELEASE(fctx) MB_NO_THREAD_SAFETY_ANALYSIS {
+    (void)fctx;
+}
+
 /*
  * Power-gated register window handle (docs/design/04-power.md, 08-drivers.md).
  * Register accessors require this capability, proving the island is powered.

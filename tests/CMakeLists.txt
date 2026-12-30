@@ -123,6 +123,7 @@ add_executable(test_models
   "${PROJECT_SOURCE_DIR}/lib/src/lease.c"
   "${PROJECT_SOURCE_DIR}/lib/src/epoch.c"
   "${PROJECT_SOURCE_DIR}/lib/src/power.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/accel.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
@@ -160,6 +161,7 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/aml.c"
   "${PROJECT_SOURCE_DIR}/lib/src/sched.c"
   "${PROJECT_SOURCE_DIR}/lib/src/power.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/accel.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE

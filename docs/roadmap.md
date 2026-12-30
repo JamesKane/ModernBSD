@@ -2,7 +2,7 @@
 
 *Draft of 2026-12-30.* What is built, in what order, and which low-level designs (LLDs) are written just-in-time before coding. This is the single source of truth for milestone state.
 
-**Now: M8 (Heterogeneous proof) / Track G. M7 (Power proof) completed on 2026-12-30: `lib/power` and L3 `core/power/` implement ordered power islands with shared step refcounting, break-even idle timers, exact step-`k` reverse rollback to `MB_ISLAND_FAILED`, `reboot(2)` shutdown quiescing, and Sky1 SCMI v2.0 firmware peer (`drivers/src/platform_bus.c`); unified integer-PID multi-engine thermal budgeting splits power across CPU perf/eff, GPU, NPU, and VPU strictly satisfying `allocated_mw <= group_budget_mw` with adaptive sensor polling, fan hysteresis, sensor-fault fail-safe, latched critical emergency trip, and immediate scheduler thermal capacity ceilings (`mb_sched_set_thermal_ceiling`); and CPU idle states (C1/C2/C3), P-state scaling, real `kern.cp_time`/`kern.cp_times`, `/dev/acpi` (`ACPIIO_*`), `dev.cpu.N.*`, and `hw.mb.power.*` drive unmodified stock FreeBSD `powerd(8)`. Zero raw-boundary lines remain in `lib/`, `core/power/`, `machine/`, `drivers/`, `services/`, and `contract/syscall/`. Across `amd64`, `arm64`, and `riscv64`, `./mb powertest` passes 50,000 `libFuzzer` runs on `fuzz_m7` and full in-guest island/rollback/thermal/emergency/`powerd(8)`/quiesce checks; `check/` verifies 24 kernel concurrency models (27/27 planted bugs caught); `./mb bench --enforce` passes 21/21 Charter D12 metrics against stock FreeBSD GENERIC (recorded with full methodological disclosure in [`docs/benchmarks/m7-d12.md`](benchmarks/m7-d12.md)); and full regressions (`./mb test`, `./mb boot`, `./mb disktest`, `./mb multiuser`, `./mb nettest`, `./mb metaltest`, `./mb metalimg`) pass across all 3 ISAs (documented in [`docs/bringup/m7-power-proof.md`](bringup/m7-power-proof.md)).**
+**Now: M9 (RISC-V metal). M8 (Heterogeneous proof) + Track G1–G4 completed on 2026-12-30: Charter D14 settled (native C23 DRM core and GPU/display/media drivers, zero LinuxKPI, zero `drm-kmod`, zero raw-boundary escapes); `lib/accel` provides overflow-checked FourCC surface math, EDID 1.3/1.4 parsing, DP link calculation, pure KMS atomic validation, affine fence completers, wound/wait multi-buffer locks, display component aggregation, and integer thermal QoS pacing; L3 `core/exec/fence.c` and `core/mem/buffer.c` implement compile-time non-sleeping `mb_fence_signal_ctx_t` fences (enforced by `probe_neg_sleep_in_fence.c`), `mb_ww_mutex_t`, and unified zero-copy `mb_buffer_t`; L5 `services/accel/accel_svc.c` + `services/vfs/` provide native DRM (`/dev/dri/cardN`, `/dev/dri/renderDN`), first-class `MB_FILE_DMABUF` and `MB_FILE_SYNC_FILE` descriptors (`mmap`, `SCM_RIGHTS`, `kqueue` `EVFILT_READ`, `SYNC_IOC_MERGE`), and `/dev/media/vpu0` + `/dev/accel/npu0`; and L4 zero-raw drivers implement UEFI GOP `simpledrm` hand-over (`drivers/src/fwfb.c`), PCI `virtio_gpu` 2D+Venus (`drivers/src/virtio_gpu.c`), Sky1 5-component Display Chain (`drivers/src/sky1_display.c`), Arm Mali-G720 CSF `panthor` (`drivers/src/panthor.c`), and Sky1 Linlon VPU + Zhouyi NPU (`drivers/src/sky1_media.c`) under one unified `soc-package` thermal budget. Across `amd64`, `arm64`, and `riscv64`, `./mb heterotest` passes 50,000 `fuzz_m8` runs and full in-guest zero-copy VPU → Mali GPU → Display DPU + NPU pipeline (`cpu_copy_bytes == 0`), graceful thermal QoS degradation (`allocated_mw <= budget_mw`), idle island power-down, and live open-FD mid-stream single-engine unbind (`ENXIO`, `ledger_rem == 0`, 0 leaked buffers/fences); `check/` verifies 28 kernel concurrency models (31/31 planted bugs caught); and all regressions (`./mb test`, `./mb boot`, `./mb powertest`, `./mb bench --enforce`, `./mb disktest`, `./mb multiuser`, `./mb nettest`, `./mb metaltest`, `./mb metalimg`) pass across all 3 ISAs (documented in [`docs/bringup/m8-heterogeneous-proof.md`](bringup/m8-heterogeneous-proof.md)).**
 
 ## How to read this
 
@@ -75,12 +75,11 @@ flowchart LR
 
 ## Decisions due
 
-D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D13 (including D12 performance bar), and D16 (out of scope) are settled. Remaining proposals:
+D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D12 performance bar and D14 native C23 DRM/GPU drivers), and D16 (out of scope) are settled. Remaining proposals:
 
 | Before | Settle | Reason |
 |---|---|---|
 | Z1 starts | D6 second half (ZFS approach) | Decided after Z0 format/cost study |
-| G1 starts | D14 (native DRM & GPU drivers) | Shapes L5 accel and L4 graphics |
 | G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
 
 ## M0: Foundations
@@ -202,14 +201,17 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D13 (including D
 
 ## M8: Heterogeneous proof
 
-**Goal.** Zero-copy multi-engine pipeline under one thermal budget (requires G4).
+**Goal.** Zero-copy multi-engine pipeline under one thermal budget (with Track G1–G4).
 
-| Work | LLD first? |
-|---|---|
-| Userspace interface for hardware video codecs and NPUs | ✎ **`media-interface`** (I) |
-| Sky1 video decoder + GPU + display zero-copy fence pipeline under one thermal group | — |
+| Work | LLD first? | Status |
+|---|---|---|
+| Track G1: Native DRM core + UEFI GOP firmware framebuffer (`simpledrm`) + `vt(4)` hand-over | ✎ [**`drm-core`**](lld/drm-core.md) (I) | **Done (2026-12-30)** |
+| Track G2: `mb_buffer_t`, `mb_fence_t`/`mb_fence_signal_ctx_t`, `mb_ww_mutex_t`, `dma-buf`, `sync_file`, syncobjs, PCI `virtio_gpu` (2D + Venus) | ✎ [**`drm-buffers`**](lld/drm-buffers.md) (I, C) | **Done (2026-12-30)** |
+| Track G3: Sky1 display chain aggregate (`sky1_dpu` + DP TX + USB-C PHY + panel + backlight) & seamless GOP hand-over | ✎ [**`display-chain`**](lld/display-chain.md) (I, C) | **Done (2026-12-30)** |
+| Track G4: Arm Mali-G720 CSF GPU driver (`panthor`) under `gpu-mali` island & unified thermal budget | ✎ [**`panthor`**](lld/panthor.md) (C, D) | **Done (2026-12-30)** |
+| Userspace interface for hardware video codecs (`/dev/media/vpu0`) and NPUs (`/dev/accel/npu0`) + Sky1 Linlon VPU & Zhouyi NPU zero-copy fence pipeline under one thermal group | ✎ [**`media-interface`**](lld/media-interface.md) (I) | **Done (2026-12-30)** |
 
-**Exit test.** Video decode → GPU composite → display on Sky1 with zero CPU copy; graceful degradation under reduced thermal limit; clean mid-stream unbind of any single engine.
+**Exit test.** *Passed on 2026-12-30:* `./mb check` (zero raw-boundary violations), `./mb test` (`abi --check`, 4 positive × 3 ISAs + 9 negative compiler probes including `probe_neg_sleep_in_fence.c`, 8/8 host ASan/UBSan suites including `lib/accel`, and 28 `check/` models catching 31/31 planted bugs), `./mb build` (3 ISAs, 0 warnings), `./mb heterotest` across `amd64`, `arm64`, and `riscv64` (50,000 `fuzz_m8` runs; live `virtio_gpu`, `sky1_dpu`, `panthor`, `sky1-linlon-vpu`, `sky1-zhouyi-npu`; `PRIME` `dma-buf` + `sync_file` + `mmap` + `SCM_RIGHTS` + `kqueue` `EVFILT_READ` + `SYNC_IOC_MERGE`; 12-frame zero-copy VPU → Mali GPU → Display DPU + NPU pipeline with `cpu_copy_bytes == 0`; graceful thermal degradation under tight 5000 mW / 83°C cap obeying `allocated_mw <= budget_mw`; idle break-even island power-down; live open-FD mid-stream single-engine unbind of `vpu`, `gpu`, `disp` returning `ENXIO` with `ledger_rem == 0` and 0 leaked buffers/fences), bring-up report in [`docs/bringup/m8-heterogeneous-proof.md`](bringup/m8-heterogeneous-proof.md), and full regressions passing across all 3 ISAs.
 
 ## M9–M11: RISC-V metal, remaining boards, development machine
 
@@ -227,11 +229,11 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D13 (including D
 - **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
 - **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on ModernBSD.
 
-### Track G: Graphics (G1–G2 after M5; G3 after M6; G4 after M7)
-- **G1:** Native DRM display core + UEFI firmware framebuffer + `vt(4)` hand-over — ✎ **`drm-core`** (I).
-- **G2:** Buffers, fences, syncobjs, `dma-buf`, `sync_file`, virtio-gpu (2D + 3D/Venus) — ✎ **`drm-buffers`** (I, C).
-- **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ **`display-chain`** (I, C).
-- **G4:** Mali-G720 (`panthor`) — ✎ **`panthor`** (C, D).
+### Track G: Graphics (G1–G4 done 2026-12-30; G5–G8 upcoming)
+- **G1:** Native DRM display core + UEFI firmware framebuffer + `vt(4)` hand-over — ✎ [**`drm-core`**](lld/drm-core.md) (I) — **Done (2026-12-30)**.
+- **G2:** Buffers, fences, syncobjs, `dma-buf`, `sync_file`, virtio-gpu (2D + 3D/Venus) — ✎ [**`drm-buffers`**](lld/drm-buffers.md) (I, C) — **Done (2026-12-30)**.
+- **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ [**`display-chain`**](lld/display-chain.md) (I, C) — **Done (2026-12-30)**.
+- **G4:** Mali-G720 (`panthor`) — ✎ [**`panthor`**](lld/panthor.md) (C, D) — **Done (2026-12-30)**.
 - **G5:** Radeon RDNA2 & Southern Islands — ✎ **`radeon`** (D).
 - **G6:** Adreno 690 (`msm`) & SC8280XP display — ✎ **`adreno`** (C).
 - **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).

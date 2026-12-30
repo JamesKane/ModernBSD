@@ -6,6 +6,8 @@
  */
 
 #include "syscall_priv.h"
+#include <core/accel.h>
+#include <services/accel.h>
 #include <services/ipc.h>
 
 static uint8_t freebsd_prot_to_vm(int prot) {
@@ -90,6 +92,13 @@ bool mb_sys_dispatch_mem(mb_proc_t *MB_NONNULL p, uint32_t num,
             if (f->kind == MB_FILE_SHM && f->shm != nullptr) {
                 obj = mb_shm_get_vmobj(f->shm);
                 mb_file_release(f);
+            } else if (f->kind == MB_FILE_DMABUF && f->dmabuf != nullptr) {
+                obj = mb_buffer_get_vmobj(f->dmabuf);
+                mb_file_release(f);
+            } else if (f->kind == MB_FILE_DRM && f->drm_client != nullptr) {
+                obj = mb_drm_client_mmap_vmobj(f->drm_client, offset);
+                mb_file_release(f);
+                offset = 0ULL; /* DRM dumb/GEM mmap offset identifies the BO */
             } else if (f->vnode != nullptr && f->vnode->ops->get_vmobj != nullptr) {
                 obj = f->vnode->ops->get_vmobj(f->vnode);
                 mb_file_release(f);

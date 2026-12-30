@@ -45,3 +45,8 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M6 | [`scheduler`](scheduler.md) | Accepted & implemented (2026-12-28) |
 | M7 | [`islands`](islands.md) | Accepted & implemented (2026-12-30) |
 | M7 | [`thermal-budget`](thermal-budget.md) | Accepted & implemented (2026-12-30) |
+| G1 | [`drm-core`](drm-core.md) | Accepted & implemented (2026-12-30) |
+| G2 | [`drm-buffers`](drm-buffers.md) | Accepted & implemented (2026-12-30) |
+| G3 | [`display-chain`](display-chain.md) | Accepted & implemented (2026-12-30) |
+| G4 | [`panthor`](panthor.md) | Accepted & implemented (2026-12-30) |
+| M8 | [`media-interface`](media-interface.md) | Accepted & implemented (2026-12-30) |

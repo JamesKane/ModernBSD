@@ -9,6 +9,7 @@
 
 #include <arch/platform.h>
 #include <core/mem.h>
+#include <drivers/accel.h>
 #include <drivers/rng.h>
 #include <drivers/usb.h>
 #include <mb/log.h>
@@ -38,6 +39,13 @@ enum devfs_kind : uint8_t {
     DEV_BPF = 16,
     DEV_UKBD = 17,
     DEV_ACPI = 18,
+    DEV_DRI_DIR = 19,
+    DEV_DRI_CARD = 20,
+    DEV_DRI_RENDER = 21,
+    DEV_MEDIA_DIR = 22,
+    DEV_MEDIA_VPU = 23,
+    DEV_ACCEL_DIR = 24,
+    DEV_ACCEL_NPU = 25,
 };
 
 typedef struct {
@@ -194,6 +202,71 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
     devfs_priv_t *dpr = (devfs_priv_t *)dir->priv;
     bool in_gpt_dir = (dpr != nullptr && dpr->kind == DEV_GPT_DIR);
     bool in_pts_dir = (dpr != nullptr && dpr->kind == DEV_PTS_DIR);
+    bool in_dri_dir = (dpr != nullptr && dpr->kind == DEV_DRI_DIR);
+    bool in_media_dir = (dpr != nullptr && dpr->kind == DEV_MEDIA_DIR);
+    bool in_accel_dir = (dpr != nullptr && dpr->kind == DEV_ACCEL_DIR);
+
+    if (in_dri_dir) {
+        if (strncmp(name, "card", 4U) == 0) {
+            uint32_t minor = 0U;
+            if (!parse_uint_name(name + 4, &minor) || mb_accel_drm_find_card(minor) == nullptr) {
+                return MB_ENOENT;
+            }
+            mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 600ULL + minor, DEV_DRI_CARD, 0U,
+                                            minor, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        if (strncmp(name, "renderD", 7U) == 0) {
+            uint32_t minor = 0U;
+            if (!parse_uint_name(name + 7, &minor) || mb_accel_drm_find_render(minor) == nullptr) {
+                return MB_ENOENT;
+            }
+            mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 600ULL + minor, DEV_DRI_RENDER, 0U,
+                                            minor, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        return MB_ENOENT;
+    }
+    if (in_media_dir) {
+        if (strncmp(name, "vpu", 3U) == 0) {
+            uint32_t unit = 0U;
+            if (!parse_uint_name(name + 3, &unit) || mb_accel_media_get(unit) == nullptr) {
+                return MB_ENOENT;
+            }
+            mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 800ULL + unit, DEV_MEDIA_VPU, 0U,
+                                            unit, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        return MB_ENOENT;
+    }
+    if (in_accel_dir) {
+        if (strncmp(name, "npu", 3U) == 0) {
+            uint32_t unit = 0U;
+            if (!parse_uint_name(name + 3, &unit) || mb_accel_npu_get(unit) == nullptr) {
+                return MB_ENOENT;
+            }
+            mb_vnode_t *vp = make_dev_vnode(dir, name, MB_VCHR, 850ULL + unit, DEV_ACCEL_NPU, 0U,
+                                            unit, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        return MB_ENOENT;
+    }
 
     if (in_pts_dir) {
         uint32_t unit = 0U;
@@ -227,6 +300,33 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
         if (strcmp(name, "pts") == 0) {
             mb_vnode_t *vp =
                 make_dev_vnode(dir, "pts", MB_VDIR, 51ULL, DEV_PTS_DIR, 0U, 0U, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        if (strcmp(name, "dri") == 0) {
+            mb_vnode_t *vp =
+                make_dev_vnode(dir, "dri", MB_VDIR, 52ULL, DEV_DRI_DIR, 0U, 0U, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        if (strcmp(name, "media") == 0) {
+            mb_vnode_t *vp = make_dev_vnode(dir, "media", MB_VDIR, 53ULL, DEV_MEDIA_DIR, 0U, 0U,
+                                            nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            *out = vp;
+            return MB_OK;
+        }
+        if (strcmp(name, "accel") == 0) {
+            mb_vnode_t *vp = make_dev_vnode(dir, "accel", MB_VDIR, 54ULL, DEV_ACCEL_DIR, 0U, 0U,
+                                            nullptr, nullptr);
             if (vp == nullptr) {
                 return MB_ENOMEM;
             }
@@ -432,6 +532,11 @@ static mb_errno_t devfs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNUL
         out->mode = 0620U;
         out->nlink = 1ULL;
         out->rdev = vp->ino;
+    } else if (pr->kind == DEV_DRI_CARD || pr->kind == DEV_DRI_RENDER ||
+               pr->kind == DEV_MEDIA_VPU || pr->kind == DEV_ACCEL_NPU) {
+        out->mode = 0660U;
+        out->nlink = 1ULL;
+        out->rdev = vp->ino;
     } else if (pr->static_idx < MB_ARRAY_LEN(g_devfs_entries)) {
         out->mode = g_devfs_entries[pr->static_idx].mode;
         out->nlink = 1ULL;
@@ -464,7 +569,76 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
     devfs_priv_t *dpr = (devfs_priv_t *)dir->priv;
     bool in_gpt_dir = (dpr != nullptr && dpr->kind == DEV_GPT_DIR);
     bool in_pts_dir = (dpr != nullptr && dpr->kind == DEV_PTS_DIR);
+    bool in_dri_dir = (dpr != nullptr && dpr->kind == DEV_DRI_DIR);
+    bool in_media_dir = (dpr != nullptr && dpr->kind == DEV_MEDIA_DIR);
+    bool in_accel_dir = (dpr != nullptr && dpr->kind == DEV_ACCEL_DIR);
     uint64_t pos = index - 2ULL;
+
+    if (in_dri_dir) {
+        uint64_t seen = 0ULL;
+        size_t nd = mb_accel_drm_count();
+        for (size_t i = 0U; i < nd; i++) {
+            mb_drm_dev_t *d = mb_accel_drm_get(i);
+            if (d == nullptr) {
+                continue;
+            }
+            if (d->has_card) {
+                if (seen == pos) {
+                    out->ino = 600ULL + d->card_minor;
+                    out->vtype = MB_VCHR;
+                    mb_snprintf(out->name, sizeof(out->name), "card%u", (unsigned int)d->card_minor);
+                    return MB_OK;
+                }
+                seen++;
+            }
+            if (d->has_render) {
+                if (seen == pos) {
+                    out->ino = 600ULL + d->render_minor;
+                    out->vtype = MB_VCHR;
+                    mb_snprintf(out->name, sizeof(out->name), "renderD%u",
+                                (unsigned int)d->render_minor);
+                    return MB_OK;
+                }
+                seen++;
+            }
+        }
+        *out_eof = true;
+        return MB_OK;
+    }
+    if (in_media_dir) {
+        uint64_t seen = 0ULL;
+        for (uint32_t u = 0U; u < 4U; u++) {
+            if (mb_accel_media_get(u) == nullptr) {
+                continue;
+            }
+            if (seen == pos) {
+                out->ino = 800ULL + u;
+                out->vtype = MB_VCHR;
+                mb_snprintf(out->name, sizeof(out->name), "vpu%u", (unsigned int)u);
+                return MB_OK;
+            }
+            seen++;
+        }
+        *out_eof = true;
+        return MB_OK;
+    }
+    if (in_accel_dir) {
+        uint64_t seen = 0ULL;
+        for (uint32_t u = 0U; u < 4U; u++) {
+            if (mb_accel_npu_get(u) == nullptr) {
+                continue;
+            }
+            if (seen == pos) {
+                out->ino = 850ULL + u;
+                out->vtype = MB_VCHR;
+                mb_snprintf(out->name, sizeof(out->name), "npu%u", (unsigned int)u);
+                return MB_OK;
+            }
+            seen++;
+        }
+        *out_eof = true;
+        return MB_OK;
+    }
 
     if (in_pts_dir) {
         uint64_t seen = 0ULL;
@@ -497,7 +671,25 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
             memcpy(out->name, "pts", 4U);
             return MB_OK;
         }
-        pos -= 2ULL;
+        if (pos == 2ULL) {
+            out->ino = 52ULL;
+            out->vtype = MB_VDIR;
+            memcpy(out->name, "dri", 4U);
+            return MB_OK;
+        }
+        if (pos == 3ULL) {
+            out->ino = 53ULL;
+            out->vtype = MB_VDIR;
+            memcpy(out->name, "media", 6U);
+            return MB_OK;
+        }
+        if (pos == 4ULL) {
+            out->ino = 54ULL;
+            out->vtype = MB_VDIR;
+            memcpy(out->name, "accel", 6U);
+            return MB_OK;
+        }
+        pos -= 5ULL;
         if (pos < MB_ARRAY_LEN(g_devfs_entries)) {
             out->ino = g_devfs_entries[pos].ino;
             out->vtype = MB_VCHR;
@@ -571,6 +763,35 @@ static bool devfs_is_bpf(mb_vnode_t *MB_NONNULL vp) {
     return pr->kind == DEV_BPF;
 }
 
+static bool devfs_get_accel_dev(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
+                                uint32_t *MB_NONNULL out_minor) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    if (pr->kind == DEV_DRI_CARD) {
+        *out_kind = 1U;
+        *out_minor = pr->unit;
+        return true;
+    }
+    if (pr->kind == DEV_DRI_RENDER) {
+        *out_kind = 2U;
+        *out_minor = pr->unit;
+        return true;
+    }
+    if (pr->kind == DEV_MEDIA_VPU) {
+        *out_kind = 3U;
+        *out_minor = pr->unit;
+        return true;
+    }
+    if (pr->kind == DEV_ACCEL_NPU) {
+        *out_kind = 4U;
+        *out_minor = pr->unit;
+        return true;
+    }
+    return false;
+}
+
 static void devfs_reclaim(mb_vnode_t *MB_NONNULL vp) {
     if (vp->parent != nullptr && vp->parent != vp) {
         mb_vnode_release(vp->parent);
@@ -595,6 +816,7 @@ static const mb_vops_t g_devfs_vops = {
     .readdir = devfs_readdir,
     .get_tty = devfs_get_tty,
     .is_bpf = devfs_is_bpf,
+    .get_accel_dev = devfs_get_accel_dev,
     .poll = devfs_poll,
     .reclaim = devfs_reclaim,
 };
