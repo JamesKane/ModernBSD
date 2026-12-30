@@ -424,7 +424,12 @@ mb_errno_t mb_file_read(mb_file_t *MB_NONNULL f, void *MB_NONNULL buf, size_t le
     }
 
     size_t got = 0U;
-    mb_errno_t err = f->vnode->ops->read(f->vnode, pos, buf, len, &got, ctx);
+    mb_lease_t *vml = nullptr;
+    mb_errno_t err = mb_vnode_enter_lease(f->vnode, &vml);
+    if (mb_is_ok(err)) {
+        err = f->vnode->ops->read(f->vnode, pos, buf, len, &got, ctx);
+        mb_vnode_leave_lease(vml);
+    }
     if (!mb_is_err(err) && !use_offset) {
         mb_spin_lock(&f->lock);
         f->offset = pos + got;
@@ -499,7 +504,12 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
     }
 
     size_t wrote = 0U;
-    mb_errno_t err = f->vnode->ops->write(f->vnode, pos, buf, len, &wrote, ctx);
+    mb_lease_t *vml = nullptr;
+    mb_errno_t err = mb_vnode_enter_lease(f->vnode, &vml);
+    if (mb_is_ok(err)) {
+        err = f->vnode->ops->write(f->vnode, pos, buf, len, &wrote, ctx);
+        mb_vnode_leave_lease(vml);
+    }
     if (!mb_is_err(err)) {
         if (!use_offset) {
             mb_spin_lock(&f->lock);
@@ -626,7 +636,14 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
         return MB_OK;
     }
     if (f->vnode != nullptr && f->vnode->ops->getattr != nullptr) {
-        return f->vnode->ops->getattr(f->vnode, out);
+        mb_lease_t *vml = nullptr;
+        mb_errno_t err = mb_vnode_enter_lease(f->vnode, &vml);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        err = f->vnode->ops->getattr(f->vnode, out);
+        mb_vnode_leave_lease(vml);
+        return err;
     }
     if (f->kind == MB_FILE_TTY) {
         out->vtype = MB_VCHR;

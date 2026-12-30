@@ -3,7 +3,7 @@
 # Zero-ceiling directories: machine/, drivers/, services/, non-ABI contract/.
 arch/src/arch_stub.c	20
 arch/src/boot_info.c	2
-arch/src/mmu_ops.c	19
+arch/src/mmu_ops.c	27
 arch/src/percpu.c	10
 arch/src/platform_hw.c	50
 arch/src/trap.c	1

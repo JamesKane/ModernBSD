@@ -18,6 +18,7 @@
 #include <core/debug.h>
 #include <core/exec.h>
 #include <core/iommu.h>
+#include <core/kld.h>
 #include <core/lease.h>
 #include <core/mem.h>
 #include <core/power.h>
@@ -36,6 +37,7 @@
 #include <services/fs.h>
 #include <services/geom.h>
 #include <services/input.h>
+#include <services/kld.h>
 #include <services/net.h>
 #include <services/netstack.h>
 #include <services/proc.h>
@@ -739,6 +741,7 @@ static void run_m3_unbind_test(void) {
 static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_NULLABLE root_from) {
     mb_tty_init();
     mb_devctl_init();
+    mb_kld_service_init();
     mb_input_service_init();
     mb_sound_service_init();
     mb_net_init();
@@ -862,6 +865,9 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     if (tmp_vp != nullptr) {
         mb_vnode_release(tmp_vp);
     }
+
+    /* Link any native C23 .ko modules preloaded by stock loader.efi (/boot/loader.conf). */
+    mb_kld_attach_preloaded(info, &can_sleep);
 
     const char *init_path = arch_boot_kenv_find(info, "init_path");
     if (init_path == nullptr || init_path[0] == '\0') {

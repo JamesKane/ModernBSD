@@ -244,11 +244,11 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 - **H2:** USB HID (keyboards, mice, touchpads/tablets, game controllers under xHCI) — **Done (2026-12-30)**.
 - **H3:** `/dev/dsp`, `/dev/mixer`, `/dev/sndstat` + integer vchan mixer (`virtio-sound`, Intel HD Audio `hdac`, USB Audio Class `uaudio`) — ✎ [**`sound`**](lld/sound.md) (I, C, P) — **Done (2026-12-30)** (verified via `./mb avtest` on `amd64`, `arm64`, `riscv64`; report in [`docs/bringup/track-h-input-sound.md`](bringup/track-h-input-sound.md)).
 
-### Track K: Native C23 modules (after M4)
-- **K1:** Kernel ELF64 linker (`mb_module_desc_t`, build interface hash, lease-based unload, `kldload`/`kldunload`/preloader) — ✎ **`module-linking`** (I, C). Exit test: load and unload a native C23 driver and filesystem under load.
+### Track K: Native C23 modules (Done 2026-12-30)
+- **K1:** Kernel ELF64 `ET_DYN` linker (`mb_module_desc_t`, build-time 64-bit `MB_MODULE_ABI_HASH`, strict W^X + 3-ISA I-cache sync, curated `.mb_ksymtab`, lease-based unload, `kldload`/`kldunload`/`kldstat`/`kldsym`/stock `loader.efi` preloader, dynamic PCI/cdev/VFS registries, `mb_c_kmodule()` CMake helper) — ✎ [**`module-linking`**](lld/module-linking.md) (I, C) — **Done (2026-12-30)** (verified via `./mb modtest` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_k` runs, `loader.efi` preload, ABI hash `ENOEXEC` rejection, cross-module symbol resolution & `EBUSY` dep protection, and 4-thread live load/unload of native C23 driver and `mbfs` filesystem with `ledger_rem == 0`; report in [`docs/bringup/track-k-modules.md`](bringup/track-k-modules.md)).
 
 ### Track Z: ZFS
-- **Z0:** Decision study for charter D6 (feature flags, `/dev/zfs` ioctls, permissive/clean-room sources vs OpenZFS `ckpi` cost).
+- **Z0:** Decision study for charter D6 (feature flags, `/dev/zfs` ioctls, permissive/clean-room sources vs OpenZFS `ckpi` cost) — proposal: [**`ZFS-Lite`**](roadmap/ZFS-Lite.md).
 - **Z1:** Read-only ZFS import verified by checksums against stock pools — ✎ **`zfs-read`** (P).
 - **Z2:** Read-write ZFS scrubbing clean on stock after random power cuts — ✎ **`zfs-write`** (C, D).
 - **Z3:** Unmodified root-on-ZFS boot with `zfs`, `zpool`, `bectl`.

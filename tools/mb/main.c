@@ -90,6 +90,7 @@ static void print_help(void) {
            "  ./mb powertest [isa...]          Run M7 islands, thermal budget, rollback, powerd & fuzz_m7\n"
            "  ./mb heterotest [isa...]         Run M8 VPU->GPU->Display zero-copy, thermal QoS, unbind & fuzz_m8\n"
            "  ./mb avtest [isa...]             Run Track H /dev/input, USB HID, /dev/dsp+mixer (virtio/HDA/USB) & fuzz_h\n"
+           "  ./mb modtest [isa...]            Run Track K native C23 .ko ELF64 linker, loader.efi preload, driver+FS load/unload & fuzz_k\n"
            "  ./mb bench [--enforce] [isa...]  Run interleaved benchmarks vs stock FreeBSD (Charter D12)\n"
            "  ./mb metalimg [isa...]           Build flashable UEFI GPT images for bare metal\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
@@ -147,6 +148,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "avtest") == 0) {
         return cmd_avtest(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "modtest") == 0) {
+        return cmd_modtest(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "bench") == 0) {
         return cmd_bench(argc - 2, argv + 2);

@@ -3208,6 +3208,200 @@ static bool run_m30_sound_dma_unbind_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 31: Track K1 Kernel module unload lease drain + dep_refs protection
+ * ========================================================================= */
+
+static bool g_m31_bug_free_early = false;
+static bool g_m31_bug_ignore_deps = false;
+
+typedef struct {
+    uint32_t w_gate_open;
+    uint32_t w_gate_in;
+    uint32_t w_dep_refs;
+    uint32_t w_text_mapped;
+    uint32_t w_uaf;
+    uint32_t w_dep_uaf;
+} m31_kld_t;
+
+static void m31_init(chk_engine_t *eng, void *raw) {
+    m31_kld_t *s = (m31_kld_t *)raw;
+    s->w_gate_open = chk_word_alloc(eng, 1ULL);
+    s->w_gate_in = chk_word_alloc(eng, 0ULL);
+    s->w_dep_refs = chk_word_alloc(eng, 1ULL);
+    s->w_text_mapped = chk_word_alloc(eng, 1ULL);
+    s->w_uaf = chk_word_alloc(eng, 0ULL);
+    s->w_dep_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m31_cdev_io(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m31_kld_t *s = (m31_kld_t *)raw;
+    chk_word_store(eng, s->w_gate_in, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, s->w_gate_open, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_store(eng, s->w_gate_in, 0ULL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+        return;
+    }
+    chk_yield(eng);
+    if (chk_word_load(eng, s->w_text_mapped, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_store(eng, s->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, s->w_gate_in, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m31_dep_caller(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m31_kld_t *s = (m31_kld_t *)raw;
+    if (chk_word_load(eng, s->w_text_mapped, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_store(eng, s->w_dep_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, s->w_dep_refs, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m31_unloader(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m31_kld_t *s = (m31_kld_t *)raw;
+    while (!g_m31_bug_ignore_deps && chk_word_load(eng, s->w_dep_refs, CHK_MO_SEQ_CST) > 0ULL) {
+        chk_block(eng);
+    }
+    chk_word_store(eng, s->w_gate_open, 0ULL, CHK_MO_SEQ_CST);
+    if (!g_m31_bug_free_early) {
+        while (chk_word_load(eng, s->w_gate_in, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, s->w_text_mapped, 0ULL, CHK_MO_SEQ_CST);
+}
+
+static void m31_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m31_kld_t *s = (m31_kld_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, s->w_uaf) == 0ULL,
+               "kld .ko text unmapped while cdev I/O was still inside gate");
+    CHK_ASSERT(eng, chk_word_peek(eng, s->w_dep_uaf) == 0ULL,
+               "kld .ko text unmapped while dependent module still held dep_refs");
+}
+
+static bool run_m31_kld_unload_model(bool bug_free_early, bool bug_ignore_deps) {
+    g_m31_bug_free_early = bug_free_early;
+    g_m31_bug_ignore_deps = bug_ignore_deps;
+    chk_actor_spec_t actors[3] = {
+        { .name = "cdev_io", .fn = m31_cdev_io, .cpu = 0U, .is_irq = false },
+        { .name = "dep_caller", .fn = m31_dep_caller, .cpu = 1U, .is_irq = false },
+        { .name = "kldunload", .fn = m31_unloader, .cpu = 2U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = (bug_free_early || bug_ignore_deps) ? "kld_unload_bug" : "kld_unload_clean",
+        .state_size = sizeof(m31_kld_t),
+        .init_fn = m31_init,
+        .invariant_fn = m31_inv,
+        .actors = actors,
+        .actor_count = 3U,
+        .max_preemptions = 4U,
+        .max_steps = 96U,
+        .max_runs = 4000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 32: Track K1 Loadable filesystem forced unload vs open-FD vnode I/O
+ * ========================================================================= */
+
+static bool g_m32_bug_no_revoke = false;
+
+typedef struct {
+    uint32_t w_gate_open;
+    uint32_t w_gate_in;
+    uint32_t w_has_lease;
+    uint32_t w_vops_live; /* 1 = .ko vops, 0 = g_dead_vops */
+    uint32_t w_text_mapped;
+    uint32_t w_uaf;
+} m32_kld_fs_t;
+
+static void m32_init(chk_engine_t *eng, void *raw) {
+    m32_kld_fs_t *s = (m32_kld_fs_t *)raw;
+    s->w_gate_open = chk_word_alloc(eng, 1ULL);
+    s->w_gate_in = chk_word_alloc(eng, 0ULL);
+    s->w_has_lease = chk_word_alloc(eng, 1ULL);
+    s->w_vops_live = chk_word_alloc(eng, 1ULL);
+    s->w_text_mapped = chk_word_alloc(eng, 1ULL);
+    s->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m32_fs_reader(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m32_kld_fs_t *s = (m32_kld_fs_t *)raw;
+    for (int iter = 0; iter < 2; iter++) {
+        if (chk_word_load(eng, s->w_has_lease, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, s->w_gate_in, 1ULL, CHK_MO_SEQ_CST);
+            if (chk_word_load(eng, s->w_gate_open, CHK_MO_SEQ_CST) != 0ULL) {
+                chk_yield(eng);
+                if (chk_word_load(eng, s->w_text_mapped, CHK_MO_SEQ_CST) == 0ULL) {
+                    chk_word_store(eng, s->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+                }
+            }
+            chk_word_store(eng, s->w_gate_in, 0ULL, CHK_MO_SEQ_CST);
+            chk_unblock_all(eng);
+        } else {
+            /* Lease detached: safe ONLY if vp->ops was swapped to g_dead_vops first! */
+            if (chk_word_load(eng, s->w_vops_live, CHK_MO_SEQ_CST) != 0ULL &&
+                chk_word_load(eng, s->w_text_mapped, CHK_MO_SEQ_CST) == 0ULL) {
+                chk_word_store(eng, s->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+            }
+        }
+        chk_yield(eng);
+    }
+}
+
+static void m32_fs_force_unload(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m32_kld_fs_t *s = (m32_kld_fs_t *)raw;
+    chk_word_store(eng, s->w_gate_open, 0ULL, CHK_MO_SEQ_CST);
+    while (chk_word_load(eng, s->w_gate_in, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_block(eng);
+    }
+    if (!g_m32_bug_no_revoke) {
+        chk_word_store(eng, s->w_vops_live, 0ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, s->w_has_lease, 0ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, s->w_text_mapped, 0ULL, CHK_MO_SEQ_CST);
+}
+
+static void m32_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m32_kld_fs_t *s = (m32_kld_fs_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, s->w_uaf) == 0ULL,
+               "open vnode called into unmapped filesystem .ko text");
+}
+
+static bool run_m32_kld_fs_unload_model(bool bug_no_revoke) {
+    g_m32_bug_no_revoke = bug_no_revoke;
+    chk_actor_spec_t actors[2] = {
+        { .name = "fs_reader", .fn = m32_fs_reader, .cpu = 0U, .is_irq = false },
+        { .name = "fs_force_unload", .fn = m32_fs_force_unload, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = bug_no_revoke ? "kld_fs_unload_bug" : "kld_fs_unload_clean",
+        .state_size = sizeof(m32_kld_fs_t),
+        .init_fn = m32_init,
+        .invariant_fn = m32_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 2000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -3332,6 +3526,15 @@ int main(void) {
     must(run_m30_sound_dma_unbind_model(false), "clean sound DMA unbind drain must pass");
     must(!run_m30_sound_dma_unbind_model(true), "planted bug: DMA free before writer drain must be caught");
 
-    printf("test_models: 30 kernel models passed, 33/33 planted bugs caught by check/\n");
+    /* 31. Track K1 Kernel module unload gate drain + dependent module refcount protection */
+    must(run_m31_kld_unload_model(false, false), "clean kld lease-based unload must pass");
+    must(!run_m31_kld_unload_model(true, false), "planted bug: kld text free before gate drain must be caught");
+    must(!run_m31_kld_unload_model(false, true), "planted bug: kld unload ignoring dep_refs must be caught");
+
+    /* 32. Track K1 Loadable filesystem forced unload vnode revocation vs concurrent read */
+    must(run_m32_kld_fs_unload_model(false), "clean kld fs forced unload must pass");
+    must(!run_m32_kld_fs_unload_model(true), "planted bug: fs text free without vop revocation must be caught");
+
+    printf("test_models: 32 kernel models passed, 36/36 planted bugs caught by check/\n");
     return 0;
 }

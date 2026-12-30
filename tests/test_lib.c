@@ -8,6 +8,7 @@
 
 #include <lib/accel.h>
 #include <lib/input.h>
+#include <lib/kld.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
@@ -1368,6 +1369,205 @@ static void test_sound(void) {
           "UAC descriptor parse");
 }
 
+static void wr16_le(uint8_t *p, uint16_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static void wr32_le(uint8_t *p, uint32_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static void wr64_le(uint8_t *p, uint64_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static bool test_kld_resolve_cb(void *MB_NULLABLE ctx, const char *MB_NONNULL name,
+                                uint64_t *MB_NONNULL out_addr) {
+    (void)ctx;
+    if (strcmp(name, "mb_logf") == 0) {
+        *out_addr = 0xffffffff80201234ULL;
+        return true;
+    }
+    return false;
+}
+
+static void build_synthetic_ko(uint8_t *buf, size_t cap, uint16_t mach, uint32_t rel_type,
+                               uint32_t sym_rel_type, const char *ext_sym, uint8_t ext_bind) {
+    memset(buf, 0, cap);
+    buf[0] = 0x7fU;
+    buf[1] = 'E';
+    buf[2] = 'L';
+    buf[3] = 'F';
+    buf[4] = 2U;
+    buf[5] = 1U;
+    buf[6] = 1U;
+    wr16_le(buf + 16U, 3U);
+    wr16_le(buf + 18U, mach);
+    wr32_le(buf + 20U, 1U);
+    wr64_le(buf + 32U, 64ULL);
+    wr16_le(buf + 54U, 56U);
+    wr16_le(buf + 56U, 4U);
+
+    uint8_t *ph = buf + 64U;
+    wr32_le(ph + 0U, 1U);
+    wr32_le(ph + 4U, 4U);
+    wr64_le(ph + 8U, 0ULL);
+    wr64_le(ph + 16U, 0ULL);
+    wr64_le(ph + 32U, 0x800ULL);
+    wr64_le(ph + 40U, 0x800ULL);
+
+    ph += 56U;
+    wr32_le(ph + 0U, 1U);
+    wr32_le(ph + 4U, 5U);
+    wr64_le(ph + 8U, 0x1000ULL);
+    wr64_le(ph + 16U, 0x1000ULL);
+    wr64_le(ph + 32U, 0x100ULL);
+    wr64_le(ph + 40U, 0x100ULL);
+
+    ph += 56U;
+    wr32_le(ph + 0U, 1U);
+    wr32_le(ph + 4U, 6U);
+    wr64_le(ph + 8U, 0x2000ULL);
+    wr64_le(ph + 16U, 0x2000ULL);
+    wr64_le(ph + 32U, 0x400ULL);
+    wr64_le(ph + 40U, 0x600ULL);
+
+    ph += 56U;
+    wr32_le(ph + 0U, 2U);
+    wr32_le(ph + 4U, 6U);
+    wr64_le(ph + 8U, 0x2100ULL);
+    wr64_le(ph + 16U, 0x2100ULL);
+    wr64_le(ph + 32U, 16ULL * 12ULL);
+    wr64_le(ph + 40U, 16ULL * 12ULL);
+
+    wr32_le(buf + 0x300U, 1U);
+    wr32_le(buf + 0x304U, 3U);
+
+    buf[0x340U] = '\0';
+    memcpy(buf + 0x341U, "mb_module_desc", 15U);
+    size_t ext_off = 1U + 15U;
+    memcpy(buf + 0x340U + ext_off, ext_sym, strlen(ext_sym) + 1U);
+
+    uint8_t *s1 = buf + 0x400U + 24U;
+    wr32_le(s1 + 0U, 1U);
+    s1[4U] = (1U << 4) | 1U;
+    wr16_le(s1 + 6U, 3U);
+    wr64_le(s1 + 8U, 0x2000ULL);
+    wr64_le(s1 + 16U, 64ULL);
+
+    uint8_t *s2 = buf + 0x400U + 48U;
+    wr32_le(s2 + 0U, (uint32_t)ext_off);
+    s2[4U] = (uint8_t)(((uint32_t)ext_bind << 4) | 2U);
+    wr16_le(s2 + 6U, 0U);
+
+    uint8_t *r0 = buf + 0x500U;
+    wr64_le(r0 + 0U, 0x2020ULL);
+    wr64_le(r0 + 8U, (uint64_t)rel_type);
+    wr64_le(r0 + 16U, 0x1010ULL);
+
+    uint8_t *r1 = buf + 0x540U;
+    wr64_le(r1 + 0U, 0x2028ULL);
+    wr64_le(r1 + 8U, (2ULL << 32) | (uint64_t)sym_rel_type);
+    wr64_le(r1 + 16U, 0ULL);
+
+    uint8_t *d = buf + 0x2100U;
+    const uint64_t dyn_kv[][2] = {
+        { 4ULL, 0x300ULL },  { 5ULL, 0x340ULL },  { 10ULL, 0x80ULL }, { 6ULL, 0x400ULL },
+        { 11ULL, 24ULL },    { 7ULL, 0x500ULL },  { 8ULL, 24ULL },    { 9ULL, 24ULL },
+        { 23ULL, 0x540ULL }, { 2ULL, 24ULL },     { 20ULL, 7ULL },    { 0ULL, 0ULL },
+    };
+    for (size_t i = 0U; i < MB_ARRAY_LEN(dyn_kv); i++) {
+        wr64_le(d + i * 16U, dyn_kv[i][0]);
+        wr64_le(d + i * 16U + 8U, dyn_kv[i][1]);
+    }
+}
+
+static void test_kld(void) {
+    struct {
+        uint16_t mach;
+        uint32_t rel_t;
+        uint32_t sym_t;
+    } cases[3] = {
+        { MB_EM_X86_64, MB_R_X86_64_RELATIVE, MB_R_X86_64_JUMP_SLOT },
+        { MB_EM_AARCH64, MB_R_AARCH64_RELATIVE, MB_R_AARCH64_JUMP_SLOT },
+        { MB_EM_RISCV, MB_R_RISCV_RELATIVE, MB_R_RISCV_JUMP_SLOT },
+    };
+
+    static uint8_t ko[0x3000];
+    static uint8_t mapped[0x3000];
+    for (size_t c = 0U; c < 3U; c++) {
+        build_synthetic_ko(ko, sizeof(ko), cases[c].mach, cases[c].rel_t, cases[c].sym_t,
+                           "mb_logf", 1U);
+        mb_kld_image_plan_t plan = {};
+        check(mb_is_ok(mb_kld_parse_elf((mb_span_t){ ko, sizeof(ko) }, cases[c].mach, &plan)),
+              "kld parse_elf valid");
+        check(plan.seg_count == 3U && plan.total_size == 0x3000ULL, "kld plan layout");
+        check(mb_is_ok(mb_kld_copy_segments((mb_span_t){ ko, sizeof(ko) }, &plan, mapped,
+                                            sizeof(mapped))),
+              "kld copy_segments");
+
+        mb_kld_dyn_info_t dyn = {};
+        check(mb_is_ok(mb_kld_parse_dynamic((mb_span_t){ mapped, sizeof(mapped) }, &plan, &dyn)),
+              "kld parse_dynamic");
+        mb_kld_sym_info_t si = {};
+        check(mb_kld_find_sym((mb_span_t){ mapped, sizeof(mapped) }, &dyn, "mb_module_desc", &si) &&
+                  si.offset == 0x2000ULL && si.size == 64ULL,
+              "kld find mb_module_desc");
+
+        uint64_t load_base = 0xfffff00000100000ULL;
+        char unres[32] = {};
+        check(mb_is_ok(mb_kld_apply_relocs(mapped, sizeof(mapped), load_base, cases[c].mach, &dyn,
+                                           test_kld_resolve_cb, nullptr, unres, sizeof(unres))),
+              "kld apply_relocs");
+        uint64_t v_rel = 0ULL, v_sym = 0ULL;
+        memcpy(&v_rel, mapped + 0x2020U, sizeof(v_rel));
+        memcpy(&v_sym, mapped + 0x2028U, sizeof(v_sym));
+        check(v_rel == load_base + 0x1010ULL, "kld RELATIVE value");
+        check(v_sym == 0xffffffff80201234ULL, "kld JUMP_SLOT value");
+
+        mb_kld_image_plan_t pplan = {};
+        check(mb_is_ok(mb_kld_parse_preloaded((mb_span_t){ ko, sizeof(ko) }, cases[c].mach,
+                                              0x2100ULL, true, &pplan)),
+              "kld parse_preloaded valid");
+    }
+
+    build_synthetic_ko(ko, sizeof(ko), MB_EM_X86_64, MB_R_X86_64_RELATIVE, MB_R_X86_64_JUMP_SLOT,
+                       "no_such_sym", 1U);
+    mb_kld_image_plan_t plan = {};
+    mb_kld_dyn_info_t dyn = {};
+    check(mb_is_ok(mb_kld_parse_elf((mb_span_t){ ko, sizeof(ko) }, MB_EM_X86_64, &plan)) &&
+              mb_is_ok(mb_kld_copy_segments((mb_span_t){ ko, sizeof(ko) }, &plan, mapped,
+                                            sizeof(mapped))) &&
+              mb_is_ok(mb_kld_parse_dynamic((mb_span_t){ mapped, sizeof(mapped) }, &plan, &dyn)),
+          "kld prep unresolved test");
+    char unres[32] = {};
+    check(mb_kld_apply_relocs(mapped, sizeof(mapped), 0xfffff00000200000ULL, MB_EM_X86_64, &dyn,
+                              test_kld_resolve_cb, nullptr, unres, sizeof(unres))
+                  .code == MB_ENOENT.code &&
+              strcmp(unres, "no_such_sym") == 0,
+          "kld unresolved global rejected");
+
+    build_synthetic_ko(ko, sizeof(ko), MB_EM_X86_64, MB_R_X86_64_RELATIVE, MB_R_X86_64_JUMP_SLOT,
+                       "weak_optional", 2U);
+    check(mb_is_ok(mb_kld_parse_elf((mb_span_t){ ko, sizeof(ko) }, MB_EM_X86_64, &plan)) &&
+              mb_is_ok(mb_kld_copy_segments((mb_span_t){ ko, sizeof(ko) }, &plan, mapped,
+                                            sizeof(mapped))) &&
+              mb_is_ok(mb_kld_parse_dynamic((mb_span_t){ mapped, sizeof(mapped) }, &plan, &dyn)) &&
+              mb_is_ok(mb_kld_apply_relocs(mapped, sizeof(mapped), 0xfffff00000200000ULL,
+                                           MB_EM_X86_64, &dyn, test_kld_resolve_cb, nullptr, unres,
+                                           sizeof(unres))),
+          "kld weak unresolved resolves to 0");
+
+    wr32_le(ko + 64U + 56U + 4U, 7U);
+    check(mb_kld_parse_elf((mb_span_t){ ko, sizeof(ko) }, MB_EM_X86_64, &plan).code ==
+              MB_ENOEXEC.code,
+          "kld W+X segment rejected");
+
+    check(mb_kld_valid_name("mb_sample_drv") && !mb_kld_valid_name("") &&
+              !mb_kld_valid_name("../evil"),
+          "kld valid_name");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -1386,6 +1586,7 @@ int main(void) {
     test_accel();
     test_input();
     test_sound();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound passed\n");
+    test_kld();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld passed\n");
     return 0;
 }

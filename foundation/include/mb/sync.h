@@ -45,6 +45,7 @@ enum mb_lock_rank : uint8_t {
     MB_RANK_ACCEL = 24,
     MB_RANK_INPUT = 24,
     MB_RANK_SOUND = 24,
+    MB_RANK_KLD = 24,
     MB_RANK_KQUEUE = 25,
     MB_RANK_UMTX = 26,
     MB_RANK_IPC = 27,

@@ -61,5 +61,6 @@ void arch_mmu_publish(mb_kvaddr_t va, size_t pages);
 void arch_tlb_invl_local(mb_kvaddr_t va, size_t pages);
 void arch_tlb_invl_all_local(void);
 void arch_tlb_invl_remote(mb_kvaddr_t va, size_t pages, const mb_cpu_set_t *MB_NONNULL cpus);
+void arch_icache_sync(mb_kvaddr_t va, size_t len);
 
 #endif /* MB_ARCH_MMU_H */

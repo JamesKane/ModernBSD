@@ -126,6 +126,7 @@ add_executable(test_models
   "${PROJECT_SOURCE_DIR}/lib/src/accel.c"
   "${PROJECT_SOURCE_DIR}/lib/src/input.c"
   "${PROJECT_SOURCE_DIR}/lib/src/sound.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/kld.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
@@ -166,6 +167,7 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/accel.c"
   "${PROJECT_SOURCE_DIR}/lib/src/input.c"
   "${PROJECT_SOURCE_DIR}/lib/src/sound.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/kld.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE

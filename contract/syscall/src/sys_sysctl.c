@@ -14,6 +14,7 @@
 #include <arch/platform.h>
 #include <arch/user.h>
 #include <core/iommu.h>
+#include <core/kld.h>
 #include <core/mem.h>
 #include <core/power.h>
 #include <core/vm.h>
@@ -206,8 +207,24 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Last allocated PID" },
     { "kern.pid_max", { CTL_KERN, 9018 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
       "Maximum PID value" },
-    { "kern.module_path", { CTL_KERN, 9019 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "Kernel module load path" },
+    { "kern.module_path", { CTL_KERN, 9019 }, 2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "Kernel module load path" },
+    { "kern.mb.foreign_modules", { CTL_KERN, 9040 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Loaded foreign C modules (empty unless ckpi approved)" },
+    { "kern.mb.modules.loaded", { CTL_KERN, 9041 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Currently loaded native C23 .ko modules" },
+    { "kern.mb.modules.preloaded", { CTL_KERN, 9042 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
+      "Currently loaded preloaded .ko modules" },
+    { "kern.mb.modules.total_loads", { CTL_KERN, 9043 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Cumulative native C23 .ko module loads" },
+    { "kern.mb.modules.total_unloads", { CTL_KERN, 9044 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD,
+      "QU", "Cumulative native C23 .ko module unloads" },
+    { "kern.mb.modules.abi_rejections", { CTL_KERN, 9045 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD,
+      "QU", "Rejected .ko loads due to ABI hash mismatch" },
+    { "kern.mb.modules.last_unload_ledger_rem", { CTL_KERN, 9046 }, 2U,
+      MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU", "Remaining lease grants after last module unload" },
+    { "kern.mb.modules.abi_hash", { CTL_KERN, 9047 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
+      "Build-time native C23 module ABI fingerprint" },
     { "kern.smp.active", { CTL_KERN, 9020 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
       "SMP active status" },
     { "kern.smp.cpus", { CTL_KERN, 9021 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
@@ -2151,8 +2168,57 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             return sysctl_out_i32(oldp, oldlenp, mb_proc_last_pid());
         case 9018: /* kern.pid_max */
             return sysctl_out_i32(oldp, oldlenp, 99999);
-        case 9019: /* kern.module_path */
-            return sysctl_out_str(oldp, oldlenp, "/boot/kernel");
+        case 9019: { /* kern.module_path */
+            if (newp != 0ULL && newlen > 0U && newlen < 256U) {
+                char np[256] = {};
+                mb_errno_t err = arch_copyin(newp, np, newlen);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+                np[newlen] = '\0';
+                err = mb_kld_module_path_set(np);
+                if (mb_is_err(err)) {
+                    return err;
+                }
+            }
+            char mp[256] = {};
+            mb_kld_module_path_get(mp, sizeof(mp));
+            return sysctl_out_str(oldp, oldlenp, mp);
+        }
+        case 9040: /* kern.mb.foreign_modules */
+            return sysctl_out_str(oldp, oldlenp, "");
+        case 9041: {
+            mb_kld_stats_t ks = {};
+            mb_kld_stats_get(&ks);
+            return sysctl_out_u32(oldp, oldlenp, ks.loaded_count);
+        }
+        case 9042: {
+            mb_kld_stats_t ks = {};
+            mb_kld_stats_get(&ks);
+            return sysctl_out_u32(oldp, oldlenp, ks.preloaded_count);
+        }
+        case 9043: {
+            mb_kld_stats_t ks = {};
+            mb_kld_stats_get(&ks);
+            return sysctl_out_u64(oldp, oldlenp, ks.total_loads);
+        }
+        case 9044: {
+            mb_kld_stats_t ks = {};
+            mb_kld_stats_get(&ks);
+            return sysctl_out_u64(oldp, oldlenp, ks.total_unloads);
+        }
+        case 9045: {
+            mb_kld_stats_t ks = {};
+            mb_kld_stats_get(&ks);
+            return sysctl_out_u64(oldp, oldlenp, ks.abi_rejections);
+        }
+        case 9046: {
+            mb_kld_stats_t ks = {};
+            mb_kld_stats_get(&ks);
+            return sysctl_out_u32(oldp, oldlenp, ks.last_unload_ledger_rem);
+        }
+        case 9047:
+            return sysctl_out_u64(oldp, oldlenp, mb_kld_abi_hash());
         case 9020: /* kern.smp.active */
             return sysctl_out_i32(oldp, oldlenp, 1);
         case 9021: /* kern.smp.cpus */

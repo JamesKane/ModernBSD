@@ -287,6 +287,8 @@ mb_span_t mb_mem_mfs_root_span(const mb_boot_info_t *MB_NONNULL info);
 
 [[nodiscard]] mb_errno_t mb_kmap_memory(size_t pages, enum mb_prot prot,
                                         mb_kvaddr_t *MB_NONNULL out_va);
+[[nodiscard]] mb_errno_t mb_kmap_protect(mb_kvaddr_t va, size_t pages, enum mb_prot prot);
+void *MB_NONNULL mb_kmap_va_to_ptr(mb_kvaddr_t va);
 [[nodiscard]] mb_errno_t mb_kmap_device(mb_paddr_t pa, size_t size, enum mb_memtype memtype,
                                         mb_kvaddr_t *MB_NONNULL out_va);
 void mb_kmap_end(mb_kvaddr_t va, size_t pages, bool free_frames);

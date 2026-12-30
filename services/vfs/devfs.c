@@ -54,6 +54,7 @@ enum devfs_kind : uint8_t {
     DEV_DSP = 28,
     DEV_MIXER = 29,
     DEV_SNDSTAT = 30,
+    DEV_CDEV = 31,
 };
 
 typedef struct {
@@ -102,6 +103,8 @@ void mb_vfs_set_ctty_cb(mb_tty_t *MB_NULLABLE (*MB_NULLABLE cb)(void)) {
 }
 
 constexpr size_t DEVFS_MAX_GEOM = 64U;
+constexpr size_t DEVFS_MAX_CDEVS = 32U;
+
 typedef struct {
     bool active;
     char name[48];
@@ -109,9 +112,96 @@ typedef struct {
     uint64_t ino;
 } devfs_geom_node_t;
 
+typedef struct {
+    bool active;
+    char name[48];
+    uint32_t mode;
+    uint64_t ino;
+    uint64_t gen;
+    const mb_cdev_ops_t *MB_NULLABLE ops;
+    void *MB_NULLABLE priv;
+    mb_lease_t *MB_NULLABLE lease;
+} devfs_cdev_node_t;
+
 static mb_spinlock_t g_devfs_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_VFS);
 static devfs_geom_node_t g_devfs_geom[DEVFS_MAX_GEOM] MB_GUARDED_BY(g_devfs_lock);
+static devfs_cdev_node_t g_devfs_cdevs[DEVFS_MAX_CDEVS] MB_GUARDED_BY(g_devfs_lock);
 static uint64_t g_devfs_next_ino MB_GUARDED_BY(g_devfs_lock) = 100ULL;
+static uint64_t g_devfs_cdev_gen MB_GUARDED_BY(g_devfs_lock) = 1ULL;
+
+static void devfs_cdev_revoke_cb(void *MB_NULLABLE ctx) MB_REQUIRES(!&g_devfs_lock) {
+    uint64_t target_gen = (uint64_t)(uintptr_t)ctx;
+    mb_spin_lock(&g_devfs_lock);
+    for (size_t i = 0U; i < DEVFS_MAX_CDEVS; i++) {
+        if (g_devfs_cdevs[i].active && g_devfs_cdevs[i].gen == target_gen) {
+            g_devfs_cdevs[i].active = false;
+            g_devfs_cdevs[i].ops = nullptr;
+            g_devfs_cdevs[i].priv = nullptr;
+            g_devfs_cdevs[i].lease = nullptr;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_devfs_lock);
+}
+
+mb_errno_t mb_devfs_register_cdev(const char *MB_NONNULL name, uint32_t mode,
+                                  const mb_cdev_ops_t *MB_NONNULL ops, void *MB_NULLABLE priv,
+                                  mb_lease_t *MB_NONNULL lease) MB_REQUIRES(!&g_devfs_lock) {
+    if (name[0] == '\0') {
+        return MB_EINVAL;
+    }
+    uint64_t gen = 0ULL;
+    int slot = -1;
+    mb_spin_lock(&g_devfs_lock);
+    for (size_t i = 0U; i < DEVFS_MAX_CDEVS; i++) {
+        if (g_devfs_cdevs[i].active && strcmp(g_devfs_cdevs[i].name, name) == 0) {
+            mb_spin_unlock(&g_devfs_lock);
+            return MB_EEXIST;
+        }
+    }
+    for (size_t i = 0U; i < DEVFS_MAX_CDEVS; i++) {
+        if (!g_devfs_cdevs[i].active) {
+            slot = (int)i;
+            gen = g_devfs_cdev_gen++;
+            g_devfs_cdevs[i].active = true;
+            size_t nl = strnlen(name, sizeof(g_devfs_cdevs[i].name) - 1U);
+            memcpy(g_devfs_cdevs[i].name, name, nl);
+            g_devfs_cdevs[i].name[nl] = '\0';
+            g_devfs_cdevs[i].mode = (mode != 0U) ? mode : 0666U;
+            g_devfs_cdevs[i].ino = g_devfs_next_ino++;
+            g_devfs_cdevs[i].gen = gen;
+            g_devfs_cdevs[i].ops = ops;
+            g_devfs_cdevs[i].priv = priv;
+            g_devfs_cdevs[i].lease = lease;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_devfs_lock);
+    if (slot < 0) {
+        return MB_ENOMEM;
+    }
+    mb_errno_t err =
+        mb_lease_grant_pub(lease, name, devfs_cdev_revoke_cb, (void *)(uintptr_t)gen, nullptr);
+    if (mb_is_err(err)) {
+        devfs_cdev_revoke_cb((void *)(uintptr_t)gen);
+        return err;
+    }
+    return MB_OK;
+}
+
+void mb_devfs_unregister_cdev(const char *MB_NONNULL name) MB_REQUIRES(!&g_devfs_lock) {
+    mb_spin_lock(&g_devfs_lock);
+    for (size_t i = 0U; i < DEVFS_MAX_CDEVS; i++) {
+        if (g_devfs_cdevs[i].active && strcmp(g_devfs_cdevs[i].name, name) == 0) {
+            g_devfs_cdevs[i].active = false;
+            g_devfs_cdevs[i].ops = nullptr;
+            g_devfs_cdevs[i].priv = nullptr;
+            g_devfs_cdevs[i].lease = nullptr;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_devfs_lock);
+}
 
 void mb_devfs_register_geom(const char *MB_NONNULL name, void *MB_NONNULL geom_provider)
     MB_REQUIRES(!&g_devfs_lock) {
@@ -157,6 +247,8 @@ typedef struct {
     enum devfs_kind kind;
     size_t static_idx;
     uint32_t unit;
+    uint64_t cdev_gen;
+    uint32_t cdev_mode;
     mb_geom_provider_t *MB_NULLABLE geom;
     mb_pty_t *MB_NULLABLE pty;
 } devfs_priv_t;
@@ -175,6 +267,8 @@ static mb_vnode_t *MB_NULLABLE make_dev_vnode(mb_vnode_t *MB_NONNULL dir, const 
     pr->kind = kind;
     pr->static_idx = sidx;
     pr->unit = unit;
+    pr->cdev_gen = 0ULL;
+    pr->cdev_mode = 0666U;
     pr->geom = gp;
     pr->pty = pty;
     mb_vnode_t *vp = mb_vnode_alloc(dir->mount, vt, ino, &g_devfs_vops, pr);
@@ -439,12 +533,98 @@ static mb_errno_t devfs_lookup(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNUL
         *out = vp;
         return MB_OK;
     }
+
+    if (!in_gpt_dir) {
+        uint64_t cino = 0ULL;
+        uint64_t cgen = 0ULL;
+        uint32_t cmode = 0666U;
+        uint32_t cidx = 0U;
+        bool found = false;
+        mb_spin_lock(&g_devfs_lock);
+        for (size_t i = 0U; i < DEVFS_MAX_CDEVS; i++) {
+            if (g_devfs_cdevs[i].active && strcmp(g_devfs_cdevs[i].name, name) == 0) {
+                cino = g_devfs_cdevs[i].ino;
+                cgen = g_devfs_cdevs[i].gen;
+                cmode = g_devfs_cdevs[i].mode;
+                cidx = (uint32_t)i;
+                found = true;
+                break;
+            }
+        }
+        mb_spin_unlock(&g_devfs_lock);
+        if (found) {
+            mb_vnode_t *vp =
+                make_dev_vnode(dir, name, MB_VCHR, cino, DEV_CDEV, 0U, cidx, nullptr, nullptr);
+            if (vp == nullptr) {
+                return MB_ENOMEM;
+            }
+            devfs_priv_t *cpr = (devfs_priv_t *)vp->priv;
+            cpr->cdev_gen = cgen;
+            cpr->cdev_mode = cmode;
+            *out = vp;
+            return MB_OK;
+        }
+    }
     return MB_ENOENT;
+}
+
+bool mb_devfs_is_cdev(const mb_vnode_t *MB_NONNULL vp) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    return pr->kind == DEV_CDEV;
+}
+
+static mb_errno_t devfs_cdev_enter(const devfs_priv_t *MB_NONNULL pr,
+                                   const mb_cdev_ops_t *MB_NULLABLE *MB_NONNULL out_ops,
+                                   void *MB_NULLABLE *MB_NONNULL out_priv,
+                                   mb_lease_t *MB_NULLABLE *MB_NONNULL out_lease)
+    MB_REQUIRES(!&g_devfs_lock) {
+    if (pr->unit >= DEVFS_MAX_CDEVS) {
+        return MB_ENXIO;
+    }
+    mb_spin_lock(&g_devfs_lock);
+    const devfs_cdev_node_t *n = &g_devfs_cdevs[pr->unit];
+    if (!n->active || n->gen != pr->cdev_gen || n->ops == nullptr || n->lease == nullptr) {
+        mb_spin_unlock(&g_devfs_lock);
+        return MB_ENXIO;
+    }
+    mb_errno_t gerr = mb_lease_enter(n->lease);
+    if (mb_is_err(gerr)) {
+        mb_spin_unlock(&g_devfs_lock);
+        return gerr;
+    }
+    *out_ops = n->ops;
+    *out_priv = n->priv;
+    *out_lease = n->lease;
+    mb_spin_unlock(&g_devfs_lock);
+    return MB_OK;
+}
+
+mb_errno_t mb_devfs_cdev_ioctl(mb_vnode_t *MB_NONNULL vp, uint64_t cmd, void *MB_NULLABLE arg,
+                               size_t arg_len, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+    MB_REQUIRES(!&g_devfs_lock) {
+    if (!mb_devfs_is_cdev(vp)) {
+        return MB_ENOTTY;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    const mb_cdev_ops_t *ops = nullptr;
+    void *priv = nullptr;
+    mb_lease_t *lease = nullptr;
+    mb_errno_t err = devfs_cdev_enter(pr, &ops, &priv, &lease);
+    if (mb_is_err(err)) {
+        return err;
+    }
+    err = (ops->ioctl != nullptr) ? ops->ioctl(priv, cmd, arg, arg_len, ctx) : MB_ENOTTY;
+    mb_lease_leave(lease);
+    return err;
 }
 
 static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *MB_NONNULL buf,
                              size_t len, size_t *MB_NONNULL out_read,
-                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+    MB_REQUIRES(!&g_devfs_lock) {
     if (vp->vtype != MB_VCHR) {
         return MB_EISDIR;
     }
@@ -534,13 +714,25 @@ static mb_errno_t devfs_read(mb_vnode_t *MB_NONNULL vp, uint64_t offset, void *M
         *out_read = avail;
         return MB_OK;
     }
+    if (pr->kind == DEV_CDEV) {
+        const mb_cdev_ops_t *ops = nullptr;
+        void *priv = nullptr;
+        mb_lease_t *lease = nullptr;
+        mb_errno_t err = devfs_cdev_enter(pr, &ops, &priv, &lease);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        err = (ops->read != nullptr) ? ops->read(priv, offset, buf, len, out_read, ctx) : MB_ENXIO;
+        mb_lease_leave(lease);
+        return err;
+    }
     return MB_ENXIO;
 }
 
 static mb_errno_t devfs_write(mb_vnode_t *MB_NONNULL vp, uint64_t offset,
                               const void *MB_NONNULL buf, size_t len,
                               size_t *MB_NONNULL out_written, mb_sleepable_t *MB_NONNULL ctx)
-    MB_REQUIRES(ctx) {
+    MB_REQUIRES(ctx) MB_REQUIRES(!&g_devfs_lock) {
     if (vp->vtype != MB_VCHR) {
         return MB_EISDIR;
     }
@@ -567,11 +759,37 @@ static mb_errno_t devfs_write(mb_vnode_t *MB_NONNULL vp, uint64_t offset,
         *out_written = len;
         return MB_OK;
     }
+    if (pr->kind == DEV_CDEV) {
+        const mb_cdev_ops_t *ops = nullptr;
+        void *priv = nullptr;
+        mb_lease_t *lease = nullptr;
+        mb_errno_t err = devfs_cdev_enter(pr, &ops, &priv, &lease);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        err = (ops->write != nullptr) ? ops->write(priv, offset, buf, len, out_written, ctx)
+                                      : MB_ENXIO;
+        mb_lease_leave(lease);
+        return err;
+    }
     return MB_ENXIO;
 }
 
-static uint16_t devfs_poll(mb_vnode_t *MB_NONNULL vp, uint16_t events) {
+static uint16_t devfs_poll(mb_vnode_t *MB_NONNULL vp, uint16_t events)
+    MB_REQUIRES(!&g_devfs_lock) {
     devfs_priv_t *pr = (devfs_priv_t *)vp->priv;
+    if (pr != nullptr && pr->kind == DEV_CDEV) {
+        const mb_cdev_ops_t *ops = nullptr;
+        void *priv = nullptr;
+        mb_lease_t *lease = nullptr;
+        if (mb_is_err(devfs_cdev_enter(pr, &ops, &priv, &lease))) {
+            return MB_POLLHUP;
+        }
+        uint16_t rev = (ops->poll != nullptr) ? ops->poll(priv, events)
+                                              : (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+        mb_lease_leave(lease);
+        return rev;
+    }
     if (pr != nullptr && pr->kind == DEV_DEVCTL) {
         return mb_devctl_poll(events);
     }
@@ -611,6 +829,10 @@ static mb_errno_t devfs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNUL
                pr->kind == DEV_MEDIA_VPU || pr->kind == DEV_ACCEL_NPU ||
                pr->kind == DEV_INPUT_EVENT || pr->kind == DEV_DSP || pr->kind == DEV_MIXER) {
         out->mode = 0666U;
+        out->nlink = 1ULL;
+        out->rdev = vp->ino;
+    } else if (pr->kind == DEV_CDEV) {
+        out->mode = pr->cdev_mode;
         out->nlink = 1ULL;
         out->rdev = vp->ino;
     } else if (pr->static_idx < MB_ARRAY_LEN(g_devfs_entries)) {
@@ -842,6 +1064,22 @@ static mb_errno_t devfs_readdir(mb_vnode_t *MB_NONNULL dir, uint64_t index,
             return MB_OK;
         }
         seen++;
+    }
+    if (!in_gpt_dir) {
+        for (size_t i = 0U; i < DEVFS_MAX_CDEVS; i++) {
+            if (!g_devfs_cdevs[i].active) {
+                continue;
+            }
+            if (seen == pos) {
+                out->ino = g_devfs_cdevs[i].ino;
+                out->vtype = MB_VCHR;
+                size_t nl = strnlen(g_devfs_cdevs[i].name, sizeof(out->name) - 1U);
+                memcpy(out->name, g_devfs_cdevs[i].name, nl + 1U);
+                mb_spin_unlock(&g_devfs_lock);
+                return MB_OK;
+            }
+            seen++;
+        }
     }
     mb_spin_unlock(&g_devfs_lock);
     *out_eof = true;

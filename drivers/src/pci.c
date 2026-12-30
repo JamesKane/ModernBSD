@@ -409,3 +409,65 @@ mb_errno_t mb_pci_init(mb_paddr_t ecam_pa, uint64_t ecam_size) {
     scan_pci_bus(0U, &ecam_regs, max_bus, &visited);
     return MB_OK;
 }
+
+constexpr size_t PCI_MAX_DYN_DRIVERS = 16U;
+
+typedef struct {
+    bool active;
+    const mb_pci_driver_ops_t *MB_NULLABLE ops;
+    mb_lease_t *MB_NULLABLE mod_lease;
+} pci_dyn_drv_t;
+
+static pci_dyn_drv_t g_pci_dyn_drvs[PCI_MAX_DYN_DRIVERS];
+
+mb_errno_t mb_pci_register_driver(const mb_pci_driver_ops_t *MB_NONNULL drv,
+                                  mb_lease_t *MB_NONNULL mod_lease) {
+    if (drv->name == nullptr || drv->match == nullptr || drv->attach == nullptr) {
+        return MB_EINVAL;
+    }
+    int slot = -1;
+    for (size_t i = 0U; i < PCI_MAX_DYN_DRIVERS; i++) {
+        if (!g_pci_dyn_drvs[i].active) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return MB_ENOMEM;
+    }
+    g_pci_dyn_drvs[slot].active = true;
+    g_pci_dyn_drvs[slot].ops = drv;
+    g_pci_dyn_drvs[slot].mod_lease = mod_lease;
+
+    uint32_t unit = 0U;
+    for (size_t i = 0U; i < g_pci_dev_count; i++) {
+        mb_pci_dev_t *pd = &g_pci_devs[i];
+        if (pd->driver_name[0] != '\0') {
+            continue;
+        }
+        if (drv->match(pd)) {
+            mb_lease_t *dev_lease = nullptr;
+            if (mb_is_ok(drv->attach(pd, mod_lease, &dev_lease))) {
+                set_drv_name(pd, drv->name, unit++);
+            }
+        }
+    }
+    return MB_OK;
+}
+
+void mb_pci_unregister_driver(const mb_pci_driver_ops_t *MB_NONNULL drv) {
+    for (size_t i = 0U; i < PCI_MAX_DYN_DRIVERS; i++) {
+        if (g_pci_dyn_drvs[i].active && g_pci_dyn_drvs[i].ops == drv) {
+            g_pci_dyn_drvs[i].active = false;
+            g_pci_dyn_drvs[i].ops = nullptr;
+            g_pci_dyn_drvs[i].mod_lease = nullptr;
+            break;
+        }
+    }
+    for (size_t i = 0U; i < g_pci_dev_count; i++) {
+        if (strcmp(g_pci_devs[i].driver_name, drv->name) == 0) {
+            g_pci_devs[i].driver_name[0] = '\0';
+            g_pci_devs[i].driver_unit = 0U;
+        }
+    }
+}

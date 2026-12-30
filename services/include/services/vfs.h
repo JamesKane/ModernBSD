@@ -9,6 +9,7 @@
 #define MB_SERVICES_VFS_H
 
 #include <core/exec.h>
+#include <core/lease.h>
 #include <core/vm.h>
 #include <mb/list.h>
 #include <mb/sync.h>
@@ -209,6 +210,7 @@ struct mb_vnode {
     const mb_vops_t *MB_NONNULL ops;
     void *MB_NULLABLE priv;
     mb_spinlock_t lock;
+    mb_list_t mnt_link;
     uint32_t file_flags;       /* BSD chflags(2) */
     int32_t flock_owner_pid;   /* advisory flock(2) */
     uint8_t flock_mode;        /* 0=none, 1=SH, 2=EX */
@@ -229,7 +231,36 @@ struct mb_mount {
     mb_errno_t (*MB_NULLABLE statfs)(mb_mount_t *MB_NONNULL mnt, uint64_t *MB_NONNULL bsize,
                                      uint64_t *MB_NONNULL blocks, uint64_t *MB_NONNULL bfree,
                                      uint64_t *MB_NONNULL files, uint64_t *MB_NONNULL ffree);
+    /* Dynamic loadable filesystem tracking (Track K1). */
+    mb_lease_t *MB_NULLABLE mod_lease;
+    bool vnodes_tracked;
+    bool unmounted;
+    mb_spinlock_t vnode_lock;
+    mb_list_t vnodes;
 };
+
+/* Dynamic loadable filesystem ops table (Track K1). */
+typedef struct mb_fs_ops {
+    char fstype[16];
+    mb_errno_t (*MB_NONNULL mount)(const char *MB_NONNULL from, mb_vnode_t *MB_NONNULL covered,
+                                   const char *MB_NONNULL mountpoint, bool read_only,
+                                   mb_lease_t *MB_NONNULL mod_lease,
+                                   mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt);
+} mb_fs_ops_t;
+
+/* Dynamic loadable character device ops table (Track K1). */
+typedef struct mb_cdev_ops {
+    mb_errno_t (*MB_NULLABLE read)(void *MB_NULLABLE priv, uint64_t offset, void *MB_NONNULL buf,
+                                   size_t len, size_t *MB_NONNULL out_read,
+                                   mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE write)(void *MB_NULLABLE priv, uint64_t offset,
+                                    const void *MB_NONNULL buf, size_t len,
+                                    size_t *MB_NONNULL out_written,
+                                    mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE ioctl)(void *MB_NULLABLE priv, uint64_t cmd, void *MB_NULLABLE arg,
+                                    size_t arg_len, mb_sleepable_t *MB_NONNULL ctx);
+    uint16_t (*MB_NULLABLE poll)(void *MB_NULLABLE priv, uint16_t events);
+} mb_cdev_ops_t;
 
 /* ---------------- Open File Descriptions & FD Table ---------------- */
 
@@ -318,6 +349,53 @@ size_t mb_vfs_list_mounts(mb_mount_t *MB_NULLABLE *MB_NONNULL out, size_t max_ou
 /* Dynamic devfs GEOM device registration (called by services/geom). */
 void mb_devfs_register_geom(const char *MB_NONNULL name, void *MB_NONNULL geom_provider);
 void mb_devfs_unregister_geom(const char *MB_NONNULL name);
+
+/* Dynamic lease-gated devfs character device registration (Track K1). */
+[[nodiscard]] mb_errno_t mb_devfs_register_cdev(const char *MB_NONNULL name, uint32_t mode,
+                                                const mb_cdev_ops_t *MB_NONNULL ops,
+                                                void *MB_NULLABLE priv,
+                                                mb_lease_t *MB_NONNULL lease);
+void mb_devfs_unregister_cdev(const char *MB_NONNULL name);
+bool mb_devfs_is_cdev(const mb_vnode_t *MB_NONNULL vp);
+[[nodiscard]] mb_errno_t mb_devfs_cdev_ioctl(mb_vnode_t *MB_NONNULL vp, uint64_t cmd,
+                                             void *MB_NULLABLE arg, size_t arg_len,
+                                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+
+/* Dynamic loadable filesystem registration & lease helpers (Track K1). */
+void mb_mount_init_dynamic(mb_mount_t *MB_NONNULL mnt, mb_lease_t *MB_NONNULL mod_lease);
+[[nodiscard]] mb_errno_t mb_vfs_register_fs(const mb_fs_ops_t *MB_NONNULL ops,
+                                            mb_lease_t *MB_NONNULL mod_lease);
+size_t mb_vfs_fs_active_mounts(const char *MB_NONNULL fstype);
+[[nodiscard]] mb_errno_t mb_vfs_unregister_fs(const char *MB_NONNULL fstype, bool force,
+                                              mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_vfs_mount_dynamic(const char *MB_NONNULL fstype,
+                                              const char *MB_NONNULL from,
+                                              mb_vnode_t *MB_NONNULL covered,
+                                              const char *MB_NONNULL mountpoint, bool read_only,
+                                              mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt);
+
+static inline mb_errno_t mb_vnode_enter_lease(mb_vnode_t *MB_NONNULL vp,
+                                              mb_lease_t *MB_NULLABLE *MB_NONNULL out_lease) {
+    mb_lease_t *ml = vp->mount->mod_lease;
+    if (ml == nullptr) {
+        *out_lease = nullptr;
+        enum mb_vstate st = (enum mb_vstate)atomic_load_explicit(&vp->state, memory_order_acquire);
+        return (st == MB_VSTATE_DEAD) ? MB_ENXIO : MB_OK;
+    }
+    mb_errno_t err = mb_lease_enter(ml);
+    if (mb_is_err(err)) {
+        *out_lease = nullptr;
+        return err;
+    }
+    *out_lease = ml;
+    return MB_OK;
+}
+
+static inline void mb_vnode_leave_lease(mb_lease_t *MB_NULLABLE ml) {
+    if (ml != nullptr) {
+        mb_lease_leave(ml);
+    }
+}
 
 /* Lock-free epoch-reclaimed VFS name cache (services/vfs/namecache.c). */
 void mb_nc_init(void);

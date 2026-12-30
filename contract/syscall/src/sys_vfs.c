@@ -1193,6 +1193,25 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         if (((req >> 8) & 0xffU) == (uint64_t)'D') { /* DEVFSIO_* on /dev */
             return (req == DEVFSIO_RGETNEXT) ? MB_ENOENT : MB_OK;
         }
+        if (mb_devfs_is_cdev(f->vnode)) {
+            size_t len = (size_t)IOCPARM_LEN(req);
+            if (len > 512U) {
+                return MB_EINVAL;
+            }
+            uint8_t kbuf[512] = {};
+            if (len > 0U && (req & IOC_IN) != 0ULL) {
+                mb_errno_t cerr = arch_copyin(arg_ua, kbuf, len);
+                if (mb_is_err(cerr)) {
+                    return cerr;
+                }
+            }
+            mb_errno_t err = mb_devfs_cdev_ioctl(f->vnode, req, (len > 0U) ? kbuf : nullptr, len,
+                                                 ctx);
+            if (mb_is_ok(err) && len > 0U && (req & IOC_OUT) != 0ULL) {
+                err = arch_copyout(kbuf, arg_ua, len);
+            }
+            return err;
+        }
     }
 
     mb_tty_t *tty = nullptr;
@@ -1392,7 +1411,12 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
     size_t written = 0U;
     for (;;) {
         bool eof = false;
-        err = f->vnode->ops->readdir(f->vnode, idx, info, &eof);
+        mb_lease_t *vml = nullptr;
+        err = mb_vnode_enter_lease(f->vnode, &vml);
+        if (mb_is_ok(err)) {
+            err = f->vnode->ops->readdir(f->vnode, idx, info, &eof);
+            mb_vnode_leave_lease(vml);
+        }
         if (mb_is_err(err) || eof) {
             break;
         }
@@ -1682,7 +1706,7 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
     } else if (strcmp(fstype, "devfs") == 0) {
         err = mb_devfs_mount(cov, fspath, &mnt);
     } else {
-        err = MB_ENODEV;
+        err = mb_vfs_mount_dynamic(fstype, from, cov, fspath, is_ro, &mnt);
     }
     mb_vnode_release(cov);
     return err;
@@ -2352,7 +2376,12 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             mb_spin_unlock(&p->lock);
             mb_vnode_t *nv = nullptr;
             if (dir->ops->mkdir != nullptr) {
-                err = dir->ops->mkdir(dir, leaf, (mode & ~um) & 07777U, uid, gid, &nv);
+                mb_lease_t *vml = nullptr;
+                err = mb_vnode_enter_lease(dir, &vml);
+                if (mb_is_ok(err)) {
+                    err = dir->ops->mkdir(dir, leaf, (mode & ~um) & 07777U, uid, gid, &nv);
+                    mb_vnode_leave_lease(vml);
+                }
                 if (mb_is_ok(err)) {
                     mb_inotify_emit(dir->mount, nv != nullptr ? nv->ino : 0ULL, dir->ino,
                                     MB_IN_CREATE | MB_IN_ISDIR, leaf, 0U, true);
@@ -2431,10 +2460,15 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
                     return true;
                 }
             }
-            if (is_rmdir) {
-                err = (dir->ops->rmdir != nullptr) ? dir->ops->rmdir(dir, leaf) : MB_EROFS;
-            } else {
-                err = (dir->ops->unlink != nullptr) ? dir->ops->unlink(dir, leaf) : MB_EROFS;
+            mb_lease_t *vml = nullptr;
+            err = mb_vnode_enter_lease(dir, &vml);
+            if (mb_is_ok(err)) {
+                if (is_rmdir) {
+                    err = (dir->ops->rmdir != nullptr) ? dir->ops->rmdir(dir, leaf) : MB_EROFS;
+                } else {
+                    err = (dir->ops->unlink != nullptr) ? dir->ops->unlink(dir, leaf) : MB_EROFS;
+                }
+                mb_vnode_leave_lease(vml);
             }
             if (mb_is_ok(err)) {
                 mb_nc_purge_entry(dir, leaf);

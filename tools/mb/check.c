@@ -114,7 +114,7 @@ static bool has_word(const char *line, const char *word) {
 
 static bool is_zero_ceiling_path(const char *rel) {
     if (starts_with(rel, "machine/") || starts_with(rel, "drivers/") ||
-        starts_with(rel, "services/")) {
+        starts_with(rel, "services/") || starts_with(rel, "modules/")) {
         return true;
     }
     if (starts_with(rel, "contract/") && !starts_with(rel, "contract/abi/")) {
@@ -301,7 +301,8 @@ int cmd_check(void) {
     }
 
     static const char *const k_kernel_dirs[] = {
-        "foundation", "arch", "machine", "core", "drivers", "services", "contract", "lib", "image",
+        "foundation", "arch", "machine", "core", "drivers", "services", "contract", "lib",
+        "image",      "modules",
     };
 
     int errors = 0;

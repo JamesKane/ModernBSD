@@ -31,6 +31,11 @@ SECTIONS
     KEEP(*(.fixups))
     mb_fixups_end = .;
   }
+  .mb_ksymtab : ALIGN(8) {
+    mb_ksymtab_start = .;
+    KEEP(*(.mb_ksymtab))
+    mb_ksymtab_end = .;
+  }
   .note.gnu.build-id : {
     mb_build_id = .;
     KEEP(*(.note.gnu.build-id))

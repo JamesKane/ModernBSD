@@ -2,7 +2,9 @@
 
 mb_c_module(core
   LAYER 3
-  PUBLIC_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PUBLIC_INCLUDE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${PROJECT_BINARY_DIR}/generated"
   SOURCES
     debug/debug.c
     exec/epoch.c
@@ -12,6 +14,7 @@ mb_c_module(core
     exec/sched.c
     exec/sleeplock.c
     exec/wait.c
+    kld/kld.c
     lease/lease.c
     power/islands.c
     power/thermal.c

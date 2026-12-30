@@ -54,6 +54,8 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
     constexpr uint32_t k_max_records = 4096U;
     bool in_kernel = false;
     bool in_mfs = false;
+    int32_t cur_preload = -1;
+    const char *cur_mod_name = nullptr;
     uint64_t cur_mod_addr = 0ULL;
     uint64_t cur_mod_size = 0ULL;
 
@@ -77,10 +79,12 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
         if (type == MODINFO_NAME) {
             out->module_count++;
             in_mfs = false;
+            cur_preload = -1;
+            cur_mod_name = (len > 0U && payload[len - 1U] == '\0') ? (const char *)payload : nullptr;
             cur_mod_addr = 0ULL;
             cur_mod_size = 0ULL;
-            if (out->module_count == 1U && len > 0U && payload[len - 1U] == '\0') {
-                out->kernel_name = (const char *)payload;
+            if (out->module_count == 1U && cur_mod_name != nullptr) {
+                out->kernel_name = cur_mod_name;
                 in_kernel = true;
             } else {
                 in_kernel = false;
@@ -99,6 +103,17 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
                 if (cur_mod_size != 0ULL) {
                     out->mfs_root_size = cur_mod_size;
                 }
+            } else if ((__builtin_strcmp(mtype, "elf module") == 0 ||
+                        __builtin_strcmp(mtype, "elf64 module") == 0) &&
+                       out->preload_count < MB_MAX_PRELOAD_MODS) {
+                uint32_t idx = out->preload_count++;
+                cur_preload = (int32_t)idx;
+                out->preloads[idx] = (mb_preload_mod_t){
+                    .name = cur_mod_name,
+                    .type = mtype,
+                    .addr = { .raw = cur_mod_addr },
+                    .size = cur_mod_size,
+                };
             }
         } else if (type == MODINFO_ADDR && len == 8U) {
             uint64_t a = normalize_loader_va(read_u64_unaligned(payload));
@@ -107,6 +122,8 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
                 out->kernel_addr.raw = a;
             } else if (in_mfs) {
                 out->mfs_root_addr.raw = a;
+            } else if (cur_preload >= 0) {
+                out->preloads[cur_preload].addr.raw = a;
             }
         } else if (type == MODINFO_SIZE && len == 8U) {
             uint64_t sz = read_u64_unaligned(payload);
@@ -115,10 +132,22 @@ mb_errno_t arch_parse_boot_info(uint64_t metadata_va, uint64_t kernend_va, uint6
                 out->kernel_size = sz;
             } else if (in_mfs) {
                 out->mfs_root_size = sz;
+            } else if (cur_preload >= 0) {
+                out->preloads[cur_preload].size = sz;
             }
         } else if ((type & MODINFO_METADATA) != 0U) {
             uint32_t md = type & ~(uint32_t)MODINFO_METADATA;
-            if (md == MODINFOMD_ENVP && len == 8U) {
+            if (cur_preload >= 0) {
+                if (md == MODINFOMD_ELFHDR && len >= 64U) {
+                    out->preloads[cur_preload].elfhdr = payload;
+                } else if (md == MODINFOMD_DYNAMIC && len == 8U) {
+                    out->preloads[cur_preload].dynamic_off = read_u64_unaligned(payload);
+                    out->preloads[cur_preload].has_dynamic = true;
+                } else if (md == MODINFOMD_SHDR && len > 0U) {
+                    out->preloads[cur_preload].shdr = payload;
+                    out->preloads[cur_preload].shdr_size = len;
+                }
+            } else if (md == MODINFOMD_ENVP && len == 8U) {
                 out->envp.raw = normalize_loader_va(read_u64_unaligned(payload));
             } else if (md == MODINFOMD_HOWTO && len == 4U) {
                 out->boothowto = read_u32_unaligned(payload);

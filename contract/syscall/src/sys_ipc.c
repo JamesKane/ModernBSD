@@ -8,25 +8,10 @@
  */
 
 #include "syscall_priv.h"
+#include <core/kld.h>
 #include <core/mem.h>
 #include <mb/mem.h>
 #include <services/ipc.h>
-
-/* Built-in kernel modules reported cleanly to kldstat(8), geom(8), gpart(8), ifconfig(8). */
-static const char *const k_builtin_mods[] = {
-    "kernel",    "g_disk",     "g_part",     "g_part_gpt", "g_part_mbr",
-    "g_label",   "g_md",       "ufs",        "msdosfs",    "tmpfs",
-    "devfs",     "virtio_pci", "virtio_blk", "virtio_random",
-};
-
-static int find_builtin_mod(const char *MB_NONNULL name) {
-    for (size_t i = 0U; i < MB_ARRAY_LEN(k_builtin_mods); i++) {
-        if (strcmp(k_builtin_mods[i], name) == 0) {
-            return (int)(i + 1U);
-        }
-    }
-    return -1;
-}
 
 bool mb_sys_dispatch_ipc(mb_proc_t *MB_NONNULL p, uint32_t num,
                          const uint64_t args[MB_NONNULL static 8], mb_sysret_t *MB_NONNULL ret,
@@ -292,32 +277,41 @@ bool mb_sys_dispatch_ipc(mb_proc_t *MB_NONNULL p, uint32_t num,
         return true;
     }
 
-    /* ---------------- Built-in Kernel Linker (kld* / mod*) ---------------- */
+    /* ---------------- Native C23 Kernel Linker (kld* / mod*) ---------------- */
     case SYS_kldnext: {
-        int cur = (int)args[0];
-        ret->r0 = (cur == 0) ? 1ULL : 0ULL; /* single built-in file id=1 ("kernel") */
+        int nxt = mb_kld_next((int)args[0]);
+        ret->r0 = (uint64_t)(uint32_t)nxt;
         return true;
     }
 
     case SYS_kldfind: {
-        char name[64] = {};
+        char name[128] = {};
         mb_errno_t err = arch_copyinstr(args[0], name, sizeof(name), nullptr);
         if (mb_is_err(err)) {
             *out_err = err;
             return true;
         }
-        if (strcmp(name, "kernel") == 0 || find_builtin_mod(name) > 0) {
-            ret->r0 = 1ULL;
-        } else {
+        int fid = mb_kld_find(name);
+        if (fid < 0) {
             *out_err = MB_ENOENT;
+        } else {
+            ret->r0 = (uint64_t)(uint32_t)fid;
         }
         return true;
     }
 
     case SYS_kldstat: {
         int fileid = (int)args[0];
-        if (fileid != 1) {
-            *out_err = MB_ENOENT;
+        int ver = 0;
+        mb_errno_t err = arch_copyin(args[1], &ver, sizeof(ver));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_kld_file_info_t info = {};
+        err = mb_kld_stat(fileid, &info);
+        if (mb_is_err(err)) {
+            *out_err = err;
             return true;
         }
         struct kld_file_stat *st =
@@ -327,37 +321,81 @@ bool mb_sys_dispatch_ipc(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         memset(st, 0, sizeof(*st));
-        st->version = sizeof(*st);
-        memcpy(st->name, "kernel", 7U);
-        st->refs = 1;
-        st->id = 1;
-        st->address = (caddr_t)(uintptr_t)0xffffffff80200000ULL;
-        st->size = 4U * 1024U * 1024U;
-        memcpy(st->pathname, "/boot/kernel/kernel", 20U);
-        *out_err = arch_copyout(st, args[1], sizeof(*st));
+        size_t copy_sz =
+            (ver == (int)sizeof(struct kld_file_stat) || ver == 0) ? sizeof(*st) : (size_t)ver;
+        if (copy_sz > sizeof(*st)) {
+            copy_sz = sizeof(*st);
+        }
+        st->version = (int)copy_sz;
+        size_t nl = strnlen(info.name, sizeof(st->name) - 1U);
+        memcpy(st->name, info.name, nl);
+        st->refs = info.refs;
+        st->id = info.id;
+        st->address = (caddr_t)(uintptr_t)info.address;
+        st->size = info.size;
+        size_t pl = strnlen(info.pathname, sizeof(st->pathname) - 1U);
+        memcpy(st->pathname, info.pathname, pl);
+        *out_err = arch_copyout(st, args[1], copy_sz);
         mb_kfree(st, sizeof(*st), alignof(struct kld_file_stat));
         ret->r0 = 0ULL;
         return true;
     }
 
     case SYS_kldfirstmod: {
-        int fileid = (int)args[0];
-        if (fileid != 1) {
+        int mid = mb_kld_firstmod((int)args[0]);
+        if (mid < 0) {
             *out_err = MB_ENOENT;
+        } else {
+            ret->r0 = (uint64_t)(uint32_t)mid;
+        }
+        return true;
+    }
+
+    case SYS_kldsym: {
+        int fileid = (int)args[0];
+        int cmd = (int)args[1];
+        if (cmd != KLDSYM_LOOKUP) {
+            *out_err = MB_EINVAL;
             return true;
         }
-        ret->r0 = 1ULL;
+        struct kld_sym_lookup lu = {};
+        mb_errno_t err = arch_copyin(args[2], &lu, sizeof(lu));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        if (lu.version != (int)sizeof(lu) || lu.symname == nullptr) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        char sname[128] = {};
+        err = arch_copyinstr((uint64_t)(uintptr_t)lu.symname, sname, sizeof(sname), nullptr);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        uint64_t addr = 0ULL;
+        size_t sz = 0U;
+        err = mb_kld_sym_lookup(fileid, sname, &addr, &sz);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        lu.symvalue = (u_long)addr;
+        lu.symsize = sz;
+        *out_err = arch_copyout(&lu, args[2], sizeof(lu));
+        ret->r0 = 0ULL;
         return true;
     }
 
     case SYS_modfind: {
-        char name[64] = {};
+        char name[128] = {};
         mb_errno_t err = arch_copyinstr(args[0], name, sizeof(name), nullptr);
         if (mb_is_err(err)) {
             *out_err = err;
             return true;
         }
-        int id = find_builtin_mod(name);
+        int id = mb_kld_mod_find(name);
         if (id < 0) {
             *out_err = MB_ENOENT;
         } else {
@@ -366,54 +404,76 @@ bool mb_sys_dispatch_ipc(mb_proc_t *MB_NONNULL p, uint32_t num,
         return true;
     }
 
+    case SYS_modnext: {
+        int nxt = mb_kld_mod_next((int)args[0]);
+        ret->r0 = (uint64_t)(uint32_t)nxt;
+        return true;
+    }
+
     case SYS_modfnext: {
-        int cur = (int)args[0];
-        if (cur >= 0 && (size_t)cur < MB_ARRAY_LEN(k_builtin_mods)) {
-            ret->r0 = (uint64_t)(uint32_t)(cur + 1);
-        } else {
-            ret->r0 = 0ULL;
-        }
+        int nxt = mb_kld_mod_fnext((int)args[0]);
+        ret->r0 = (uint64_t)(uint32_t)nxt;
         return true;
     }
 
     case SYS_modstat: {
-        int modid = (int)args[0];
-        if (modid <= 0 || (size_t)modid > MB_ARRAY_LEN(k_builtin_mods)) {
-            *out_err = MB_ENOENT;
+        mb_kld_mod_info_t info = {};
+        mb_errno_t err = mb_kld_mod_stat((int)args[0], &info);
+        if (mb_is_err(err)) {
+            *out_err = err;
             return true;
         }
         struct module_stat ms = {};
         ms.version = sizeof(ms);
-        const char *nm = k_builtin_mods[modid - 1];
-        size_t nl = strnlen(nm, sizeof(ms.name) - 1U);
-        memcpy(ms.name, nm, nl);
-        ms.refs = 1;
-        ms.id = modid;
+        size_t nl = strnlen(info.name, sizeof(ms.name) - 1U);
+        memcpy(ms.name, info.name, nl);
+        ms.refs = info.refs;
+        ms.id = info.id;
         *out_err = arch_copyout(&ms, args[1], sizeof(ms));
         ret->r0 = 0ULL;
         return true;
     }
 
     case SYS_kldload: {
-        char name[64] = {};
-        mb_errno_t err = arch_copyinstr(args[0], name, sizeof(name), nullptr);
+        mb_cred_t *cr = mb_proc_get_cred(p);
+        bool is_root = (cr->euid == 0U);
+        mb_cred_release(cr);
+        if (!is_root) {
+            *out_err = MB_EPERM;
+            return true;
+        }
+        char path[256] = {};
+        mb_errno_t err = arch_copyinstr(args[0], path, sizeof(path), nullptr);
         if (mb_is_err(err)) {
             *out_err = err;
             return true;
         }
-        if (find_builtin_mod(name) > 0) {
-            *out_err = MB_EEXIST;
-        } else {
-            /* Dynamic .ko loading is Track K1; report ENOENT cleanly as stock does for missing modules. */
-            *out_err = MB_ENOENT;
-        }
+        int fid = -1;
+        err = mb_kld_load_file(path, &fid, ctx);
+        *out_err = err;
+        ret->r0 = mb_is_ok(err) ? (uint64_t)(uint32_t)fid : 0ULL;
         return true;
     }
 
     case SYS_kldunload:
-    case SYS_kldunloadf:
-        *out_err = MB_EBUSY;
+    case SYS_kldunloadf: {
+        mb_cred_t *cr = mb_proc_get_cred(p);
+        bool is_root = (cr->euid == 0U);
+        mb_cred_release(cr);
+        if (!is_root) {
+            *out_err = MB_EPERM;
+            return true;
+        }
+        int fileid = (int)args[0];
+        int flags = (num == SYS_kldunloadf) ? (int)args[1] : LINKER_UNLOAD_NORMAL;
+        if (flags != LINKER_UNLOAD_NORMAL && flags != LINKER_UNLOAD_FORCE) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        *out_err = mb_kld_unload(fileid, flags == LINKER_UNLOAD_FORCE, ctx);
+        ret->r0 = 0ULL;
         return true;
+    }
 
     default:
         return false;

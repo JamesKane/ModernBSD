@@ -21,5 +21,6 @@ mb_c_module(lib_core
     src/accel.c
     src/input.c
     src/sound.c
+    src/kld.c
   DEPS foundation
 )

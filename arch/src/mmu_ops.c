@@ -117,3 +117,34 @@ void arch_tlb_invl_remote(mb_kvaddr_t va, size_t pages, const mb_cpu_set_t *MB_N
                      : "memory");
 #endif
 }
+
+void arch_icache_sync(mb_kvaddr_t va, size_t len) {
+#if defined(__x86_64__)
+    (void)va;
+    (void)len;
+#elif defined(__aarch64__)
+    uint64_t start = va.raw & ~63ULL;
+    uint64_t end = va.raw + len;
+    for (uint64_t p = start; p < end; p += 64ULL) {
+        /* Sound: clean data cache line to Point of Unification before instruction fetch. */
+        __asm__ volatile("dc cvau, %0" : : "r"(p) : "memory");
+    }
+    /* Sound: ensure D-cache cleans complete and broadcast I-cache invalidation across CPUs. */
+    __asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" : : : "memory");
+#elif defined(__riscv)
+    (void)va;
+    (void)len;
+    /* Sound: fence.i synchronizes instruction fetch stream on local hart. */
+    __asm__ volatile("fence.i" : : : "memory");
+    /* Sound: SBI RFNC calling convention uses a0..a7 registers. */
+    register unsigned long a0 __asm__("a0") = 0UL;
+    /* Sound: hart_mask_base = -1 broadcasts remote_fence_i to all online harts. */
+    register unsigned long a1 __asm__("a1") = ~0UL;
+    /* Sound: FID 0 = sbi_remote_fence_i in a6. */
+    register unsigned long a6 __asm__("a6") = 0UL;
+    /* Sound: EID 0x52464e43 (RFNC) in a7. */
+    register unsigned long a7 __asm__("a7") = 0x52464e43UL;
+    /* Sound: SBI remote_fence_i synchronizes instruction caches across all harts. */
+    __asm__ volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+#endif
+}

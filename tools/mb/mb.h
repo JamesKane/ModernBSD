@@ -91,6 +91,7 @@ int cmd_metaltest(int argc, char **argv);
 int cmd_powertest(int argc, char **argv);
 int cmd_heterotest(int argc, char **argv);
 int cmd_avtest(int argc, char **argv);
+int cmd_modtest(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
 int cmd_metalimg(int argc, char **argv);
 

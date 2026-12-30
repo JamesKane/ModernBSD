@@ -52,3 +52,4 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | M8 | [`media-interface`](media-interface.md) | Accepted & implemented (2026-12-30) |
 | H1–H2 | [`input`](input.md) | Accepted & implemented (2026-12-30) |
 | H3 | [`sound`](sound.md) | Accepted & implemented (2026-12-30) |
+| K1 | [`module-linking`](module-linking.md) | Accepted & implemented (2026-12-30) |

@@ -2,7 +2,7 @@
 
 mb_c_module(kernel_image
   LAYER 7
-  SOURCES src/main.c
+  SOURCES src/main.c src/ksymtab.c
   DEPS foundation arch machine core drivers services syscall_contract abi_freebsd abi_netlink
 )
 

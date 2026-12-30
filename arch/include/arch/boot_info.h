@@ -10,6 +10,20 @@
 
 #include <mb/types.h>
 
+constexpr size_t MB_MAX_PRELOAD_MODS = 16U;
+
+typedef struct {
+    const char *MB_NULLABLE name;
+    const char *MB_NULLABLE type;
+    mb_kvaddr_t addr;
+    uint64_t size;
+    uint64_t dynamic_off;
+    bool has_dynamic;
+    const void *MB_NULLABLE elfhdr;
+    const void *MB_NULLABLE shdr;
+    uint64_t shdr_size;
+} mb_preload_mod_t;
+
 typedef struct {
     const char *MB_NULLABLE kernel_name;
     const char *MB_NULLABLE kernel_type;
@@ -41,6 +55,8 @@ typedef struct {
     bool has_mfs_root;
     mb_kvaddr_t mfs_root_addr;
     uint64_t mfs_root_size;
+    mb_preload_mod_t preloads[MB_MAX_PRELOAD_MODS];
+    uint32_t preload_count;
     uint32_t module_count;
     uint32_t record_count;
 } mb_boot_info_t;

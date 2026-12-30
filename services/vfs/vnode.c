@@ -29,6 +29,232 @@ typedef struct {
 static vfs_mount_edge_t g_mount_edges[16];
 static size_t g_mount_edge_count = 0U;
 
+/* Dead vnode ops substituted when a dynamic filesystem module is force-unmounted. */
+static mb_errno_t dead_lookup(mb_vnode_t *MB_NONNULL d, const char *MB_NONNULL n,
+                              mb_vnode_t *MB_NULLABLE *MB_NONNULL o) {
+    (void)d;
+    (void)n;
+    (void)o;
+    return MB_ENXIO;
+}
+
+static mb_errno_t dead_read(mb_vnode_t *MB_NONNULL v, uint64_t off, void *MB_NONNULL b, size_t l,
+                            size_t *MB_NONNULL o, mb_sleepable_t *MB_NONNULL c) {
+    (void)v;
+    (void)off;
+    (void)b;
+    (void)l;
+    (void)o;
+    (void)c;
+    return MB_ENXIO;
+}
+
+static mb_errno_t dead_write(mb_vnode_t *MB_NONNULL v, uint64_t off, const void *MB_NONNULL b,
+                             size_t l, size_t *MB_NONNULL o, mb_sleepable_t *MB_NONNULL c) {
+    (void)v;
+    (void)off;
+    (void)b;
+    (void)l;
+    (void)o;
+    (void)c;
+    return MB_ENXIO;
+}
+
+static mb_errno_t dead_getattr(mb_vnode_t *MB_NONNULL v, mb_vattr_t *MB_NONNULL o) {
+    (void)v;
+    (void)o;
+    return MB_ENXIO;
+}
+
+static mb_errno_t dead_readdir(mb_vnode_t *MB_NONNULL d, uint64_t i, mb_dirent_info_t *MB_NONNULL o,
+                               bool *MB_NONNULL e) {
+    (void)d;
+    (void)i;
+    (void)o;
+    *e = true;
+    return MB_ENXIO;
+}
+
+static const mb_vops_t g_dead_vops = {
+    .lookup = dead_lookup,
+    .read = dead_read,
+    .write = dead_write,
+    .getattr = dead_getattr,
+    .readdir = dead_readdir,
+};
+
+constexpr size_t VFS_MAX_DYN_FS = 16U;
+
+typedef struct {
+    bool active;
+    mb_fs_ops_t ops;
+    mb_lease_t *MB_NULLABLE mod_lease;
+} vfs_dyn_fs_t;
+
+static mb_spinlock_t g_dyn_fs_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_VFS);
+static vfs_dyn_fs_t g_dyn_fs[VFS_MAX_DYN_FS] MB_GUARDED_BY(g_dyn_fs_lock);
+
+void mb_mount_init_dynamic(mb_mount_t *MB_NONNULL mnt, mb_lease_t *MB_NONNULL mod_lease) {
+    mnt->mod_lease = mod_lease;
+    mnt->vnodes_tracked = true;
+    mnt->unmounted = false;
+    mb_spin_init_rank(&mnt->vnode_lock, MB_RANK_VFS);
+    mb_list_init(&mnt->vnodes);
+}
+
+mb_errno_t mb_vfs_register_fs(const mb_fs_ops_t *MB_NONNULL ops, mb_lease_t *MB_NONNULL mod_lease)
+    MB_REQUIRES(!&g_dyn_fs_lock) {
+    if (ops->fstype[0] == '\0' || ops->mount == nullptr) {
+        return MB_EINVAL;
+    }
+    mb_spin_lock(&g_dyn_fs_lock);
+    for (size_t i = 0U; i < VFS_MAX_DYN_FS; i++) {
+        if (g_dyn_fs[i].active && strcmp(g_dyn_fs[i].ops.fstype, ops->fstype) == 0) {
+            mb_spin_unlock(&g_dyn_fs_lock);
+            return MB_EEXIST;
+        }
+    }
+    for (size_t i = 0U; i < VFS_MAX_DYN_FS; i++) {
+        if (!g_dyn_fs[i].active) {
+            g_dyn_fs[i].active = true;
+            g_dyn_fs[i].ops = *ops;
+            g_dyn_fs[i].mod_lease = mod_lease;
+            mb_spin_unlock(&g_dyn_fs_lock);
+            return MB_OK;
+        }
+    }
+    mb_spin_unlock(&g_dyn_fs_lock);
+    return MB_ENOMEM;
+}
+
+size_t mb_vfs_fs_active_mounts(const char *MB_NONNULL fstype) {
+    size_t cnt = 0U;
+    for (size_t i = 0U; i < g_mount_edge_count; i++) {
+        mb_mount_t *m = g_mount_edges[i].child_mnt;
+        if (m != nullptr && strcmp(m->fstype, fstype) == 0) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static void revoke_dynamic_mount_vnodes(mb_mount_t *MB_NONNULL mnt) {
+    if (!mnt->vnodes_tracked) {
+        return;
+    }
+    mb_spin_lock(&mnt->vnode_lock);
+    MB_LIST_FOR_EACH(pos, &mnt->vnodes) {
+        mb_vnode_t *vp = MB_CONTAINER_OF(pos, mb_vnode_t, mnt_link);
+        vp->ops = &g_dead_vops;
+        vp->priv = nullptr;
+        atomic_store_explicit(&vp->state, (uint8_t)MB_VSTATE_DEAD, memory_order_release);
+    }
+    mb_spin_unlock(&mnt->vnode_lock);
+}
+
+mb_errno_t mb_vfs_mount_dynamic(const char *MB_NONNULL fstype, const char *MB_NONNULL from,
+                                mb_vnode_t *MB_NONNULL covered, const char *MB_NONNULL mountpoint,
+                                bool read_only, mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt)
+    MB_REQUIRES(!&g_dyn_fs_lock) {
+    mb_fs_ops_t ops = {};
+    mb_lease_t *ml = nullptr;
+    mb_spin_lock(&g_dyn_fs_lock);
+    for (size_t i = 0U; i < VFS_MAX_DYN_FS; i++) {
+        if (g_dyn_fs[i].active && strcmp(g_dyn_fs[i].ops.fstype, fstype) == 0 &&
+            g_dyn_fs[i].mod_lease != nullptr) {
+            mb_errno_t gerr = mb_lease_enter(g_dyn_fs[i].mod_lease);
+            if (mb_is_err(gerr)) {
+                mb_spin_unlock(&g_dyn_fs_lock);
+                return gerr;
+            }
+            ops = g_dyn_fs[i].ops;
+            ml = g_dyn_fs[i].mod_lease;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_dyn_fs_lock);
+    if (ml == nullptr) {
+        return MB_ENODEV;
+    }
+    mb_errno_t err = ops.mount(from, covered, mountpoint, read_only, ml, out_mnt);
+    mb_lease_leave(ml);
+    return err;
+}
+
+mb_errno_t mb_vfs_unregister_fs(const char *MB_NONNULL fstype, bool force,
+                                mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+    MB_REQUIRES(!&g_dyn_fs_lock) {
+    if (!force && mb_vfs_fs_active_mounts(fstype) > 0U) {
+        return MB_EBUSY;
+    }
+
+    mb_lease_t *ml = nullptr;
+    mb_spin_lock(&g_dyn_fs_lock);
+    for (size_t i = 0U; i < VFS_MAX_DYN_FS; i++) {
+        if (g_dyn_fs[i].active && strcmp(g_dyn_fs[i].ops.fstype, fstype) == 0) {
+            ml = g_dyn_fs[i].mod_lease;
+            g_dyn_fs[i].active = false;
+            g_dyn_fs[i].mod_lease = nullptr;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_dyn_fs_lock);
+
+    /* Close & drain the module's lease gate so zero vnode calls remain inside the .ko. */
+    if (ml != nullptr) {
+        mb_gate_close(&ml->gate);
+        (void)mb_gate_drain(&ml->gate, 100000ULL);
+    }
+
+    /* Force-unmount every active mount of this filesystem and revoke any open FDs' vnodes. */
+    for (;;) {
+        mb_mount_t *target = nullptr;
+        for (size_t i = 0U; i < g_mount_edge_count; i++) {
+            mb_mount_t *m = g_mount_edges[i].child_mnt;
+            if (m != nullptr && strcmp(m->fstype, fstype) == 0) {
+                target = m;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            break;
+        }
+        mb_vfs_unregister_mount(target);
+        mb_vnode_t *root_vp = target->root;
+        target->root = nullptr;
+        mb_vnode_t *cov_vp = target->covered;
+        target->covered = nullptr;
+        if (target->unmount != nullptr) {
+            (void)target->unmount(target, true, ctx);
+        }
+        revoke_dynamic_mount_vnodes(target);
+        atomic_thread_fence(memory_order_seq_cst);
+        target->mod_lease = nullptr;
+        target->unmount = nullptr;
+        target->sync = nullptr;
+        target->statfs = nullptr;
+        if (root_vp != nullptr) {
+            mb_vnode_release(root_vp);
+        }
+        if (cov_vp != nullptr) {
+            mb_vnode_release(cov_vp);
+        }
+        bool empty = true;
+        if (target->vnodes_tracked) {
+            mb_spin_lock(&target->vnode_lock);
+            target->unmounted = true;
+            empty = mb_list_empty(&target->vnodes);
+            mb_spin_unlock(&target->vnode_lock);
+        } else {
+            target->unmounted = true;
+        }
+        if (empty) {
+            mb_kfree(target, sizeof(mb_mount_t), alignof(mb_mount_t));
+        }
+    }
+    return MB_OK;
+}
+
 void mb_vfs_register_mount(mb_vnode_t *MB_NONNULL covered, mb_mount_t *MB_NONNULL mnt) {
     covered->mounted_here = mnt;
     if (g_mount_edge_count < MB_ARRAY_LEN(g_mount_edges)) {
@@ -124,16 +350,37 @@ mb_errno_t mb_vfs_unmount(const char *MB_NONNULL mountpoint, bool force,
                 (void)m->sync(m, ctx);
             }
             mb_vfs_unregister_mount(m);
+            mb_vnode_t *root_vp = m->root;
+            m->root = nullptr;
+            mb_vnode_t *cov_vp = m->covered;
+            m->covered = nullptr;
             mb_errno_t err = (m->unmount != nullptr) ? m->unmount(m, force, ctx) : MB_OK;
-            if (m->root != nullptr) {
-                mb_vnode_release(m->root);
-                m->root = nullptr;
+            if (m->vnodes_tracked) {
+                revoke_dynamic_mount_vnodes(m);
+                atomic_thread_fence(memory_order_seq_cst);
+                m->mod_lease = nullptr;
+                m->unmount = nullptr;
+                m->sync = nullptr;
+                m->statfs = nullptr;
             }
-            if (m->covered != nullptr) {
-                mb_vnode_release(m->covered);
-                m->covered = nullptr;
+            if (root_vp != nullptr) {
+                mb_vnode_release(root_vp);
             }
-            mb_kfree(m, sizeof(mb_mount_t), alignof(mb_mount_t));
+            if (cov_vp != nullptr) {
+                mb_vnode_release(cov_vp);
+            }
+            bool can_free = true;
+            if (m->vnodes_tracked) {
+                mb_spin_lock(&m->vnode_lock);
+                m->unmounted = true;
+                can_free = mb_list_empty(&m->vnodes);
+                mb_spin_unlock(&m->vnode_lock);
+            } else {
+                m->unmounted = true;
+            }
+            if (can_free) {
+                mb_kfree(m, sizeof(mb_mount_t), alignof(mb_mount_t));
+            }
             return err;
         }
     }
@@ -216,6 +463,12 @@ mb_vnode_t *MB_NULLABLE mb_vnode_alloc(mb_mount_t *MB_NONNULL mnt, enum mb_vtype
     vp->ops = ops;
     vp->priv = priv;
     mb_spin_init_rank(&vp->lock, MB_RANK_VFS);
+    mb_list_init(&vp->mnt_link);
+    if (mnt->vnodes_tracked) {
+        mb_spin_lock(&mnt->vnode_lock);
+        mb_list_push_back(&mnt->vnodes, &vp->mnt_link);
+        mb_spin_unlock(&mnt->vnode_lock);
+    }
     return vp;
 }
 
@@ -243,12 +496,33 @@ void mb_vnode_release(mb_vnode_t *MB_NONNULL vp) {
     if (!mb_ref_release(&vp->refs)) {
         return;
     }
+    mb_mount_t *mnt = vp->mount;
     atomic_store_explicit(&vp->state, (uint8_t)MB_VSTATE_RECLAIMING, memory_order_release);
     if (vp->ops->reclaim != nullptr) {
-        vp->ops->reclaim(vp);
+        mb_lease_t *ml = mnt->mod_lease;
+        if (ml == nullptr) {
+            vp->ops->reclaim(vp);
+        } else if (mb_is_ok(mb_lease_enter(ml))) {
+            vp->ops->reclaim(vp);
+            mb_lease_leave(ml);
+        }
     }
     atomic_store_explicit(&vp->state, (uint8_t)MB_VSTATE_DEAD, memory_order_release);
+    bool free_mnt = false;
+    if (mnt->vnodes_tracked) {
+        mb_spin_lock(&mnt->vnode_lock);
+        if (!mb_list_empty(&vp->mnt_link)) {
+            mb_list_remove(&vp->mnt_link);
+        }
+        if (mnt->unmounted && mb_list_empty(&mnt->vnodes)) {
+            free_mnt = true;
+        }
+        mb_spin_unlock(&mnt->vnode_lock);
+    }
     mb_zone_free(g_vnode_zone, vp);
+    if (free_mnt) {
+        mb_kfree(mnt, sizeof(mb_mount_t), alignof(mb_mount_t));
+    }
 }
 
 static mb_mount_t *MB_NULLABLE find_mounted_here(const mb_vnode_t *MB_NONNULL vp) {
@@ -369,7 +643,12 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
         }
         mb_vnode_t *next = mb_nc_lookup(cur, comp);
         if (next == nullptr) {
-            mb_errno_t err = cur->ops->lookup(cur, comp, &next);
+            mb_lease_t *vml = nullptr;
+            mb_errno_t err = mb_vnode_enter_lease(cur, &vml);
+            if (mb_is_ok(err)) {
+                err = cur->ops->lookup(cur, comp, &next);
+                mb_vnode_leave_lease(vml);
+            }
             if (mb_is_err(err) || next == nullptr) {
                 mb_vnode_release(cur);
                 return mb_is_err(err) ? err : MB_ENOENT;
@@ -512,7 +791,12 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
             mb_vnode_release(dir);
             return MB_EROFS;
         }
-        err = dir->ops->create(dir, leaf, mode & 07777U, uid, gid, &vp);
+        mb_lease_t *vml = nullptr;
+        err = mb_vnode_enter_lease(dir, &vml);
+        if (mb_is_ok(err)) {
+            err = dir->ops->create(dir, leaf, mode & 07777U, uid, gid, &vp);
+            mb_vnode_leave_lease(vml);
+        }
         mb_vnode_release(dir);
         if (mb_is_err(err) || vp == nullptr) {
             return mb_is_err(err) ? err : MB_EIO;

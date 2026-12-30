@@ -65,6 +65,19 @@ void mb_pci_isolate_dev(void *MB_NULLABLE pci_dev_ctx);
 [[nodiscard]] mb_errno_t mb_pci_force_unbind_blk(uint32_t unit,
                                                  uint32_t *MB_NONNULL out_ledger_rem);
 
+/* Dynamic PCI driver registration for loadable .ko modules (Track K1 / GPU drivers). */
+typedef struct mb_pci_driver_ops {
+    const char *MB_NONNULL name;
+    bool (*MB_NONNULL match)(const mb_pci_dev_t *MB_NONNULL dev);
+    mb_errno_t (*MB_NONNULL attach)(const mb_pci_dev_t *MB_NONNULL dev,
+                                    mb_lease_t *MB_NONNULL parent_lease,
+                                    mb_lease_t *MB_NULLABLE *MB_NULLABLE out_dev_lease);
+} mb_pci_driver_ops_t;
+
+[[nodiscard]] mb_errno_t mb_pci_register_driver(const mb_pci_driver_ops_t *MB_NONNULL drv,
+                                                mb_lease_t *MB_NONNULL mod_lease);
+void mb_pci_unregister_driver(const mb_pci_driver_ops_t *MB_NONNULL drv);
+
 /* Internal driver probe hooks called by pci.c during enumeration. */
 [[nodiscard]] mb_errno_t mb_virtio_blk_attach(const mb_pci_dev_t *MB_NONNULL d);
 [[nodiscard]] mb_errno_t mb_virtio_rng_attach(const mb_pci_dev_t *MB_NONNULL d);

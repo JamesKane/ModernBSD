@@ -165,6 +165,10 @@ void *MB_NONNULL mb_mem_phys_to_va(mb_paddr_t pa) {
     return kv_to_ptr(arch_phys_to_direct(pa));
 }
 
+void *MB_NONNULL mb_kmap_va_to_ptr(mb_kvaddr_t va) {
+    return kv_to_ptr(va);
+}
+
 static uint64_t align_up_4k(uint64_t v) {
     return (v + 4095ULL) & ~4095ULL;
 }
@@ -185,12 +189,20 @@ mb_errno_t mb_mem_init(const mb_boot_info_t *MB_NONNULL info) MB_REQUIRES(!&g_ks
         return err;
     }
 
-    /* Subtract kernel image + loader metadata + DTB + mfs_root range from usable RAM. */
+    /* Subtract kernel image + loader metadata + DTB + mfs_root + preloaded .ko range from RAM. */
     uint64_t end_va_init = align_up_4k(info->kernend.raw);
     if (info->has_mfs_root && info->mfs_root_addr.raw != 0ULL && info->mfs_root_size > 0ULL) {
         uint64_t mfs_end = align_up_4k(info->mfs_root_addr.raw + info->mfs_root_size);
         if (mfs_end > end_va_init) {
             end_va_init = mfs_end;
+        }
+    }
+    for (uint32_t pi = 0U; pi < info->preload_count && pi < MB_MAX_PRELOAD_MODS; pi++) {
+        if (info->preloads[pi].addr.raw != 0ULL && info->preloads[pi].size > 0ULL) {
+            uint64_t pe = align_up_4k(info->preloads[pi].addr.raw + info->preloads[pi].size);
+            if (pe > end_va_init) {
+                end_va_init = pe;
+            }
         }
     }
     uint64_t kern_span = end_va_init - g_image_va_base;
@@ -405,6 +417,35 @@ fail:
     return MB_ENOMEM;
 }
 
+mb_errno_t mb_kmap_protect(mb_kvaddr_t va, size_t pages, enum mb_prot prot)
+    MB_REQUIRES(!&g_kspace_lock) {
+    if (pages == 0U || va.raw < MB_DYNAMIC_BASE || (va.raw & 4095ULL) != 0ULL) {
+        return MB_EINVAL;
+    }
+    mb_spin_lock(&g_kspace_lock);
+    for (size_t i = 0U; i < pages; i++) {
+        mb_kvaddr_t pva = { va.raw + i * 4096ULL };
+        mb_pte_decoded_t dec = {};
+        if (!mb_pt_lookup(&g_layout, &g_pt_ops, g_kernel_root_pa, pva, &dec, nullptr) ||
+            dec.kind != MB_PTE_LEAF) {
+            mb_spin_unlock(&g_kspace_lock);
+            return MB_ENOENT;
+        }
+        mb_errno_t err = mb_pt_map(&g_layout, &g_pt_ops, g_kernel_root_pa, pva, dec.pa, 4096ULL,
+                                   prot, dec.memtype, false, true);
+        if (mb_is_err(err)) {
+            mb_spin_unlock(&g_kspace_lock);
+            return err;
+        }
+    }
+    mb_spin_unlock(&g_kspace_lock);
+    if (prot == MB_PROT_RX) {
+        arch_icache_sync(va, pages * 4096U);
+    }
+    mb_tlb_shootdown(va, pages);
+    return MB_OK;
+}
+
 mb_errno_t mb_kmap_device(mb_paddr_t pa, size_t size, enum mb_memtype memtype,
                           mb_kvaddr_t *MB_NONNULL out_va) MB_REQUIRES(!&g_kspace_lock) {
     if (size == 0U) {
@@ -453,28 +494,33 @@ void mb_kmap_end(mb_kvaddr_t va, size_t pages, bool free_frames) MB_REQUIRES(!&g
     uint32_t slot = (uint32_t)((base_va - MB_DYNAMIC_BASE) / MB_STACK_SLOT_SIZE);
     uint32_t order = pages_to_slot_order(pages);
 
-    /* Collect backing frames if requested, clear PTEs, shootdown, THEN free frames & slots. */
+    /* Unmap and collect backing frames in 64-page batches so large modules never leak frames. */
     mb_paddr_t to_free[64];
-    size_t n_free = 0U;
+    for (size_t off = 0U; off < pages; off += 64U) {
+        size_t chunk = (pages - off < 64U) ? (pages - off) : 64U;
+        size_t n_free = 0U;
+        uint64_t chunk_va = base_va + off * 4096ULL;
 
-    mb_spin_lock(&g_kspace_lock);
-    if (free_frames) {
-        for (size_t i = 0U; i < pages; i++) {
-            mb_pte_decoded_t dec = {};
-            if (mb_pt_lookup(&g_layout, &g_pt_ops, g_kernel_root_pa,
-                             (mb_kvaddr_t){ base_va + i * 4096ULL }, &dec, nullptr) &&
-                dec.kind == MB_PTE_LEAF && n_free < MB_ARRAY_LEN(to_free)) {
-                to_free[n_free++] = dec.pa;
+        mb_spin_lock(&g_kspace_lock);
+        if (free_frames) {
+            for (size_t i = 0U; i < chunk; i++) {
+                mb_pte_decoded_t dec = {};
+                if (mb_pt_lookup(&g_layout, &g_pt_ops, g_kernel_root_pa,
+                                 (mb_kvaddr_t){ chunk_va + i * 4096ULL }, &dec, nullptr) &&
+                    dec.kind == MB_PTE_LEAF) {
+                    to_free[n_free++] = dec.pa;
+                }
             }
         }
-    }
-    mb_pt_unmap(&g_layout, &g_pt_ops, g_kernel_root_pa, (mb_kvaddr_t){ base_va }, pages * 4096ULL);
-    mb_spin_unlock(&g_kspace_lock);
+        mb_pt_unmap(&g_layout, &g_pt_ops, g_kernel_root_pa, (mb_kvaddr_t){ chunk_va },
+                    chunk * 4096ULL);
+        mb_spin_unlock(&g_kspace_lock);
 
-    mb_tlb_shootdown((mb_kvaddr_t){ base_va }, pages);
+        mb_tlb_shootdown((mb_kvaddr_t){ chunk_va }, chunk);
 
-    for (size_t i = 0U; i < n_free; i++) {
-        mb_frame_free(to_free[i], MB_USE_KMAP);
+        for (size_t i = 0U; i < n_free; i++) {
+            mb_frame_free(to_free[i], MB_USE_KMAP);
+        }
     }
 
     mb_spin_lock(&g_kspace_lock);
