@@ -645,6 +645,24 @@ mb_errno_t mb_jail_set_hostid(const mb_cred_t *MB_NONNULL cred, uint64_t hostid)
     return MB_OK;
 }
 
+void mb_jail_get_name(uint32_t jid, char *MB_NONNULL out, size_t cap) MB_REQUIRES(!&g_jail_spin) {
+    if (cap == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (!g_jail_ready) {
+        return;
+    }
+    mb_spin_lock(&g_jail_spin);
+    const mb_prison_t *pr = prison_find_by_jid_locked(jid, true);
+    if (pr != nullptr) {
+        size_t nl = strnlen(pr->name, cap - 1U);
+        memcpy(out, pr->name, nl);
+        out[nl] = '\0';
+    }
+    mb_spin_unlock(&g_jail_spin);
+}
+
 size_t mb_jail_list_visible(uint32_t viewer_jid, mb_jail_snapshot_t *MB_NONNULL out, size_t max_out)
     MB_REQUIRES(!&g_jail_spin) {
     if (!g_jail_ready || max_out == 0U) {

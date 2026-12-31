@@ -79,6 +79,7 @@ void mb_jail_get_host_str(uint32_t jid, enum mb_jail_host_param which, char *MB_
                                               const char *MB_NONNULL val);
 uint64_t mb_jail_get_hostid(uint32_t jid);
 [[nodiscard]] mb_errno_t mb_jail_set_hostid(const mb_cred_t *MB_NONNULL cred, uint64_t hostid);
+void mb_jail_get_name(uint32_t jid, char *MB_NONNULL out, size_t cap);
 size_t mb_jail_list_visible(uint32_t viewer_jid, mb_jail_snapshot_t *MB_NONNULL out, size_t max_out);
 
 /* Core jail operations (invoked by Layer 6 sys_jail.c). */

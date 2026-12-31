@@ -17,6 +17,7 @@
 #include <mb/list.h>
 #include <mb/sync.h>
 #include <mb/types.h>
+#include <services/security.h>
 #include <services/tty.h>
 #include <services/vfs.h>
 
@@ -64,6 +65,8 @@ typedef struct mb_cred {
     bool issetugid;
     char login[32];
     char loginclass[32];
+    mb_audit_info_t audit;
+    mb_mac_label_t mac;
 } mb_cred_t;
 
 mb_cred_t *MB_NULLABLE mb_cred_create_root(void);

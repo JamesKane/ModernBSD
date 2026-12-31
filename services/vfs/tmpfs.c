@@ -483,11 +483,20 @@ static mb_errno_t tmpfs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNUL
     return MB_OK;
 }
 
-static mb_errno_t tmpfs_setattr(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode) {
+static mb_errno_t tmpfs_setattr(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode,
+                                uint32_t uid, bool set_uid, uint32_t gid, bool set_gid) {
     tmpfs_node_t *n = (tmpfs_node_t *)vp->priv;
-    if (set_mode) {
+    if (set_mode || set_uid || set_gid) {
         mb_spin_lock(&n->lock);
-        n->mode = mode & 07777U;
+        if (set_mode) {
+            n->mode = mode & 07777U;
+        }
+        if (set_uid) {
+            n->uid = uid;
+        }
+        if (set_gid) {
+            n->gid = gid;
+        }
         mb_spin_unlock(&n->lock);
     }
     return MB_OK;

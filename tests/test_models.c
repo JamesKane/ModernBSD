@@ -4045,6 +4045,262 @@ static bool run_m40_vnet_ifmove_destroy_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 41: Track C2 /dev/auditpipe broadcast enqueue vs concurrent close
+ * ========================================================================= */
+
+static bool g_m41_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_registered;
+    uint32_t w_refs;
+    uint32_t w_freed;
+    uint32_t w_uaf;
+} m41_auditpipe_t;
+
+static void m41_init(chk_engine_t *eng, void *raw) {
+    m41_auditpipe_t *c = (m41_auditpipe_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_registered = chk_word_alloc(eng, 1ULL);
+    c->w_refs = chk_word_alloc(eng, 1ULL);
+    c->w_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m41_broadcast(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m41_auditpipe_t *c = (m41_auditpipe_t *)raw;
+    bool got = false;
+    m21_lock(eng, c->w_lock);
+    if (chk_word_load(eng, c->w_registered, CHK_MO_ACQUIRE) != 0ULL) {
+        if (g_m41_bug) {
+            got = true; /* Bug: no retain before unlock */
+        } else {
+            uint64_t r = chk_word_load(eng, c->w_refs, CHK_MO_ACQUIRE);
+            if (r > 0ULL && chk_word_cas(eng, c->w_refs, &r, r + 1ULL, CHK_MO_ACQ_REL)) {
+                got = true;
+            }
+        }
+    }
+    m21_unlock(eng, c->w_lock);
+    if (!got) {
+        return;
+    }
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_freed, CHK_MO_ACQUIRE) != 0ULL) {
+        chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    if (!g_m41_bug) {
+        if (chk_word_fetch_add(eng, c->w_refs, (uint64_t)-1LL, CHK_MO_ACQ_REL) == 1ULL) {
+            chk_word_store(eng, c->w_freed, 1ULL, CHK_MO_RELEASE);
+        }
+    }
+}
+
+static void m41_close(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m41_auditpipe_t *c = (m41_auditpipe_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_registered, 0ULL, CHK_MO_RELEASE);
+    m21_unlock(eng, c->w_lock);
+    if (chk_word_fetch_add(eng, c->w_refs, (uint64_t)-1LL, CHK_MO_ACQ_REL) == 1ULL) {
+        chk_word_store(eng, c->w_freed, 1ULL, CHK_MO_RELEASE);
+    }
+}
+
+static void m41_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m41_auditpipe_t *c = (m41_auditpipe_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "auditpipe ring freed while broadcast still active");
+}
+
+static bool run_m41_auditpipe_model(bool bug) {
+    g_m41_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "audit-bcast", .fn = m41_broadcast, .cpu = 0U, .is_irq = false },
+        { .name = "audit-close", .fn = m41_close, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "audit-pipe-enqueue-vs-close",
+        .state_size = sizeof(m41_auditpipe_t),
+        .init_fn = m41_init,
+        .invariant_fn = m41_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 42: Track C2 MAC ugidfw rule update vs concurrent VFS evaluation
+ * ========================================================================= */
+
+static bool g_m42_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_subj_uid;
+    uint32_t w_mode;
+    uint32_t w_torn;
+} m42_ugidfw_t;
+
+static void m42_init(chk_engine_t *eng, void *raw) {
+    m42_ugidfw_t *c = (m42_ugidfw_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_subj_uid = chk_word_alloc(eng, 1001ULL);
+    c->w_mode = chk_word_alloc(eng, 0ULL); /* uid 1001 -> deny all */
+    c->w_torn = chk_word_alloc(eng, 0ULL);
+}
+
+static void m42_updater(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m42_ugidfw_t *c = (m42_ugidfw_t *)raw;
+    if (!g_m42_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    chk_word_store(eng, c->w_subj_uid, 1002ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_mode, 0777ULL, CHK_MO_SEQ_CST);
+    if (!g_m42_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+}
+
+static void m42_checker(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m42_ugidfw_t *c = (m42_ugidfw_t *)raw;
+    if (!g_m42_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    uint64_t u = chk_word_load(eng, c->w_subj_uid, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    uint64_t m = chk_word_load(eng, c->w_mode, CHK_MO_SEQ_CST);
+    if (!g_m42_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+    /* Consistent pairs are (1001, 0) or (1002, 0777); mixed pair is a torn rule read. */
+    if ((u == 1002ULL && m == 0ULL) || (u == 1001ULL && m == 0777ULL)) {
+        chk_word_store(eng, c->w_torn, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m42_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m42_ugidfw_t *c = (m42_ugidfw_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_torn) == 0ULL,
+               "ugidfw VFS check observed torn rule subject/mode");
+}
+
+static bool run_m42_ugidfw_model(bool bug) {
+    g_m42_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "ugidfw-update", .fn = m42_updater, .cpu = 0U, .is_irq = false },
+        { .name = "ugidfw-check", .fn = m42_checker, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "mac-ugidfw-rule-update-vs-check",
+        .state_size = sizeof(m42_ugidfw_t),
+        .init_fn = m42_init,
+        .invariant_fn = m42_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 43: Track C2 rctl limit check snapshot vs concurrent rule remove
+ * ========================================================================= */
+
+static bool g_m43_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_active;
+    uint32_t w_amount;
+    uint32_t w_viol;
+} m43_rctl_t;
+
+static void m43_init(chk_engine_t *eng, void *raw) {
+    m43_rctl_t *c = (m43_rctl_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_active = chk_word_alloc(eng, 1ULL);
+    c->w_amount = chk_word_alloc(eng, 10ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m43_enforce(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m43_rctl_t *c = (m43_rctl_t *)raw;
+    if (!g_m43_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    uint64_t act = chk_word_load(eng, c->w_active, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    uint64_t amt = chk_word_load(eng, c->w_amount, CHK_MO_SEQ_CST);
+    if (!g_m43_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+    if (act != 0ULL && amt == 0ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m43_remove(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m43_rctl_t *c = (m43_rctl_t *)raw;
+    if (!g_m43_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    chk_word_store(eng, c->w_amount, 0ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_active, 0ULL, CHK_MO_SEQ_CST);
+    if (!g_m43_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+}
+
+static void m43_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m43_rctl_t *c = (m43_rctl_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "rctl enforce observed zeroed amount on active rule during remove");
+}
+
+static bool run_m43_rctl_remove_model(bool bug) {
+    g_m43_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "rctl-enforce", .fn = m43_enforce, .cpu = 0U, .is_irq = false },
+        { .name = "rctl-remove", .fn = m43_remove, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "rctl-limit-check-vs-rule-remove",
+        .state_size = sizeof(m43_rctl_t),
+        .init_fn = m43_init,
+        .invariant_fn = m43_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -4210,6 +4466,18 @@ int main(void) {
     must(run_m40_vnet_ifmove_destroy_model(false), "clean VNET ifmove vs destroy must pass");
     must(!run_m40_vnet_ifmove_destroy_model(true), "planted bug: orphaned interface in destroyed VNET must be caught");
 
-    printf("test_models: 40 kernel models passed, 44/44 planted bugs caught by check/\n");
+    /* 41. Track C2 /dev/auditpipe broadcast enqueue vs concurrent close */
+    must(run_m41_auditpipe_model(false), "clean auditpipe broadcast vs close must pass");
+    must(!run_m41_auditpipe_model(true), "planted bug: unretained auditpipe broadcast UAF must be caught");
+
+    /* 42. Track C2 MAC ugidfw rule update vs concurrent VFS evaluation */
+    must(run_m42_ugidfw_model(false), "clean ugidfw rule update vs check must pass");
+    must(!run_m42_ugidfw_model(true), "planted bug: torn ugidfw rule read must be caught");
+
+    /* 43. Track C2 rctl limit check snapshot vs concurrent rule remove */
+    must(run_m43_rctl_remove_model(false), "clean rctl enforce vs remove must pass");
+    must(!run_m43_rctl_remove_model(true), "planted bug: zeroed amount on active rctl rule must be caught");
+
+    printf("test_models: 43 kernel models passed, 47/47 planted bugs caught by check/\n");
     return 0;
 }

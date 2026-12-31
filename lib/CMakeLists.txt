@@ -26,5 +26,6 @@ mb_c_module(lib_core
     src/radeon.c
     src/i915.c
     src/jail.c
+    src/security.c
   DEPS foundation
 )

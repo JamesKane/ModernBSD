@@ -19,6 +19,7 @@
 #include <services/geom.h>
 #include <services/input.h>
 #include <services/net.h>
+#include <services/security.h>
 #include <services/sound.h>
 
 static mb_errno_t cap_check_relpath(bool cap_mode, const char *MB_NONNULL path) {
@@ -245,10 +246,20 @@ static mb_errno_t do_open_common(mb_proc_t *MB_NONNULL p, int dirfd, uint64_t pa
         return err;
     }
 
+    mb_errno_t rerr = mb_rctl_enforce_proc(p, MB_RCTL_RES_OPENFILES, 1LL);
+    if (mb_is_err(rerr)) {
+        if (start != nullptr) {
+            mb_vnode_release(start);
+        }
+        return rerr;
+    }
+
     mb_spin_lock(&p->lock);
     uint32_t um = p->umask;
     uint32_t uid = p->cred->euid;
     uint32_t gid = p->cred->egid;
+    mb_cred_t *open_cred = p->cred;
+    mb_cred_retain(open_cred);
     mb_spin_unlock(&p->lock);
 
     uint32_t mflags = translate_open_flags(oflags);
@@ -262,6 +273,21 @@ static mb_errno_t do_open_common(mb_proc_t *MB_NONNULL p, int dirfd, uint64_t pa
     }
     mb_file_t *f = nullptr;
     err = mb_vfs_open_at(start, path, mflags, (mode & ~um) & 07777U, uid, gid, &f);
+    if (mb_is_ok(err) && f != nullptr && f->vnode != nullptr) {
+        if ((mflags & MB_O_CREAT) != 0U && !existed) {
+            mb_spin_lock(&f->vnode->lock);
+            f->vnode->mac_biba = open_cred->mac.biba;
+            mb_spin_unlock(&f->vnode->lock);
+        } else {
+            mb_errno_t merr = mb_mac_check_vnode_open(open_cred, f->vnode, mflags);
+            if (mb_is_err(merr)) {
+                mb_file_release(f);
+                f = nullptr;
+                err = merr;
+            }
+        }
+    }
+    mb_cred_release(open_cred);
     if (mb_is_ok(err) && f != nullptr && f->vnode != nullptr) {
         if ((mflags & MB_O_CREAT) != 0U && !existed && f->vnode->parent != nullptr) {
             mb_inotify_emit(f->vnode->mount, f->vnode->ino, f->vnode->parent->ino, MB_IN_CREATE,
@@ -530,6 +556,14 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         mb_errno_t berr = MB_OK;
         if (mb_sys_bpf_ioctl(f, req, arg_ua, &berr)) {
             return berr;
+        }
+        return MB_ENOTTY;
+    }
+
+    if (f->kind == MB_FILE_AUDITPIPE) {
+        mb_errno_t aerr = MB_OK;
+        if (mb_sys_auditpipe_ioctl(f, req, arg_ua, &aerr)) {
+            return aerr;
         }
         return MB_ENOTTY;
     }
@@ -2645,7 +2679,7 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
         }
         if (!mb_is_err(err) && vp != nullptr) {
             if (vp->ops->setattr != nullptr) {
-                err = vp->ops->setattr(vp, mode, true);
+                err = vp->ops->setattr(vp, mode, true, 0U, false, 0U, false);
             }
             mb_vnode_release(vp);
         }
@@ -2662,7 +2696,7 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         if (f->vnode != nullptr && f->vnode->ops->setattr != nullptr) {
-            err = f->vnode->ops->setattr(f->vnode, (uint32_t)args[1], true);
+            err = f->vnode->ops->setattr(f->vnode, (uint32_t)args[1], true, 0U, false, 0U, false);
         }
         mb_file_release(f);
         *out_err = err;
@@ -3040,11 +3074,89 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
         return true;
     }
 
+    case SYS_chown:
+    case SYS_lchown:
+    case SYS_fchownat: {
+        int dirfd = (num == SYS_fchownat) ? (int)args[0] : AT_FDCWD;
+        uint64_t path_ua = (num == SYS_fchownat) ? args[1] : args[0];
+        uint32_t uid = (uint32_t)((num == SYS_fchownat) ? args[2] : args[1]);
+        uint32_t gid = (uint32_t)((num == SYS_fchownat) ? args[3] : args[2]);
+        int flag = (num == SYS_fchownat) ? (int)args[4] : 0;
+        bool follow = (num != SYS_lchown) && ((flag & AT_SYMLINK_NOFOLLOW) == 0);
+        bool set_uid = (uid != UINT32_MAX);
+        bool set_gid = (gid != UINT32_MAX);
+        if (set_uid || set_gid) {
+            mb_cred_t *c = mb_proc_get_cred(p);
+            uint32_t euid = (c != nullptr) ? c->euid : 0U;
+            if (c != nullptr) {
+                mb_cred_release(c);
+            }
+            if (euid != 0U) {
+                *out_err = MB_EPERM;
+                return true;
+            }
+        }
+        char path[256];
+        mb_errno_t err = arch_copyinstr(path_ua, path, sizeof(path), nullptr);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *start = nullptr;
+        err = resolve_dirfd(p, dirfd, path, &start);
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        mb_vnode_t *vp = nullptr;
+        err = mb_vfs_lookup_at(start, path, follow, &vp);
+        if (start != nullptr) {
+            mb_vnode_release(start);
+        }
+        if (!mb_is_err(err) && vp != nullptr) {
+            if (vp->ops->setattr != nullptr) {
+                err = vp->ops->setattr(vp, 0U, false, uid, set_uid, gid, set_gid);
+            }
+            mb_vnode_release(vp);
+        }
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_fchown: {
+        uint32_t uid = (uint32_t)args[1];
+        uint32_t gid = (uint32_t)args[2];
+        bool set_uid = (uid != UINT32_MAX);
+        bool set_gid = (gid != UINT32_MAX);
+        if (set_uid || set_gid) {
+            mb_cred_t *c = mb_proc_get_cred(p);
+            uint32_t euid = (c != nullptr) ? c->euid : 0U;
+            if (c != nullptr) {
+                mb_cred_release(c);
+            }
+            if (euid != 0U) {
+                *out_err = MB_EPERM;
+                return true;
+            }
+        }
+        mb_file_t *f = nullptr;
+        mb_errno_t err = mb_fd_lookup(p->fds, (int)args[0], MB_CAP_FCHMOD, &f);
+        if (mb_is_err(err) || f == nullptr) {
+            *out_err = mb_is_err(err) ? err : MB_EBADF;
+            return true;
+        }
+        if (f->vnode != nullptr && f->vnode->ops->setattr != nullptr) {
+            err = f->vnode->ops->setattr(f->vnode, 0U, false, uid, set_uid, gid, set_gid);
+        }
+        mb_file_release(f);
+        *out_err = err;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
     case SYS_utimensat:
     case SYS_futimens:
-    case SYS_chown:
-    case SYS_fchown:
-    case SYS_fchownat:
         ret->r0 = 0ULL;
         return true;
 

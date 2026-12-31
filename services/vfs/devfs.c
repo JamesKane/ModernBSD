@@ -55,6 +55,7 @@ enum devfs_kind : uint8_t {
     DEV_MIXER = 29,
     DEV_SNDSTAT = 30,
     DEV_CDEV = 31,
+    DEV_AUDITPIPE = 32,
 };
 
 typedef struct {
@@ -81,6 +82,7 @@ static const devfs_entry_t g_devfs_entries[] = {
     { "geom.ctl", DEV_GEOM_CTL, 21ULL, 0640U, 0U },
     { "bpf", DEV_BPF, 22ULL, 0600U, 0U },
     { "bpf0", DEV_BPF, 23ULL, 0600U, 0U },
+    { "auditpipe", DEV_AUDITPIPE, 29ULL, 0600U, 0U },
     { "ukbd0", DEV_UKBD, 24ULL, 0444U, 0U },
     { "acpi", DEV_ACPI, 25ULL, 0644U, 0U },
     { "sndstat", DEV_SNDSTAT, 26ULL, 0444U, 0U },
@@ -1123,6 +1125,14 @@ static bool devfs_is_bpf(mb_vnode_t *MB_NONNULL vp) {
     return pr->kind == DEV_BPF;
 }
 
+static bool devfs_is_auditpipe(mb_vnode_t *MB_NONNULL vp) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    return pr->kind == DEV_AUDITPIPE;
+}
+
 static bool devfs_get_accel_dev(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
                                 uint32_t *MB_NONNULL out_minor) {
     if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
@@ -1200,6 +1210,7 @@ static const mb_vops_t g_devfs_vops = {
     .readdir = devfs_readdir,
     .get_tty = devfs_get_tty,
     .is_bpf = devfs_is_bpf,
+    .is_auditpipe = devfs_is_auditpipe,
     .get_accel_dev = devfs_get_accel_dev,
     .get_av_dev = devfs_get_av_dev,
     .poll = devfs_poll,

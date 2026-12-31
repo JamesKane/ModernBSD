@@ -113,7 +113,12 @@ void mb_syscall_dispatch(mb_trapframe_t *MB_NONNULL tf) {
                    mb_sys_dispatch_net(p, num, args, &ret, &err, &can_sleep) ||
                    mb_sys_dispatch_ipc(p, num, args, &ret, &err, &can_sleep) ||
                    mb_sys_dispatch_jail(p, num, args, &ret, &err, &can_sleep) ||
+                   mb_sys_dispatch_security(p, num, args, tf, &ret, &err, &can_sleep) ||
                    mb_sys_dispatch_sysctl(p, num, args, &ret, &err, &can_sleep);
+
+    if (handled && !ret.skip_ret) {
+        mb_sys_audit_hook(p, num, args, err, ret.r0, &can_sleep);
+    }
 
     if (trace_sc) {
         struct {

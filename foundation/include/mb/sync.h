@@ -37,6 +37,7 @@ enum mb_lock_rank : uint8_t {
     MB_RANK_TTY = 18,
     MB_RANK_PROC = 19,
     MB_RANK_JAIL = 20,
+    MB_RANK_SECURITY = 20,
     MB_RANK_KPT = 20,
     MB_RANK_UNIX_GC = 21,
     MB_RANK_NET_PCB = 21,

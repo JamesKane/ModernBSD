@@ -107,7 +107,11 @@
 #include <sys/random.h>
 #include <bsm/audit.h>
 #include <bsm/audit_kevents.h>
+#include <bsm/audit_record.h>
 #include <security/audit/audit_ioctl.h>
+#include <sys/mac.h>
+#include <security/mac_bsdextended/mac_bsdextended.h>
+#include <sys/rctl.h>
 #include <sys/bus.h>
 #include <sys/devctl.h>
 #include <sys/rman.h>

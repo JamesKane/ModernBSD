@@ -24,6 +24,8 @@ mb_cred_t *MB_NULLABLE mb_cred_create_root(void) {
     c->issetugid = false;
     memcpy(c->login, "root", 5U);
     memcpy(c->loginclass, "default", 8U);
+    mb_audit_init_cred_default(&c->audit);
+    mb_mac_label_init_default(&c->mac);
     return c;
 }
 

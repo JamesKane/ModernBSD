@@ -34,5 +34,8 @@ mb_c_module(services
     proc/exec.c
     proc/signal.c
     jail/jail.c
+    security/audit.c
+    security/mac.c
+    security/rctl.c
   DEPS foundation arch lib_core machine core drivers
 )

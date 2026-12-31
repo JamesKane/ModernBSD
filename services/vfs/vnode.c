@@ -11,6 +11,7 @@
 #include <services/accel.h>
 #include <services/input.h>
 #include <services/netstack.h>
+#include <services/security.h>
 #include <services/sound.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -888,6 +889,17 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
         }
         f = mb_file_alloc_bpf(bpf, vp, flags);
         mb_bpf_release(bpf);
+    }
+    if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->is_auditpipe != nullptr &&
+        vp->ops->is_auditpipe(vp)) {
+        mb_auditpipe_t *ap = nullptr;
+        mb_errno_t aerr = mb_auditpipe_open(&ap);
+        if (mb_is_err(aerr) || ap == nullptr) {
+            mb_vnode_release(vp);
+            return mb_is_err(aerr) ? aerr : MB_ENOMEM;
+        }
+        f = mb_file_alloc_auditpipe(ap, vp, flags);
+        mb_auditpipe_release(ap);
     }
     if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->get_accel_dev != nullptr) {
         uint8_t akind = 0U;

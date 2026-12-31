@@ -69,6 +69,7 @@ contract/abi/freebsd/sys/arm64/include/vm.h	freebsd-src	sys/arm64/include/vm.h	4
 contract/abi/freebsd/sys/arm64/include/vmparam.h	freebsd-src	sys/arm64/include/vmparam.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause (by text)
 contract/abi/freebsd/sys/bsm/audit.h	freebsd-src	sys/bsm/audit.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/bsm/audit_kevents.h	freebsd-src	sys/bsm/audit_kevents.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
+contract/abi/freebsd/sys/bsm/audit_record.h	freebsd-src	sys/bsm/audit_record.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/dev/evdev/input-event-codes.h	freebsd-src	sys/dev/evdev/input-event-codes.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)
 contract/abi/freebsd/sys/dev/evdev/input.h	freebsd-src	sys/dev/evdev/input.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)
 contract/abi/freebsd/sys/dev/hwpmc/hwpmc_amd.h	freebsd-src	sys/dev/hwpmc/hwpmc_amd.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
@@ -171,6 +172,7 @@ contract/abi/freebsd/sys/riscv/include/vdso.h	freebsd-src	sys/riscv/include/vdso
 contract/abi/freebsd/sys/riscv/include/vm.h	freebsd-src	sys/riscv/include/vm.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)
 contract/abi/freebsd/sys/riscv/include/vmparam.h	freebsd-src	sys/riscv/include/vmparam.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause (by text)
 contract/abi/freebsd/sys/security/audit/audit_ioctl.h	freebsd-src	sys/security/audit/audit_ioctl.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)
+contract/abi/freebsd/sys/security/mac_bsdextended/mac_bsdextended.h	freebsd-src	sys/security/mac_bsdextended/mac_bsdextended.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)
 contract/abi/freebsd/sys/sys/_align.h	freebsd-src	sys/sys/_align.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/sys/_bitset.h	freebsd-src	sys/sys/_bitset.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/sys/_bus_dma.h	freebsd-src	sys/sys/_bus_dma.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
@@ -282,6 +284,7 @@ contract/abi/freebsd/sys/sys/linker.h	freebsd-src	sys/sys/linker.h	4ae5cb639ea41
 contract/abi/freebsd/sys/sys/lock.h	freebsd-src	sys/sys/lock.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/sys/lock_profile.h	freebsd-src	sys/sys/lock_profile.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/sys/lockstat.h	freebsd-src	sys/sys/lockstat.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
+contract/abi/freebsd/sys/sys/mac.h	freebsd-src	sys/sys/mac.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/sys/mbuf.h	freebsd-src	sys/sys/mbuf.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/sys/mdioctl.h	freebsd-src	sys/sys/mdioctl.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/sys/memrange.h	freebsd-src	sys/sys/memrange.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	FreeBSD-COPYRIGHT
@@ -304,6 +307,7 @@ contract/abi/freebsd/sys/sys/procdesc.h	freebsd-src	sys/sys/procdesc.h	4ae5cb639
 contract/abi/freebsd/sys/sys/ptrace.h	freebsd-src	sys/sys/ptrace.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/sys/queue.h	freebsd-src	sys/sys/queue.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/sys/random.h	freebsd-src	sys/sys/random.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
+contract/abi/freebsd/sys/sys/rctl.h	freebsd-src	sys/sys/rctl.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/sys/reboot.h	freebsd-src	sys/sys/reboot.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/sys/resource.h	freebsd-src	sys/sys/resource.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause
 contract/abi/freebsd/sys/sys/resourcevar.h	freebsd-src	sys/sys/resourcevar.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-3-Clause

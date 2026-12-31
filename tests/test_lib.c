@@ -13,6 +13,7 @@
 #include <lib/radeon.h>
 #include <lib/i915.h>
 #include <lib/jail.h>
+#include <lib/security.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
@@ -2450,6 +2451,111 @@ static void test_jail(void) {
           "children.max enforcement");
 }
 
+static void test_security(void) {
+    /* 1. BSM v11 binary record encode, validate, and preselect */
+    mb_bsm_record_args_t a = {
+        .event = 72U,
+        .sec = 1766800123U,
+        .msec = 456U,
+        .auid = 1001U,
+        .euid = 0U,
+        .egid = 0U,
+        .ruid = 0U,
+        .rgid = 0U,
+        .pid = 42U,
+        .asid = 99U,
+        .path = "/etc/passwd",
+        .text = "c2-audit-test",
+        .ret_status = 0U,
+        .ret_val = 3U,
+    };
+    uint8_t rec[512] = {};
+    size_t rlen = 0U;
+    check(mb_is_ok(mb_bsm_encode_record(&a, rec, sizeof(rec), &rlen)) && rlen > 68U,
+          "bsm encode record");
+    uint16_t ev = 0U;
+    check(mb_bsm_validate_record(rec, rlen, &ev) && ev == 72U, "bsm validate record");
+    rec[rlen - 5U] ^= 0xffU; /* corrupt trailer magic */
+    check(!mb_bsm_validate_record(rec, rlen, nullptr), "bsm rejects corrupt trailer");
+    check(mb_bsm_preselect(0x01U, 0x01U, 0x00U, true) &&
+              !mb_bsm_preselect(0x01U, 0x01U, 0x00U, false) &&
+              mb_bsm_preselect(0x02U, 0x00U, 0x02U, false),
+          "bsm preselect success/failure masks");
+
+    /* 2. MAC Biba integrity labels & dominance */
+    mb_biba_label_t l_hi = {}, l_lo = {}, l_eq = {}, l_g = {};
+    check(mb_biba_parse("biba/high", &l_hi) && l_hi.type == MB_BIBA_HIGH, "biba high");
+    check(mb_biba_parse("low", &l_lo) && l_lo.type == MB_BIBA_LOW, "biba low");
+    check(mb_biba_parse("biba/equal(equal-equal)", &l_eq) && l_eq.type == MB_BIBA_EQUAL,
+          "biba equal with range");
+    check(mb_biba_parse("biba/100", &l_g) && l_g.type == MB_BIBA_GRADE && l_g.grade == 100U,
+          "biba grade 100");
+    check(!mb_biba_parse("biba/notagrade", &l_g), "biba invalid rejected");
+    char fbuf[32] = {};
+    check(mb_is_ok(mb_biba_format(&l_hi, fbuf, sizeof(fbuf))) && strcmp(fbuf, "biba/high") == 0,
+          "biba format high");
+    check(mb_biba_check_vnode(l_lo, l_hi, true, false).code == MB_OK.code,
+          "biba low can read high");
+    check(mb_biba_check_vnode(l_lo, l_hi, false, true).code == MB_EACCES.code,
+          "biba low cannot write high (no write-up)");
+    check(mb_biba_check_vnode(l_hi, l_lo, true, false).code == MB_EACCES.code,
+          "biba high cannot read low (no read-down)");
+    check(mb_biba_check_vnode(l_hi, l_lo, false, true).code == MB_OK.code,
+          "biba high can write low");
+
+    /* 3. MAC bsdextended (ugidfw) rule evaluation */
+    mb_ugidfw_rule_t ugr[2] = {
+        {
+            .active = true,
+            .s_flags = MB_UGIDFW_S_UID,
+            .s_uid_min = 1001U,
+            .s_uid_max = 1001U,
+            .o_flags = MB_UGIDFW_O_UID | MB_UGIDFW_O_TYPE,
+            .o_uid_min = 0U,
+            .o_uid_max = 0U,
+            .o_type = MB_UGIDFW_TYPE_REG,
+            .mode = MB_UGIDFW_STAT, /* deny read & write */
+        },
+    };
+    mb_ugidfw_subj_t s1 = { .uid = 1001U, .gid = 1001U, .jail_id = 0U };
+    mb_ugidfw_subj_t s2 = { .uid = 1002U, .gid = 1002U, .jail_id = 0U };
+    mb_ugidfw_obj_t o1 = { .uid = 0U, .gid = 0U, .type_bit = MB_UGIDFW_TYPE_REG };
+    check(mb_ugidfw_eval_rules(ugr, 1U, &s1, &o1, MB_UGIDFW_READ, true).code == MB_EACCES.code,
+          "ugidfw denies uid 1001 reading uid 0 reg file");
+    check(mb_ugidfw_eval_rules(ugr, 1U, &s1, &o1, MB_UGIDFW_STAT, true).code == MB_OK.code,
+          "ugidfw allows stat when permitted by mode");
+    check(mb_ugidfw_eval_rules(ugr, 1U, &s2, &o1, MB_UGIDFW_READ, true).code == MB_OK.code,
+          "ugidfw unaffected for uid 1002");
+
+    /* 4. MAC portacl parser */
+    const char *pacl = "uid:1001:tcp:80,gid:80:udp:53";
+    check(mb_portacl_check(pacl, 1001U, 1001U, true, 80U), "portacl uid tcp 80 allow");
+    check(!mb_portacl_check(pacl, 1001U, 1001U, false, 80U), "portacl uid udp 80 deny");
+    check(mb_portacl_check(pacl, 2000U, 80U, false, 53U), "portacl gid udp 53 allow");
+    check(!mb_portacl_check(pacl, 2000U, 99U, false, 53U), "portacl non-matching deny");
+
+    /* 5. RCTL rule parser, formatter, and filter matching */
+    mb_rctl_rule_t r1 = {}, rf = {};
+    check(mb_is_ok(mb_rctl_parse_rule("process:42:openfiles:deny=10", false, &r1)) &&
+              r1.subject == MB_RCTL_SUBJ_PROCESS && r1.subject_num_id == 42LL &&
+              r1.resource == MB_RCTL_RES_OPENFILES && r1.action == MB_RCTL_ACT_DENY &&
+              r1.amount == 10LL,
+          "rctl parse rule");
+    char rbuf[128] = {};
+    check(mb_is_ok(mb_rctl_format_rule(&r1, rbuf, sizeof(rbuf))) &&
+              strcmp(rbuf, "process:42:openfiles:deny=10") == 0,
+          "rctl format canonical rule");
+    check(mb_is_ok(mb_rctl_parse_rule("process:42:", true, &rf)) &&
+              mb_rctl_rule_matches_filter(&r1, &rf),
+          "rctl filter match");
+    check(mb_is_ok(mb_rctl_parse_rule("user:42:", true, &rf)) &&
+              !mb_rctl_rule_matches_filter(&r1, &rf),
+          "rctl filter non-match");
+    check(mb_rctl_action_signal(MB_RCTL_ACT_SIGKILL) == 9 &&
+              mb_rctl_action_signal(MB_RCTL_ACT_SIGXCPU) == 24,
+          "rctl signal mapping");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -2473,6 +2579,7 @@ int main(void) {
     test_radeon();
     test_i915();
     test_jail();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail passed\n");
+    test_security();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security passed\n");
     return 0;
 }

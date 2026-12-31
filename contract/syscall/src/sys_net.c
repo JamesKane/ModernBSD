@@ -17,6 +17,7 @@
 #include <services/jail.h>
 #include <services/net.h>
 #include <services/netstack.h>
+#include <services/security.h>
 #include <sys/un.h>
 
 static uint16_t bswap16(uint16_t v) {
@@ -1006,6 +1007,11 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
                 err = mb_jail_check_ip4(jcr->jail_id, addr.addr4, true, &addr.addr4);
             } else if (addr.family == AF_INET6) {
                 err = mb_jail_check_ip6(jcr->jail_id, addr.addr6, true, addr.addr6);
+            }
+            if (mb_is_ok(err) && (addr.family == AF_INET || addr.family == AF_INET6) &&
+                addr.port > 0U) {
+                err = mb_mac_check_port_bind(jcr, mb_sock_type(f->socket) == MB_SOCK_STREAM,
+                                             addr.port);
             }
             mb_cred_release(jcr);
         }

@@ -13,5 +13,6 @@ mb_c_module(syscall_contract
     src/sys_net.c
     src/sys_ipc.c
     src/sys_jail.c
+    src/sys_security.c
   DEPS foundation arch lib_core machine core drivers services abi_freebsd
 )

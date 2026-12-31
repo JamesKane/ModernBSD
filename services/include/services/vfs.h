@@ -11,6 +11,7 @@
 #include <core/exec.h>
 #include <core/lease.h>
 #include <core/vm.h>
+#include <lib/security.h>
 #include <mb/list.h>
 #include <mb/sync.h>
 #include <mb/types.h>
@@ -152,6 +153,7 @@ typedef struct mb_fence mb_fence_t;
 typedef struct mb_evdev_client mb_evdev_client_t;
 typedef struct mb_dsp_client mb_dsp_client_t;
 typedef struct mb_netstack mb_netstack_t;
+typedef struct mb_auditpipe mb_auditpipe_t;
 
 typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
@@ -185,12 +187,14 @@ typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE truncate)(mb_vnode_t *MB_NONNULL vp, uint64_t new_size);
     mb_errno_t (*MB_NULLABLE fsync)(mb_vnode_t *MB_NONNULL vp, mb_sleepable_t *MB_NONNULL ctx);
     mb_errno_t (*MB_NULLABLE getattr)(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNULL out);
-    mb_errno_t (*MB_NULLABLE setattr)(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode);
+    mb_errno_t (*MB_NULLABLE setattr)(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode,
+                                      uint32_t uid, bool set_uid, uint32_t gid, bool set_gid);
     mb_errno_t (*MB_NULLABLE readdir)(mb_vnode_t *MB_NONNULL dir, uint64_t index,
                                       mb_dirent_info_t *MB_NONNULL out, bool *MB_NONNULL out_eof);
     mb_vm_object_t *MB_NULLABLE (*MB_NULLABLE get_vmobj)(mb_vnode_t *MB_NONNULL vp);
     mb_tty_t *MB_NULLABLE (*MB_NULLABLE get_tty)(mb_vnode_t *MB_NONNULL vp);
     bool (*MB_NULLABLE is_bpf)(mb_vnode_t *MB_NONNULL vp);
+    bool (*MB_NULLABLE is_auditpipe)(mb_vnode_t *MB_NONNULL vp);
     bool (*MB_NULLABLE get_accel_dev)(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
                                       uint32_t *MB_NONNULL out_minor);
     bool (*MB_NULLABLE get_av_dev)(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
@@ -216,6 +220,7 @@ struct mb_vnode {
     int32_t flock_owner_pid;   /* advisory flock(2) */
     uint8_t flock_mode;        /* 0=none, 1=SH, 2=EX */
     uint32_t flock_sh_count;
+    mb_biba_label_t mac_biba;  /* MAC Biba integrity label (Track C2) */
 };
 
 struct mb_mount {
@@ -285,6 +290,7 @@ enum mb_file_kind : uint8_t {
     MB_FILE_DSP = 16,
     MB_FILE_MIXER = 17,
     MB_FILE_JAIL = 18,
+    MB_FILE_AUDITPIPE = 19,
 };
 
 typedef struct mb_file {
@@ -315,6 +321,7 @@ typedef struct mb_file {
     bool procdesc_exited;
     uint32_t jail_desc_jid;
     bool jail_desc_owning;
+    mb_auditpipe_t *MB_NULLABLE auditpipe;
 } mb_file_t;
 
 constexpr size_t MB_MAX_FDS = 256U;
@@ -468,6 +475,8 @@ mb_file_t *MB_NULLABLE mb_file_alloc_mixer(uint32_t unit, mb_vnode_t *MB_NULLABL
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_jail(uint32_t jid, bool owning);
+mb_file_t *MB_NULLABLE mb_file_alloc_auditpipe(mb_auditpipe_t *MB_NONNULL ap,
+                                               mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags);
 void mb_file_retain(mb_file_t *MB_NONNULL f);
 void mb_file_release(mb_file_t *MB_NONNULL f);
 

@@ -34,12 +34,14 @@
 #include <mb/mem.h>
 #include <netinet/in_pcb.h>
 #include <netinet/tcp_var.h>
+#include <security/mac_bsdextended/mac_bsdextended.h>
 #include <services/event.h>
 #include <services/geom.h>
 #include <services/input.h>
 #include <services/jail.h>
 #include <services/net.h>
 #include <services/netstack.h>
+#include <services/security.h>
 #include <services/sound.h>
 #include <sys/jail.h>
 
@@ -901,6 +903,10 @@ static bool kp_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx) {
         case MB_FILE_JAIL:
             kf->kf_type = KF_TYPE_JAILDESC;
             break;
+        case MB_FILE_AUDITPIPE:
+            kf->kf_type = KF_TYPE_VNODE;
+            memcpy(pathbuf, "/dev/auditpipe", 15U);
+            break;
         case MB_FILE_SHM:
             kf->kf_type = KF_TYPE_SHM;
             break;
@@ -1239,6 +1245,9 @@ static bool xfile_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx)
             break;
         case MB_FILE_JAIL:
             xf->xf_type = DTYPE_JAILDESC;
+            break;
+        case MB_FILE_AUDITPIPE:
+            xf->xf_type = DTYPE_VNODE;
             break;
         case MB_FILE_SHM:
             xf->xf_type = DTYPE_SHM;
@@ -3282,6 +3291,76 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         if (oid[1] == 2 || oid[1] == 3) {
             return sysctl_out_i32(oldp, oldlenp, 1);
+        }
+        if (oidlen == 4U && oid[1] == MB_MAC_SYSCTL_SUB && oid[2] == MB_MAC_UGIDFW_RULES_NODE) {
+            uint32_t slot = (uint32_t)oid[3];
+            if (newp != 0ULL) {
+                mb_cred_t *cr = mb_proc_get_cred(cur);
+                bool is_root = (cr->euid == 0U);
+                mb_cred_release(cr);
+                if (!is_root) {
+                    return MB_EPERM;
+                }
+                if (newlen == 0U) {
+                    return mb_mac_ugidfw_del_rule(slot);
+                }
+                if (newlen != sizeof(struct mac_bsdextended_rule)) {
+                    return MB_EINVAL;
+                }
+                struct mac_bsdextended_rule ur = {};
+                mb_errno_t cerr = arch_copyin(newp, &ur, sizeof(ur));
+                if (mb_is_err(cerr)) {
+                    return cerr;
+                }
+                mb_ugidfw_rule_t kr = {
+                    .active = true,
+                    .s_flags = (uint32_t)ur.mbr_subject.mbs_flags,
+                    .s_neg = (uint32_t)ur.mbr_subject.mbs_neg,
+                    .s_uid_min = ur.mbr_subject.mbs_uid_min,
+                    .s_uid_max = ur.mbr_subject.mbs_uid_max,
+                    .s_gid_min = ur.mbr_subject.mbs_gid_min,
+                    .s_gid_max = ur.mbr_subject.mbs_gid_max,
+                    .s_prison = ur.mbr_subject.mbs_prison,
+                    .o_flags = (uint32_t)ur.mbr_object.mbo_flags,
+                    .o_neg = (uint32_t)ur.mbr_object.mbo_neg,
+                    .o_uid_min = ur.mbr_object.mbo_uid_min,
+                    .o_uid_max = ur.mbr_object.mbo_uid_max,
+                    .o_gid_min = ur.mbr_object.mbo_gid_min,
+                    .o_gid_max = ur.mbr_object.mbo_gid_max,
+                    .o_fsid = { ur.mbr_object.mbo_fsid.val[0], ur.mbr_object.mbo_fsid.val[1] },
+                    .o_type = (uint32_t)ur.mbr_object.mbo_type,
+                    .mode = ur.mbr_mode,
+                };
+                return mb_mac_ugidfw_set_rule(slot, &kr);
+            }
+            mb_ugidfw_rule_t kr = {};
+            mb_errno_t gerr = mb_mac_ugidfw_get_rule(slot, &kr);
+            if (mb_is_err(gerr)) {
+                return gerr;
+            }
+            struct mac_bsdextended_rule ur = {
+                .mbr_subject = {
+                    .mbs_flags = (int)kr.s_flags,
+                    .mbs_neg = (int)kr.s_neg,
+                    .mbs_uid_min = kr.s_uid_min,
+                    .mbs_uid_max = kr.s_uid_max,
+                    .mbs_gid_min = kr.s_gid_min,
+                    .mbs_gid_max = kr.s_gid_max,
+                    .mbs_prison = kr.s_prison,
+                },
+                .mbr_object = {
+                    .mbo_flags = (int)kr.o_flags,
+                    .mbo_neg = (int)kr.o_neg,
+                    .mbo_uid_min = kr.o_uid_min,
+                    .mbo_uid_max = kr.o_uid_max,
+                    .mbo_gid_min = kr.o_gid_min,
+                    .mbo_gid_max = kr.o_gid_max,
+                    .mbo_fsid = { .val = { kr.o_fsid[0], kr.o_fsid[1] } },
+                    .mbo_type = (int)kr.o_type,
+                },
+                .mbr_mode = (mode_t)kr.mode,
+            };
+            return sysctl_out_bytes(oldp, oldlenp, &ur, sizeof(ur));
         }
         if (oidlen == 3U && oid[1] == 10 && oid[2] == 3) { /* security.jail.list */
             mb_cred_t *c = mb_proc_get_cred(cur);

@@ -15,6 +15,7 @@
 #include <services/event.h>
 #include <services/jail.h>
 #include <services/proc.h>
+#include <services/security.h>
 
 static mb_spinlock_t g_proctree_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_PROCTREE);
 static mb_list_t g_all_procs MB_GUARDED_BY(g_proctree_lock);
@@ -229,14 +230,15 @@ static mb_proc_t *MB_NULLABLE proc_alloc_base(mb_cred_t *MB_NONNULL cred, mb_vno
 /* ---------------- Credential-Filtered Visibility Iterators ---------------- */
 
 static bool proc_visible_to(const mb_cred_t *MB_NONNULL viewer, mb_proc_t *MB_NONNULL target) {
-    /* Prison0 (jail_id == 0) sees all host processes; jailed viewers only see own/child jails. */
-    if (viewer->jail_id == 0U) {
-        return true;
-    }
     mb_spin_lock(&target->lock);
-    uint32_t tjid = target->cred->jail_id;
+    mb_cred_t *tc = target->cred;
+    mb_cred_retain(tc);
     mb_spin_unlock(&target->lock);
-    return mb_jail_is_descendant(viewer->jail_id, tjid);
+
+    bool ok = (viewer->jail_id == 0U || mb_jail_is_descendant(viewer->jail_id, tc->jail_id)) &&
+              mb_mac_check_proc_visible(viewer, tc);
+    mb_cred_release(tc);
+    return ok;
 }
 
 void mb_proc_for_each_visible(const mb_cred_t *MB_NONNULL viewer, mb_proc_iter_fn MB_NONNULL cb,
@@ -471,6 +473,10 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
     MB_REQUIRES(ctx) MB_REQUIRES(!&g_proctree_lock) {
     if (parent->vmspace == nullptr || parent->fds == nullptr) {
         return MB_EINVAL;
+    }
+    mb_errno_t rerr = mb_rctl_enforce_proc(parent, MB_RCTL_RES_MAXPROC, 1LL);
+    if (mb_is_err(rerr)) {
+        return rerr;
     }
 
     mb_vmspace_t *child_vs = nullptr;

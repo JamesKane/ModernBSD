@@ -139,7 +139,11 @@ sys/_semaphore.h
 sys/random.h
 bsm/audit.h
 bsm/audit_kevents.h
+bsm/audit_record.h
 security/audit/audit_ioctl.h
+sys/mac.h
+security/mac_bsdextended/mac_bsdextended.h
+sys/rctl.h
 
 # Devices
 sys/bus.h

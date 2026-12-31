@@ -1859,18 +1859,27 @@ static mb_errno_t ufs_getattr(mb_vnode_t *MB_NONNULL vp, mb_vattr_t *MB_NONNULL 
     return MB_OK;
 }
 
-static mb_errno_t ufs_setattr(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode) {
+static mb_errno_t ufs_setattr(mb_vnode_t *MB_NONNULL vp, uint32_t mode, bool set_mode,
+                              uint32_t uid, bool set_uid, uint32_t gid, bool set_gid) {
     ufs_node_t *un = (ufs_node_t *)vp->priv;
     if (un == nullptr || un->um->read_only) {
         return MB_EROFS;
     }
-    if (!set_mode) {
+    if (!set_mode && !set_uid && !set_gid) {
         return MB_OK;
     }
     mb_sleepable_t ctx = {};
     mb_sleepable_acquire(&ctx);
     mb_sleeplock_lock(&un->um->meta_lock, &ctx);
-    un->di.mode = (uint16_t)((un->di.mode & 0170000U) | (mode & 07777U));
+    if (set_mode) {
+        un->di.mode = (uint16_t)((un->di.mode & 0170000U) | (mode & 07777U));
+    }
+    if (set_uid) {
+        un->di.uid = uid;
+    }
+    if (set_gid) {
+        un->di.gid = gid;
+    }
     un->di.ctime = ufs_now_sec();
     ufs_mark_dirty(un);
     mb_sleeplock_unlock(&un->um->meta_lock);

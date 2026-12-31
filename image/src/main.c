@@ -42,6 +42,7 @@
 #include <services/net.h>
 #include <services/netstack.h>
 #include <services/proc.h>
+#include <services/security.h>
 #include <services/sound.h>
 #include <services/tty.h>
 #include <services/vfs.h>
@@ -747,6 +748,9 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     mb_sound_service_init();
     mb_net_init();
     mb_jail_init();
+    mb_audit_init();
+    mb_mac_init();
+    mb_rctl_init();
     mb_vfs_init();
     init_pci_and_geom();
     if (mb_geom_find("vtbd0") != nullptr) {
