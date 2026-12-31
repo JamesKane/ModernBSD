@@ -37,3 +37,9 @@ mb_c_kmodule(panthor
   SOURCES panthor/panthor.c
   DEPS foundation core drivers
 )
+
+mb_c_kmodule(amdgpu
+  LAYER 4
+  SOURCES amdgpu/amdgpu.c
+  DEPS foundation core drivers
+)

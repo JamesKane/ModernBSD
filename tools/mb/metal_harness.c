@@ -1694,6 +1694,171 @@ int cmd_panthtest(int argc, char **argv) {
     return 0;
 }
 
+/* ---------------- `./mb radtest [isa...]` (Track G5 AMD Radeon RDNA2 + SI) ---------------- */
+
+static int radtest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "radtest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/radtest", isa_name(isa));
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char bin_g5[PATH_MAX];
+    snprintf(bin_g5, sizeof(bin_g5), "%s/%s/g5_radeon_test", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/g5/g5_radeon_test.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_g5);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "radtest (%s): cross-compile g5_radeon_test failed\n", isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-g5\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./boot/kernel/amdgpu.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/modules/amdgpu.ko\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/g5_radeon_test type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/g5_radeon_inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/g5/g5_radeon_inspect.sh\n",
+             cwd, isa_name(isa), cwd, isa_name(isa), fstab_path, rcconf_path, bin_g5, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    printf("==> radtest (%s): booting ModernBSD for Track G5 AMD Radeon RDNA2 + SI + amdgpu.ko suite\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, nullptr, nullptr, nullptr, nullptr, nullptr, 4,
+                         &vm)) {
+        goto cleanup;
+    }
+
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "radtest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "radtest (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/g5_radeon_inspect.sh; printf 'TRACK_G5_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "TRACK_G5_DONE", mark, 120) ||
+        strstr(vm.log + mark, "=== TRACK_G5_RADEON_FULL_OK ===") == nullptr ||
+        strstr(vm.log + mark, "DYNAMIC_SYSCTL_CLEANUP=OK") == nullptr ||
+        strstr(vm.log + mark, "=== TRACK_G5_INSPECT_OK ===") == nullptr) {
+        fprintf(stderr, "radtest (%s): g5_radeon_inspect.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30)) {
+        fprintf(stderr, "radtest (%s): clean halt -p FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- radtest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (!ok) {
+        return 1;
+    }
+    printf("radtest (%s): PASSED (amdgpu.ko load/unload, dynamic sysctls, RDNA2 Raphael + SI FirePro D700 UAPI, GFX/Compute/SDMA5/SI-DMA, amdsync, 2-FD isolation, PRIME, KMS, ring/chip resets, plimit)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_radtest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> radtest: building & running 50,000 libFuzzer inputs on fuzz_g5 (IP discovery + VFCT/VBIOS + 4-level/2-level GPUVM + Near/Far VRAM + SI DPM + IB sim)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include tests/fuzz_g5.c "
+               "lib/src/radeon.c -o build/host/fuzz_g5 && "
+               "./build/host/fuzz_g5 -runs=50000 -max_len=1024 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_g5 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("radtest: fuzz_g5 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (radtest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (radtest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int cmd_heterotest(int argc, char **argv) {
     if (cmd_check() != 0) {
         return 1;

@@ -257,8 +257,8 @@ struct panthor_set_user_mmio_u {
 #define DRM_IOC_SYNCOBJ_CREATE _IOWR('d', 0xbf, struct drm_syncobj_create_u)
 #define DRM_IOC_SYNCOBJ_DESTROY _IOWR('d', 0xc0, struct drm_syncobj_destroy_u)
 #define DRM_IOC_SYNCOBJ_WAIT _IOWR('d', 0xc3, struct drm_syncobj_wait_u)
-#define DRM_IOC_SYNCOBJ_QUERY _IOWR('d', 0xc8, struct drm_syncobj_timeline_array_u)
 #define DRM_IOC_SYNCOBJ_TIMELINE_WAIT _IOWR('d', 0xca, struct drm_syncobj_timeline_wait_u)
+#define DRM_IOC_SYNCOBJ_QUERY _IOWR('d', 0xcb, struct drm_syncobj_timeline_array_u)
 
 #define PT_IOC_DEV_QUERY _IOWR('d', 0x40, struct panthor_dev_query_u)
 #define PT_IOC_VM_CREATE _IOWR('d', 0x41, struct panthor_vm_create_u)

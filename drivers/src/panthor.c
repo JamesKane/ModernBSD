@@ -30,6 +30,7 @@
 #include <core/lease.h>
 #include <core/mem.h>
 #include <core/power.h>
+#include <core/sysctl.h>
 #include <drivers/accel.h>
 #include <drivers/platform.h>
 #include <lib/panthor.h>
@@ -4303,6 +4304,8 @@ static const mb_drm_ops_t g_panthor_drm_ops = {
     .mmap_special = panthor_mmap_special,
 };
 
+static void pt_register_sysctls(panthor_dev_t *MB_NONNULL d);
+
 static mb_errno_t pt_attach_internal(mb_lease_t *MB_NULLABLE parent_lease) {
     if (g_panthor != nullptr) {
         return MB_EEXIST;
@@ -4434,6 +4437,7 @@ static mb_errno_t pt_attach_internal(mb_lease_t *MB_NULLABLE parent_lease) {
     (void)mb_thread_spawn("panthor", pt_worker_main, d, MB_PRIO_NORMAL, MB_CPU_NONE,
                           &d->worker_thread);
     if (mb_is_ok(mb_accel_drm_register(drm))) {
+        pt_register_sysctls(d);
         mb_logf("  drm: panthor0: %s id 0x%x (%s) L2:0x%x MMU:0x%x AS:0x%x shaders=0x%llx at renderD128\n",
                 mb_panthor_product_name(&d->info), (unsigned int)(d->info.gpu_id >> 16),
                 d->is_real_hw ? "Sky1 HW" : "Mali-G720 CSF sim",
@@ -4480,7 +4484,8 @@ mb_errno_t mb_panthor_unbind(uint32_t *MB_NONNULL out_ledger_rem) {
     mb_sleepable_t can_sleep = {};
     mb_sleepable_acquire(&can_sleep);
 
-    /* 1. Unregister render node & stop worker thread cleanly. */
+    /* 1. Unregister sysctl nodes, render node & stop worker thread cleanly. */
+    mb_sysctl_unregister_owner(d);
     mb_accel_drm_unregister(&d->drm);
     atomic_store_explicit(&d->gone, true, memory_order_release);
     atomic_store_explicit(&d->exit_worker, true, memory_order_release);
@@ -4551,79 +4556,127 @@ mb_errno_t mb_panthor_unbind(uint32_t *MB_NONNULL out_ledger_rem) {
     return MB_OK;
 }
 
-/* ---------------- Sysctl Diagnostics & Fault Injection Hooks ---------------- */
+/* ---------------- Dynamic Sysctl Diagnostics & Fault Injection Hooks ---------------- */
 
-void mb_panthor_format_mcu(char *MB_NONNULL buf, size_t cap) {
-    panthor_dev_t *d = g_panthor;
-    if (d == nullptr) {
-        (void)mb_snprintf(buf, cap, "detached");
-        return;
-    }
-    mb_spin_lock(&d->state_lock);
-    (void)mb_snprintf(buf, cap, "%s", d->mcu_status_str);
-    mb_spin_unlock(&d->state_lock);
-}
+enum {
+    PT_SYSCTL_DESC = 0,
+    PT_SYSCTL_MCU = 1,
+    PT_SYSCTL_POWER = 2,
+    PT_SYSCTL_RESETS = 3,
+    PT_SYSCTL_TEST_HANG = 4,
+    PT_SYSCTL_MCU_BOOT = 5,
+};
 
-void mb_panthor_format_power(char *MB_NONNULL buf, size_t cap) {
-    panthor_dev_t *d = g_panthor;
-    if (d == nullptr) {
-        (void)mb_snprintf(buf, cap, "closed, switched off 0 times");
-        return;
-    }
-    const char *st = "off";
-    if (d->power_phase == PT_PWR_ON) {
-        st = "on";
-    } else if (d->power_phase == PT_PWR_FAULTED) {
-        st = "faulted";
-    } else if (d->power_phase == PT_PWR_CLOSED) {
-        st = "closed";
-    }
-    uint64_t slept = atomic_load_explicit(&d->slept_count, memory_order_relaxed);
-    (void)mb_snprintf(buf, cap, "%s, switched off %llu times", st, (unsigned long long)slept);
-}
-
-uint64_t mb_panthor_get_resets(void) {
-    panthor_dev_t *d = g_panthor;
-    if (d == nullptr) {
-        return 0ULL;
-    }
-    return atomic_load_explicit(&d->resets, memory_order_acquire);
-}
-
-mb_errno_t mb_panthor_test_hang(int32_t kind, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
-    panthor_dev_t *d = g_panthor;
-    if (d == nullptr || d->lease == nullptr) {
-        return MB_ENXIO;
-    }
-    if (kind != 1 && kind != 2) {
-        return MB_EINVAL;
-    }
-    mb_sleeplock_lock(&d->power_lock, ctx);
-    bool is_on = (d->power_phase == PT_PWR_ON);
-    if (is_on) {
-        d->power_holds++;
-    }
-    mb_sleeplock_unlock(&d->power_lock);
-    if (!is_on) {
-        return MB_ENXIO;
-    }
-    /* Stop the MCU behind the driver's back to test hang detection & recovery. */
-    if (kind == 2) {
-        mb_panthor_unmask_block(&d->regs, MB_PT_REG_GPU_INT, MB_PT_GPU_FAULTS);
-    }
-    mb_pt_write32(&d->regs, MB_PT_REG_MCU_CONTROL, MB_PT_MCU_CTRL_DISABLE);
-    pt_power_release(d, ctx);
-    return MB_OK;
-}
-
-mb_errno_t mb_panthor_request_mcu_boot(int32_t val, mb_sleepable_t *MB_NONNULL ctx)
-    MB_REQUIRES(ctx) {
-    panthor_dev_t *d = g_panthor;
+static mb_errno_t pt_sysctl_handler(void *MB_NULLABLE opaque, uint32_t arg,
+                                    mb_sysctl_req_t *MB_NONNULL req,
+                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    panthor_dev_t *d = (panthor_dev_t *)opaque;
     if (d == nullptr || atomic_load_explicit(&d->gone, memory_order_acquire)) {
-        return MB_ENODEV;
+        return MB_ENXIO;
     }
-    if (val == 1) {
-        return pt_ensure_booted(d, ctx);
+    switch (arg) {
+    case PT_SYSCTL_DESC:
+        return mb_sysctl_out_str(req, "Arm Mali GPU (CIX Sky1)");
+    case PT_SYSCTL_MCU: {
+        char mbuf[128];
+        mb_spin_lock(&d->state_lock);
+        (void)mb_snprintf(mbuf, sizeof(mbuf), "%s", d->mcu_status_str);
+        mb_spin_unlock(&d->state_lock);
+        return mb_sysctl_out_str(req, mbuf);
     }
-    return MB_OK;
+    case PT_SYSCTL_POWER: {
+        const char *st = "off";
+        if (d->power_phase == PT_PWR_ON) {
+            st = "on";
+        } else if (d->power_phase == PT_PWR_FAULTED) {
+            st = "faulted";
+        } else if (d->power_phase == PT_PWR_CLOSED) {
+            st = "closed";
+        }
+        uint64_t slept = atomic_load_explicit(&d->slept_count, memory_order_relaxed);
+        char pbuf[128];
+        (void)mb_snprintf(pbuf, sizeof(pbuf), "%s, switched off %llu times", st,
+                          (unsigned long long)slept);
+        return mb_sysctl_out_str(req, pbuf);
+    }
+    case PT_SYSCTL_RESETS: {
+        char rbuf[32];
+        (void)mb_snprintf(rbuf, sizeof(rbuf), "%llu",
+                          (unsigned long long)atomic_load_explicit(&d->resets,
+                                                                   memory_order_acquire));
+        return mb_sysctl_out_str(req, rbuf);
+    }
+    case PT_SYSCTL_TEST_HANG: {
+        int32_t kind = 0;
+        if (mb_sysctl_in_i32(req, &kind)) {
+            if (kind != 1 && kind != 2) {
+                return MB_EINVAL;
+            }
+            mb_sleeplock_lock(&d->power_lock, ctx);
+            bool is_on = (d->power_phase == PT_PWR_ON);
+            if (is_on) {
+                d->power_holds++;
+            }
+            mb_sleeplock_unlock(&d->power_lock);
+            if (!is_on) {
+                return MB_ENXIO;
+            }
+            if (kind == 2) {
+                mb_panthor_unmask_block(&d->regs, MB_PT_REG_GPU_INT, MB_PT_GPU_FAULTS);
+            }
+            mb_pt_write32(&d->regs, MB_PT_REG_MCU_CONTROL, MB_PT_MCU_CTRL_DISABLE);
+            pt_power_release(d, ctx);
+        }
+        return mb_sysctl_out_i32(req, 0);
+    }
+    case PT_SYSCTL_MCU_BOOT: {
+        int32_t val = 0;
+        if (mb_sysctl_in_i32(req, &val) && val == 1) {
+            mb_errno_t berr = pt_ensure_booted(d, ctx);
+            if (mb_is_err(berr)) {
+                return berr;
+            }
+        }
+        return mb_sysctl_out_i32(req, 0);
+    }
+    default:
+        return MB_ENOENT;
+    }
+}
+
+static void pt_register_sysctls(panthor_dev_t *MB_NONNULL d) {
+    static const struct {
+        const char *name;
+        const char *descr;
+        enum mb_sysctl_type type;
+        uint32_t flags;
+        uint32_t arg;
+    } k_nodes[] = {
+        { "dev.panthor.0.%desc", "Arm Mali GPU (CIX Sky1) device description", MB_SYSCTL_STRING,
+          MB_SYSCTL_RD, PT_SYSCTL_DESC },
+        { "dev.panthor.0.mcu", "Where the GPU's microcontroller is", MB_SYSCTL_STRING, MB_SYSCTL_RD,
+          PT_SYSCTL_MCU },
+        { "dev.panthor.0.power",
+          "Whether the GPU has power, and how often it was switched off when idle",
+          MB_SYSCTL_STRING, MB_SYSCTL_RD, PT_SYSCTL_POWER },
+        { "dev.panthor.0.resets", "How often the GPU was reset because its firmware hung",
+          MB_SYSCTL_STRING, MB_SYSCTL_RD, PT_SYSCTL_RESETS },
+        { "dev.panthor.0.test_hang", "Stop the GPU firmware behind the driver's back (write 1 or 2)",
+          MB_SYSCTL_INT, MB_SYSCTL_RD | MB_SYSCTL_WR, PT_SYSCTL_TEST_HANG },
+        { "dev.panthor.0.mcu_boot", "Boot the GPU microcontroller (write 1)", MB_SYSCTL_INT,
+          MB_SYSCTL_RD | MB_SYSCTL_WR, PT_SYSCTL_MCU_BOOT },
+    };
+    for (size_t i = 0U; i < MB_ARRAY_LEN(k_nodes); i++) {
+        mb_sysctl_desc_t desc = {
+            .name = k_nodes[i].name,
+            .descr = k_nodes[i].descr,
+            .type = k_nodes[i].type,
+            .flags = k_nodes[i].flags,
+            .handler = pt_sysctl_handler,
+            .opaque = d,
+            .arg = k_nodes[i].arg,
+            .lease = d->lease,
+        };
+        (void)mb_sysctl_register(&desc, nullptr);
+    }
 }

@@ -41,10 +41,10 @@ constexpr uint8_t MB_DRM_NR_SYNCOBJ_FD_TO_HANDLE = 0xc2U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_WAIT = 0xc3U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_RESET = 0xc4U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_SIGNAL = 0xc5U;
-constexpr uint8_t MB_DRM_NR_SYNCOBJ_QUERY = 0xc8U;
-constexpr uint8_t MB_DRM_NR_SYNCOBJ_TRANSFER = 0xc9U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_TIMELINE_WAIT = 0xcaU;
-constexpr uint8_t MB_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL = 0xcbU;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_QUERY = 0xcbU;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_TRANSFER = 0xccU;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL = 0xcdU;
 
 /* Driver-specific command range (DRM_COMMAND_BASE = 0x40..0x9f). */
 constexpr uint8_t MB_DRM_COMMAND_BASE = 0x40U;
@@ -273,13 +273,23 @@ typedef struct {
     uint32_t pad;
 } mb_sync_merge_data_t;
 
+/* Matches upstream Linux/FreeBSD linux/sync_file.h `struct sync_file_info` (56B). */
 typedef struct {
     char name[32];
-    char driver_name[32];
     int32_t status;        /* 0=pending, 1=signalled, <0=-errno */
     uint32_t flags;
-    uint64_t timestamp_ns;
+    uint32_t num_fences;
+    uint32_t pad;
+    uint64_t sync_fence_info;
 } mb_sync_file_info_t;
+
+typedef struct {
+    char obj_name[32];
+    char driver_name[32];
+    int32_t status;
+    uint32_t flags;
+    uint64_t timestamp_ns;
+} mb_sync_fence_info_t;
 
 /* Media VPU & NPU ioctl structs (docs/lld/media-interface.md). */
 typedef struct {

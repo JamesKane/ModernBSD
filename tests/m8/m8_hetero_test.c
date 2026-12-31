@@ -166,10 +166,11 @@ struct sync_merge_data_u {
 
 struct sync_file_info_u {
     char name[32];
-    char driver_name[32];
     int32_t status;
     uint32_t flags;
-    uint64_t timestamp_ns;
+    uint32_t num_fences;
+    uint32_t pad;
+    uint64_t sync_fence_info;
 };
 
 struct media_caps_u {

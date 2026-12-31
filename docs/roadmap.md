@@ -229,12 +229,12 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 - **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
 - **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on ModernBSD.
 
-### Track G: Graphics (G1–G4 done 2026-12-30; G5–G8 upcoming)
+### Track G: Graphics (G1–G5 done 2026-12-30; G6–G8 upcoming)
 - **G1:** Native DRM display core + UEFI firmware framebuffer + `vt(4)` hand-over — ✎ [**`drm-core`**](lld/drm-core.md) (I) — **Done (2026-12-30)**.
 - **G2:** Buffers, fences, syncobjs, `dma-buf`, `sync_file`, virtio-gpu (2D + 3D/Venus) — ✎ [**`drm-buffers`**](lld/drm-buffers.md) (I, C) — **Done (2026-12-30)**.
 - **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ [**`display-chain`**](lld/display-chain.md) (I, C) — **Done (2026-12-30)**.
 - **G4:** Mali-G720-Immortalis CSF (`panthor`, full Panthor 1.6 UAPI, Sky1 5-step power sequence, 4-level LPAE MMU, `mali_csffw.bin`, 50 ms idle autosuspend, 10 ms turn scheduler, 5 s watchdog, hang recovery, `panthor.ko`) — ✎ [**`panthor`**](lld/panthor.md) (C, D) — **Done (2026-12-30)** (verified via `./mb panthtest` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_g4` runs, 34 `check/` models / 38 planted bugs, full `pt_job` suite + dynamic `panthor.ko` load/unload; report in [`docs/bringup/track-g4-panthor.md`](bringup/track-g4-panthor.md)).
-- **G5:** Radeon RDNA2 & Southern Islands — ✎ **`radeon`** (D).
+- **G5:** Radeon RDNA2 (Raphael `1002:164e`, Navi 22 `1002:73df`) & Southern Islands (Tahiti XT / Mac Pro 6,1 FirePro D700 `1002:6798`), native `amdgpu` 3.64.0 UAPI, 4-level/2-level GPUVM, Near/Far VRAM allocator, PM4/SDMA5/SI-DMA, `amdsync` syncobj/sync_file/timeline, ring & chip reset recovery, Mac Pro 6,1 `plimit` DPM clamping, `amdgpu.ko`, and Layer 3 dynamic lease-backed sysctl registry (`core/exec/sysctl.c`) — ✎ [**`radeon`**](lld/radeon.md) (D) — **Done (2026-12-30)** (verified via `./mb radtest` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_g5` runs, 36 `check/` models / 40 planted bugs, full RDNA2 + SI + `amdsync` + `amdhang` + `plimit` suite + dynamic `amdgpu.ko` load/unload; report in [`docs/bringup/track-g5-radeon.md`](bringup/track-g5-radeon.md)).
 - **G6:** Adreno 690 (`msm`) & SC8280XP display — ✎ **`adreno`** (C).
 - **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).
 - **G8:** Intel Gen 9.5 (`i915`, UHD 630) ported from AbyssBSD-v2 — ✎ **`i915`** (C, P).

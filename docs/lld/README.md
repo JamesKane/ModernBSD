@@ -49,6 +49,7 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | G2 | [`drm-buffers`](drm-buffers.md) | Accepted & implemented (2026-12-30) |
 | G3 | [`display-chain`](display-chain.md) | Accepted & implemented (2026-12-30) |
 | G4 | [`panthor`](panthor.md) | Accepted & implemented (2026-12-30) |
+| G5 | [`radeon`](radeon.md) | Accepted & implemented (2026-12-30) |
 | M8 | [`media-interface`](media-interface.md) | Accepted & implemented (2026-12-30) |
 | H1–H2 | [`input`](input.md) | Accepted & implemented (2026-12-30) |
 | H3 | [`sound`](sound.md) | Accepted & implemented (2026-12-30) |

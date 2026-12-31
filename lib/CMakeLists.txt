@@ -23,5 +23,6 @@ mb_c_module(lib_core
     src/sound.c
     src/kld.c
     src/panthor.c
+    src/radeon.c
   DEPS foundation
 )

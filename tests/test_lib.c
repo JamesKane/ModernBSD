@@ -10,6 +10,7 @@
 #include <lib/input.h>
 #include <lib/kld.h>
 #include <lib/panthor.h>
+#include <lib/radeon.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
@@ -1819,6 +1820,261 @@ static void test_panthor(void) {
     free(ram);
 }
 
+typedef struct {
+    uint64_t tables[32][1024];
+    size_t count;
+} rad_test_pt_t;
+
+static bool rad_t_pt_alloc(void *ctx, size_t bytes, uint64_t *out_addr) {
+    rad_test_pt_t *p = (rad_test_pt_t *)ctx;
+    if (p->count >= 32U || bytes > sizeof(p->tables[0])) {
+        return false;
+    }
+    size_t idx = p->count++;
+    memset(p->tables[idx], 0, sizeof(p->tables[idx]));
+    *out_addr = ((uint64_t)(idx + 1U)) << 20;
+    return true;
+}
+
+static uint64_t rad_t_pt_read(void *ctx, uint64_t addr, size_t idx) {
+    const rad_test_pt_t *p = (const rad_test_pt_t *)ctx;
+    size_t t = (size_t)(addr >> 20);
+    if (t == 0U || t > p->count || idx >= 1024U) {
+        return 0ULL;
+    }
+    return p->tables[t - 1U][idx];
+}
+
+static void rad_t_pt_write(void *ctx, uint64_t addr, size_t idx, uint64_t d) {
+    rad_test_pt_t *p = (rad_test_pt_t *)ctx;
+    size_t t = (size_t)(addr >> 20);
+    if (t == 0U || t > p->count || idx >= 1024U) {
+        return;
+    }
+    p->tables[t - 1U][idx] = d;
+}
+
+typedef struct {
+    uint8_t mem[8192];
+} rad_t_mem_t;
+
+static bool rad_t_read_mem(void *ctx, uint64_t addr, bool is_sys, void *dst, size_t len) {
+    (void)is_sys;
+    rad_t_mem_t *m = (rad_t_mem_t *)ctx;
+    if (addr + len > sizeof(m->mem)) {
+        return false;
+    }
+    memcpy(dst, m->mem + addr, len);
+    return true;
+}
+
+static bool rad_t_write_mem(void *ctx, uint64_t addr, bool is_sys, const void *src, size_t len) {
+    (void)is_sys;
+    rad_t_mem_t *m = (rad_t_mem_t *)ctx;
+    if (addr + len > sizeof(m->mem)) {
+        return false;
+    }
+    memcpy(m->mem + addr, src, len);
+    return true;
+}
+
+static void test_radeon(void) {
+    /* 1. PCI matching & amdgpu 3.64 UAPI encoders */
+    enum mb_radeon_part part = MB_RAD_PART_RAPHAEL;
+    check(mb_radeon_match_pci(0x1002U, 0x164eU, &part) && part == MB_RAD_PART_RAPHAEL,
+          "radeon match Raphael");
+    check(mb_radeon_match_pci(0x1002U, 0x73dfU, &part) && part == MB_RAD_PART_NAVI22,
+          "radeon match Navi 22");
+    check(mb_radeon_match_pci(0x1002U, 0x6798U, &part) && part == MB_RAD_PART_TAHITI,
+          "radeon match Tahiti XT");
+    check(!mb_radeon_match_pci(0x8086U, 0x164eU, nullptr), "radeon reject non-AMD");
+
+    mb_radeon_device_info_t dinfo = {};
+    mb_radeon_default_device_info(MB_RAD_PART_TAHITI, &dinfo);
+    uint8_t dbytes[MB_RAD_DEVICE_INFO_SIZE] = {};
+    mb_radeon_encode_device_info(&dinfo, dbytes);
+    check(dbytes[0] == 0x98U && dbytes[1] == 0x67U && dinfo.family == 110U &&
+              dinfo.cu_active_number == 32U && dinfo.pte_fragment_size == (8U << 20),
+          "radeon Tahiti DeviceInfo encoding");
+
+    uint32_t kept_val = 0U;
+    check(mb_radeon_mmr_allowed(MB_RAD_PART_RAPHAEL, 0x263eU, &kept_val) && kept_val == 0x42U &&
+              !mb_radeon_mmr_allowed(MB_RAD_PART_RAPHAEL, 0xdeadU, nullptr),
+          "radeon MMR allow-list");
+
+    /* 2. IP Discovery table build + parse + checksum rejection */
+    uint8_t disc_raw[512] = {};
+    size_t dlen = mb_radeon_discovery_build_synth(MB_RAD_PART_RAPHAEL, disc_raw, sizeof(disc_raw));
+    mb_radeon_discovery_t disc = {};
+    check(dlen > 0U && mb_is_ok(mb_radeon_discovery_parse(disc_raw, dlen, &disc)) &&
+              disc.ip_count == 7U && disc.gc.present && disc.gc.shader_engines == 1U,
+          "radeon IP discovery parse");
+    const mb_radeon_ip_block_t *gc = mb_radeon_discovery_find(&disc, MB_RAD_HW_GC, 0U);
+    check(gc != nullptr && gc->major == 10U && gc->minor == 3U && gc->revision == 6U,
+          "radeon IP discovery GC 10.3.6");
+    disc_raw[0x50] ^= 0x01U; /* corrupt IP table byte */
+    check(mb_is_err(mb_radeon_discovery_parse(disc_raw, dlen, &disc)),
+          "radeon IP discovery checksum rejects corruption");
+
+    /* 3. VFCT two-pass bus match (Mac Pro dual D700s at bus 2 and bus 6) + AtomBIOS */
+    uint8_t rom[512] = {};
+    size_t rlen = mb_radeon_vbios_build_synth(MB_RAD_PART_TAHITI, rom, sizeof(rom));
+    mb_radeon_vbios_t vb = {};
+    check(rlen > 0U && mb_is_ok(mb_radeon_vbios_parse(rom, rlen, &vb)) && vb.has_boot_clocks &&
+              vb.boot_engine_10khz == 45000U && vb.boot_memory_10khz == 15000U,
+          "radeon AtomBIOS parse");
+    check(mb_radeon_vbios_patch_mem_module(rom, rlen, 2U) && rom[0x158U] == 2U,
+          "radeon VBIOS BIOS_SCRATCH_4 memory module patch");
+
+    uint8_t vfct[1200] = {};
+    uint32_t vlen = 0x38U + 2U * (28U + (uint32_t)rlen);
+    vfct[4] = (uint8_t)(vlen & 0xffU);
+    vfct[5] = (uint8_t)((vlen >> 8) & 0xffU);
+    vfct[0x34] = 0x38U;
+    /* Block 0: bus 2, dev 0, func 0, 1002:6798 */
+    size_t b0 = 0x38U;
+    vfct[b0 + 0] = 2U;
+    vfct[b0 + 0x0c] = 0x02U;
+    vfct[b0 + 0x0d] = 0x10U;
+    vfct[b0 + 0x0e] = 0x98U;
+    vfct[b0 + 0x0f] = 0x67U;
+    vfct[b0 + 0x18] = (uint8_t)(rlen & 0xffU);
+    vfct[b0 + 0x19] = (uint8_t)((rlen >> 8) & 0xffU);
+    memcpy(vfct + b0 + 28U, rom, rlen);
+    /* Block 1: bus 6, dev 0, func 0, 1002:6798 */
+    size_t b1 = b0 + 28U + rlen;
+    vfct[b1 + 0] = 6U;
+    vfct[b1 + 0x0c] = 0x02U;
+    vfct[b1 + 0x0d] = 0x10U;
+    vfct[b1 + 0x0e] = 0x98U;
+    vfct[b1 + 0x0f] = 0x67U;
+    vfct[b1 + 0x18] = (uint8_t)(rlen & 0xffU);
+    vfct[b1 + 0x19] = (uint8_t)((rlen >> 8) & 0xffU);
+    memcpy(vfct + b1 + 28U, rom, rlen);
+    mb_radeon_vfct_match_t vm = {};
+    check(mb_is_ok(mb_radeon_vfct_find(vfct, vlen, (mb_radeon_pci_bdf_t){ 0x1002U, 0x6798U, 6U, 0U, 0U }, &vm)) &&
+              vm.exact_bus_match && vm.image_off == b1 + 28U,
+          "radeon VFCT exact bus 6 match for Mac Pro dual D700");
+
+    /* 4. RDNA2 4-level GPUVM (4 KiB + 2 MiB PDE_IS_PTE) & SI 2-level GPUVM */
+    rad_test_pt_t *pt = (rad_test_pt_t *)calloc(1U, sizeof(rad_test_pt_t));
+    check(pt != nullptr, "alloc rad_test_pt_t");
+    mb_radeon_tables_t tbl = {
+        .ctx = pt,
+        .alloc_table = rad_t_pt_alloc,
+        .read_desc = rad_t_pt_read,
+        .write_desc = rad_t_pt_write,
+    };
+    uint64_t root4 = 0ULL;
+    check(rad_t_pt_alloc(pt, 4096U, &root4), "vm4 root");
+    uint64_t p512[512];
+    for (size_t i = 0U; i < 512U; i++) {
+        p512[i] = 0x200000ULL + (uint64_t)i * 4096ULL;
+    }
+    mb_radeon_vm_flags_t vf = { .readable = true, .writeable = true, .executable = true, .system = false };
+    check(mb_is_ok(mb_radeon_vm4_map_pages(&tbl, root4, 0x400000ULL, p512, 512U, vf, true, true)),
+          "vm4 2 MiB PDE_IS_PTE map");
+    uint64_t out_pa = 0ULL, out_pte = 0ULL;
+    check(mb_radeon_vm4_walk(&tbl, root4, 0x401234ULL, &out_pa, &out_pte) &&
+              out_pa == 0x201234ULL && (out_pte & MB_RAD_PDE_IS_PTE) != 0ULL,
+          "vm4 2 MiB PDE_IS_PTE walk");
+    check(mb_is_ok(mb_radeon_vm4_unmap(&tbl, root4, 0x400000ULL, 2ULL << 20)) &&
+              !mb_radeon_vm4_walk(&tbl, root4, 0x401234ULL, &out_pa, nullptr),
+          "vm4 2 MiB unmap");
+
+    pt->count = 0U;
+    uint64_t root2 = 0ULL;
+    check(rad_t_pt_alloc(pt, 8192U, &root2), "vm2 root");
+    uint64_t p2[2] = { 0x0ULL, 0x1000ULL };
+    mb_radeon_vm_flags_t sf = { .readable = true, .writeable = true, .system = true, .snooped = true };
+    check(mb_is_ok(mb_radeon_vm2_map_pages(&tbl, root2, 0x100000ULL, p2, 2U, sf)), "vm2 map");
+    check(mb_radeon_vm2_walk(&tbl, root2, 0x101040ULL, &out_pa, &out_pte) &&
+              out_pa == 0x1040ULL && (out_pte & MB_RAD_PTE_SYSTEM) != 0ULL,
+          "vm2 walk");
+
+    /* 5. Near/Far VRAM coalescing allocator */
+    mb_radeon_vram_t vram = {};
+    mb_radeon_vram_init(&vram, 64ULL << 20, 200ULL << 20, 256ULL << 20, 6144ULL << 20);
+    mb_radeon_vram_alloc_t a1 = {}, a2 = {}, a3 = {};
+    check(mb_radeon_vram_take(&vram, 1ULL << 20, 4096ULL, MB_RAD_REACH_NEVER, &a1) && a1.is_far,
+          "vram Reach::Never goes far");
+    check(mb_radeon_vram_take(&vram, 1ULL << 20, 4096ULL, MB_RAD_REACH_NEEDED, &a2) && !a2.is_far,
+          "vram Reach::Needed goes near");
+    check(mb_radeon_vram_take(&vram, 16ULL << 20, 4096ULL, MB_RAD_REACH_UNSAID_MOVABLE, &a3) &&
+              a3.is_far,
+          "vram large movable goes far");
+    mb_radeon_vram_give(&vram, &a1);
+    mb_radeon_vram_give(&vram, &a2);
+    mb_radeon_vram_give(&vram, &a3);
+    check(vram.near_pool.used_bytes == 0ULL && vram.far_pool.used_bytes == 0ULL &&
+              vram.far_pool.run_count == 1U,
+          "vram free coalesces cleanly");
+
+    /* 6. IH 5.2.1 codec & SI PowerPlay DPM policy (Mac Pro D700 thermal hysteresis + plimit) */
+    mb_radeon_ih_entry_t ih_in = { .client_id = 0x14U, .src_id = 181U, .vmid = 3U, .timestamp = 0x123456789ULL };
+    uint32_t ih_raw[8] = {};
+    mb_radeon_ih_entry_t ih_out = {};
+    mb_radeon_ih_encode(&ih_in, ih_raw);
+    mb_radeon_ih_decode(ih_raw, &ih_out);
+    check(ih_out.client_id == 0x14U && ih_out.src_id == 181U && ih_out.vmid == 3U &&
+              ih_out.timestamp == 0x123456789ULL,
+          "radeon IH 5.2.1 round-trip");
+
+    mb_radeon_si_pp_t pp = {};
+    mb_radeon_si_d700_default_pp(&pp);
+    mb_radeon_si_plan_t plan = {};
+    mb_radeon_si_env_t env = {
+        .displays_known = true, .display_count = 1U, .blank_us = 461U, .dispclk_10khz = 0U,
+        .platform_limit = false, .temp_mc = 60000, .prev_gpu_too_hot = false,
+    };
+    check(mb_is_ok(mb_radeon_si_dpm_plan(&pp, &env, &plan)) && !plan.low_only &&
+              !plan.mem_switching_off && plan.levels[plan.level_count - 1U].engine_10khz == 85000U,
+          "radeon SI DPM cool perf 850 MHz");
+    env.platform_limit = true;
+    check(mb_is_ok(mb_radeon_si_dpm_plan(&pp, &env, &plan)) && plan.low_only &&
+              plan.levels[0].engine_10khz == 30000U,
+          "radeon SI DPM Mac Pro plimit clamps to 300 MHz battery state");
+    env.platform_limit = false;
+    env.temp_mc = 121000;
+    check(mb_is_ok(mb_radeon_si_dpm_plan(&pp, &env, &plan)) && plan.gpu_too_hot && plan.low_only,
+          "radeon SI DPM 121C trips hot");
+    env.temp_mc = 95000;
+    env.prev_gpu_too_hot = true;
+    check(mb_is_ok(mb_radeon_si_dpm_plan(&pp, &env, &plan)) && plan.gpu_too_hot && plan.low_only,
+          "radeon SI DPM 95C stays hot under 90C hysteresis");
+    env.temp_mc = 85000;
+    env.blank_us = 300U;
+    check(mb_is_ok(mb_radeon_si_dpm_plan(&pp, &env, &plan)) && !plan.gpu_too_hot &&
+              plan.mem_switching_off,
+          "radeon SI DPM 85C cools and <450us blank disables mem clock switch");
+
+    /* 7. Simulator IB execution (PM4 WRITE_DATA + SDMA5 WRITE/COPY + WAIT_REG_MEM stall) */
+    rad_t_mem_t *tmem = (rad_t_mem_t *)calloc(1U, sizeof(rad_t_mem_t));
+    check(tmem != nullptr, "alloc rad_t_mem_t");
+    mb_radeon_sim_t sim = {};
+    mb_radeon_sim_init(&sim, MB_RAD_PART_TAHITI,
+                       (mb_radeon_sim_mem_t){ .ctx = tmem, .read_mem = rad_t_read_mem, .write_mem = rad_t_write_mem },
+                       tbl);
+    uint32_t ib_w[16] = {};
+    size_t nw = mb_radeon_pm4_write_data32(ib_w, 16U, false, 0x101000ULL, 0x600dcafeU);
+    memcpy(tmem->mem + 0U, ib_w, nw * 4U);
+    check(mb_radeon_sim_exec_ib(&sim, root2, MB_AMDGPU_IP_GFX, 0x100000ULL, (uint32_t)(nw * 4U), 64U, nullptr) ==
+              MB_RAD_EXEC_DONE,
+          "radeon sim PM4 WRITE_DATA");
+    uint32_t got = 0U;
+    memcpy(&got, tmem->mem + 0x1000U, 4U);
+    check(got == 0x600dcafeU, "radeon sim wrote 0x600dcafe through real 2-level page tables");
+
+    nw = mb_radeon_pm4_wait_mem_eq(ib_w, 16U, false, 0x101010ULL, 0xdeadbeefU, 0xffffffffU, 16U);
+    memcpy(tmem->mem + 0U, ib_w, nw * 4U);
+    check(mb_radeon_sim_exec_ib(&sim, root2, MB_AMDGPU_IP_GFX, 0x100000ULL, (uint32_t)(nw * 4U), 64U, nullptr) ==
+              MB_RAD_EXEC_STALLED,
+          "radeon sim WAIT_REG_MEM detects hung IB");
+
+    free(tmem);
+    free(pt);
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -1839,6 +2095,7 @@ int main(void) {
     test_sound();
     test_kld();
     test_panthor();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor passed\n");
+    test_radeon();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon passed\n");
     return 0;
 }

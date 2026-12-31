@@ -541,13 +541,25 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         size_t ulen = (size_t)((req >> 16) & 0x1fffU);
         bool dir_in = (req & 0x80000000ULL) != 0ULL;
         bool dir_out = (req & 0x40000000ULL) != 0ULL;
-        uint8_t kbuf[256] = {};
-        if (ulen > sizeof(kbuf)) {
+        uint8_t kbuf_stack[256] = {};
+        if (ulen > 4096U) {
             return MB_EINVAL;
+        }
+        size_t kcap = (ulen > sizeof(kbuf_stack)) ? ulen : sizeof(kbuf_stack);
+        uint8_t *kbuf = kbuf_stack;
+        if (kcap > sizeof(kbuf_stack)) {
+            kbuf = (uint8_t *)mb_kmalloc(kcap, 16U);
+            if (kbuf == nullptr) {
+                return MB_ENOMEM;
+            }
+            memset(kbuf, 0, kcap);
         }
         if (dir_in && ulen > 0U) {
             mb_errno_t cerr = arch_copyin(arg_ua, kbuf, ulen);
             if (mb_is_err(cerr)) {
+                if (kbuf != kbuf_stack) {
+                    mb_kfree(kbuf, kcap, 16U);
+                }
                 return cerr;
             }
         }
@@ -559,25 +571,25 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
                 mb_cred_release(cr);
             }
             /* DRM struct versioning: pass full zero-padded kbuf capacity + user_len. */
-            aerr = mb_drm_ioctl(f->drm_client, p->fds, nr, kbuf, sizeof(kbuf), ulen, is_priv, ctx);
+            aerr = mb_drm_ioctl(f->drm_client, p->fds, nr, kbuf, kcap, ulen, is_priv, ctx);
         } else if (f->kind == MB_FILE_DMABUF && f->dmabuf != nullptr &&
                    grp == MB_DMABUF_IOCTL_BASE) {
-            aerr = mb_dmabuf_ioctl(f->dmabuf, nr, kbuf, sizeof(kbuf));
+            aerr = mb_dmabuf_ioctl(f->dmabuf, nr, kbuf, kcap);
         } else if (f->kind == MB_FILE_SYNC_FILE && f->sync_fence != nullptr &&
                    grp == MB_SYNC_IOCTL_BASE) {
-            aerr = mb_sync_file_ioctl(f->sync_fence, p->fds, nr, kbuf, sizeof(kbuf));
+            aerr = mb_sync_file_ioctl(f->sync_fence, p->fds, nr, kbuf, kcap);
         } else if (f->kind == MB_FILE_MEDIA && grp == MB_MEDIA_IOCTL_BASE) {
-            aerr = mb_media_ioctl(f->accel_unit, p->fds, nr, kbuf, sizeof(kbuf), ctx);
+            aerr = mb_media_ioctl(f->accel_unit, p->fds, nr, kbuf, kcap, ctx);
         } else if (f->kind == MB_FILE_NPU && grp == MB_NPU_IOCTL_BASE) {
-            aerr = mb_npu_ioctl(f->accel_unit, p->fds, nr, kbuf, sizeof(kbuf), ctx);
+            aerr = mb_npu_ioctl(f->accel_unit, p->fds, nr, kbuf, kcap, ctx);
         }
-        if (mb_is_err(aerr)) {
-            return aerr;
+        if (mb_is_ok(aerr) && dir_out && ulen > 0U) {
+            aerr = arch_copyout(kbuf, arg_ua, ulen);
         }
-        if (dir_out && ulen > 0U) {
-            return arch_copyout(kbuf, arg_ua, ulen);
+        if (kbuf != kbuf_stack) {
+            mb_kfree(kbuf, kcap, 16U);
         }
-        return MB_OK;
+        return aerr;
     }
 
     if (f->kind == MB_FILE_EVDEV && f->evdev != nullptr) {

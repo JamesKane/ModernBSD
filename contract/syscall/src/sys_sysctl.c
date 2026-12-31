@@ -17,6 +17,7 @@
 #include <core/kld.h>
 #include <core/mem.h>
 #include <core/power.h>
+#include <core/sysctl.h>
 #include <core/vm.h>
 #include <drivers/accel.h>
 #include <drivers/input.h>
@@ -518,32 +519,8 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Performance domain frequencies and budgets" },
     { "hw.dri.count", { CTL_HW, 9280 }, 2U, MB_CTLTYPE_UINT | MB_CTLFLAG_RD, "IU",
       "Number of native DRM devices" },
-    { "hw.dri.0.name", { CTL_HW, 9281 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "DRM device 0 driver name" },
-    { "hw.dri.0.busid", { CTL_HW, 9282 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "DRM device 0 bus identifier" },
-    { "hw.dri.1.name", { CTL_HW, 9283 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "DRM device 1 driver name" },
-    { "hw.dri.1.busid", { CTL_HW, 9284 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "DRM device 1 bus identifier" },
-    { "hw.dri.2.name", { CTL_HW, 9400 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "DRM device 2 driver name" },
-    { "hw.dri.2.busid", { CTL_HW, 9401 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "DRM device 2 bus identifier" },
     { "dev.drm.0.name", { CTL_HW, 9285 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "Primary DRM driver name" },
-    { "dev.panthor.0.%desc", { CTL_HW, 9402 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "Arm Mali GPU (CIX Sky1) device description" },
-    { "dev.panthor.0.mcu", { CTL_HW, 9403 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "Where the GPU's microcontroller is" },
-    { "dev.panthor.0.power", { CTL_HW, 9404 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "Whether the GPU has power, and how often it was switched off when idle" },
-    { "dev.panthor.0.resets", { CTL_HW, 9405 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
-      "How often the GPU was reset because its firmware hung" },
-    { "dev.panthor.0.test_hang", { CTL_HW, 9406 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
-      "I", "Stop the GPU firmware behind the driver's back (write 1 or 2)" },
-    { "dev.panthor.0.mcu_boot", { CTL_HW, 9407 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
-      "I", "Boot the GPU microcontroller (write 1)" },
     { "hw.mb.accel.engines", { CTL_HW, 9286 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "Active heterogeneous compute/display/media engines" },
     { "hw.mb.accel.zero_copy_handoffs", { CTL_HW, 9287 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
@@ -1964,6 +1941,36 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         return MB_ENOENT;
     }
 
+    /* Dynamic lease-backed sysctl nodes registered by L3/L4/L5 and .ko modules. */
+    if (oidlen == 2U && oid[0] == MB_SYSCTL_DYN_ROOT && oid[1] >= MB_SYSCTL_DYN_OID_BASE) {
+        uint8_t kout[256] = {};
+        uint8_t kin[128] = {};
+        mb_sysctl_req_t req = {
+            .out_buf = kout,
+            .out_cap = sizeof(kout),
+            .out_len = 0U,
+            .in_buf = nullptr,
+            .in_len = 0U,
+            .has_write = (newp != 0ULL && newlen > 0U),
+        };
+        if (req.has_write) {
+            if (newlen > sizeof(kin)) {
+                return MB_EINVAL;
+            }
+            mb_errno_t cerr = arch_copyin(newp, kin, newlen);
+            if (mb_is_err(cerr)) {
+                return cerr;
+            }
+            req.in_buf = kin;
+            req.in_len = newlen;
+        }
+        mb_errno_t derr = mb_sysctl_invoke_oid(oid, oidlen, &req, ctx);
+        if (mb_is_err(derr)) {
+            return derr;
+        }
+        return sysctl_out_bytes(oldp, oldlenp, kout, req.out_len);
+    }
+
     /* CTL_SYSCTL (0) metadata introspection */
     if (oid[0] == CTL_SYSCTL) {
         switch (oid[1]) {
@@ -1983,6 +1990,11 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
                                             g_sysctl_names[i].len * sizeof(int32_t));
                 }
             }
+            mb_sysctl_info_t dinfo = {};
+            if (mb_sysctl_find_by_name(name, &dinfo)) {
+                return sysctl_out_bytes(oldp, oldlenp, dinfo.oid,
+                                        dinfo.oid_len * sizeof(int32_t));
+            }
             return MB_ENOENT;
         }
         case CTL_SYSCTL_NAME: {
@@ -1990,44 +2002,68 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
                 return MB_ENOENT;
             }
             const sysctl_name_entry_t *e = sysctl_find_by_oid(&oid[2], oidlen - 2U);
-            if (e == nullptr) {
-                return MB_ENOENT;
+            if (e != nullptr) {
+                return sysctl_out_str(oldp, oldlenp, e->name);
             }
-            return sysctl_out_str(oldp, oldlenp, e->name);
+            mb_sysctl_info_t dinfo = {};
+            if (mb_sysctl_find_by_oid(&oid[2], oidlen - 2U, &dinfo)) {
+                return sysctl_out_str(oldp, oldlenp, dinfo.name);
+            }
+            return MB_ENOENT;
         }
         case CTL_SYSCTL_NEXT:
         case CTL_SYSCTL_NEXTNOSKIP: {
-            const sysctl_name_entry_t *next = sysctl_find_next(
-                oidlen > 2U ? &oid[2] : nullptr, oidlen > 2U ? oidlen - 2U : 0U,
-                oid[1] == CTL_SYSCTL_NEXTNOSKIP);
-            if (next == nullptr) {
-                return MB_ENOENT;
+            const int32_t *cur_oid = (oidlen > 2U) ? &oid[2] : nullptr;
+            uint32_t cur_len = (oidlen > 2U) ? (oidlen - 2U) : 0U;
+            bool noskip = (oid[1] == CTL_SYSCTL_NEXTNOSKIP);
+            const sysctl_name_entry_t *snext = sysctl_find_next(cur_oid, cur_len, noskip);
+            mb_sysctl_info_t dnext = {};
+            bool has_dyn = mb_sysctl_find_next(cur_oid, cur_len, noskip, &dnext);
+            if (snext != nullptr &&
+                (!has_dyn || oid_cmp(snext->oid, snext->len, dnext.oid, dnext.oid_len) < 0)) {
+                return sysctl_out_bytes(oldp, oldlenp, snext->oid, snext->len * sizeof(int32_t));
             }
-            return sysctl_out_bytes(oldp, oldlenp, next->oid, next->len * sizeof(int32_t));
+            if (has_dyn) {
+                return sysctl_out_bytes(oldp, oldlenp, dnext.oid, dnext.oid_len * sizeof(int32_t));
+            }
+            return MB_ENOENT;
         }
         case CTL_SYSCTL_OIDFMT: {
             if (oidlen <= 2U) {
                 return MB_ENOENT;
             }
             const sysctl_name_entry_t *e = sysctl_find_by_oid(&oid[2], oidlen - 2U);
-            if (e == nullptr) {
+            uint32_t kind = 0U;
+            const char *fmt = nullptr;
+            mb_sysctl_info_t dinfo = {};
+            if (e != nullptr) {
+                kind = e->kind;
+                fmt = e->fmt;
+            } else if (mb_sysctl_find_by_oid(&oid[2], oidlen - 2U, &dinfo)) {
+                kind = dinfo.kind;
+                fmt = dinfo.fmt;
+            } else {
                 return MB_ENOENT;
             }
             uint8_t buf[32] = {};
-            memcpy(buf, &e->kind, sizeof(e->kind));
-            size_t flen = strnlen(e->fmt, sizeof(buf) - sizeof(e->kind) - 1U);
-            memcpy(buf + sizeof(e->kind), e->fmt, flen + 1U);
-            return sysctl_out_bytes(oldp, oldlenp, buf, sizeof(e->kind) + flen + 1U);
+            memcpy(buf, &kind, sizeof(kind));
+            size_t flen = strnlen(fmt, sizeof(buf) - sizeof(kind) - 1U);
+            memcpy(buf + sizeof(kind), fmt, flen + 1U);
+            return sysctl_out_bytes(oldp, oldlenp, buf, sizeof(kind) + flen + 1U);
         }
         case CTL_SYSCTL_OIDDESCR: {
             if (oidlen <= 2U) {
                 return MB_ENOENT;
             }
             const sysctl_name_entry_t *e = sysctl_find_by_oid(&oid[2], oidlen - 2U);
-            if (e == nullptr) {
-                return MB_ENOENT;
+            if (e != nullptr) {
+                return sysctl_out_str(oldp, oldlenp, e->descr);
             }
-            return sysctl_out_str(oldp, oldlenp, e->descr);
+            mb_sysctl_info_t dinfo = {};
+            if (mb_sysctl_find_by_oid(&oid[2], oidlen - 2U, &dinfo)) {
+                return sysctl_out_str(oldp, oldlenp, dinfo.descr);
+            }
+            return MB_ENOENT;
         }
         default:
             return MB_ENOENT;
@@ -3001,76 +3037,9 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         case 9280: /* hw.dri.count */
             return sysctl_out_u32(oldp, oldlenp, (uint32_t)mb_accel_drm_count());
-        case 9281: /* hw.dri.0.name */
         case 9285: { /* dev.drm.0.name */
             mb_drm_dev_t *d = mb_accel_drm_get(0U);
             return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->name : "none");
-        }
-        case 9282: { /* hw.dri.0.busid */
-            mb_drm_dev_t *d = mb_accel_drm_get(0U);
-            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
-        }
-        case 9283: { /* hw.dri.1.name */
-            mb_drm_dev_t *d = mb_accel_drm_get(1U);
-            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->name : "none");
-        }
-        case 9284: { /* hw.dri.1.busid */
-            mb_drm_dev_t *d = mb_accel_drm_get(1U);
-            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
-        }
-        case 9400: { /* hw.dri.2.name */
-            mb_drm_dev_t *d = mb_accel_drm_get(2U);
-            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->name : "none");
-        }
-        case 9401: { /* hw.dri.2.busid */
-            mb_drm_dev_t *d = mb_accel_drm_get(2U);
-            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
-        }
-        case 9402: /* dev.panthor.0.%desc */
-            return sysctl_out_str(oldp, oldlenp, "Arm Mali GPU (CIX Sky1)");
-        case 9403: { /* dev.panthor.0.mcu */
-            char mbuf[128];
-            mb_panthor_format_mcu(mbuf, sizeof(mbuf));
-            return sysctl_out_str(oldp, oldlenp, mbuf);
-        }
-        case 9404: { /* dev.panthor.0.power */
-            char pbuf[128];
-            mb_panthor_format_power(pbuf, sizeof(pbuf));
-            return sysctl_out_str(oldp, oldlenp, pbuf);
-        }
-        case 9405: { /* dev.panthor.0.resets */
-            char rbuf[32];
-            (void)mb_snprintf(rbuf, sizeof(rbuf), "%llu",
-                              (unsigned long long)mb_panthor_get_resets());
-            return sysctl_out_str(oldp, oldlenp, rbuf);
-        }
-        case 9406: { /* dev.panthor.0.test_hang */
-            if (newp != 0ULL && newlen >= sizeof(int32_t)) {
-                int32_t kind = 0;
-                mb_errno_t cerr = arch_copyin(newp, &kind, sizeof(kind));
-                if (mb_is_err(cerr)) {
-                    return cerr;
-                }
-                mb_errno_t herr = mb_panthor_test_hang(kind, ctx);
-                if (mb_is_err(herr)) {
-                    return herr;
-                }
-            }
-            return sysctl_out_u32(oldp, oldlenp, 0U);
-        }
-        case 9407: { /* dev.panthor.0.mcu_boot */
-            if (newp != 0ULL && newlen >= sizeof(int32_t)) {
-                int32_t val = 0;
-                mb_errno_t cerr = arch_copyin(newp, &val, sizeof(val));
-                if (mb_is_err(cerr)) {
-                    return cerr;
-                }
-                mb_errno_t berr = mb_panthor_request_mcu_boot(val, ctx);
-                if (mb_is_err(berr)) {
-                    return berr;
-                }
-            }
-            return sysctl_out_u32(oldp, oldlenp, 0U);
         }
         case 9286: { /* hw.mb.accel.engines */
             char ebuf[512];
@@ -3292,6 +3261,13 @@ bool mb_sys_dispatch_sysctl(mb_proc_t *MB_NONNULL p, uint32_t num,
                 ret->r0 = 0ULL;
                 return true;
             }
+        }
+        mb_sysctl_info_t dinfo = {};
+        if (mb_sysctl_find_by_name(name, &dinfo)) {
+            *out_err = sysctl_eval_oid(p, dinfo.oid, dinfo.oid_len, args[2], args[3], args[4],
+                                       (size_t)args[5], ctx);
+            ret->r0 = 0ULL;
+            return true;
         }
         *out_err = MB_ENOENT;
         return true;

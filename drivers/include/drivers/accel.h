@@ -24,6 +24,7 @@ enum mb_drm_dev_kind : uint8_t {
     MB_DRM_DEV_VIRTIO_GPU = 1,
     MB_DRM_DEV_DISPLAY = 2,
     MB_DRM_DEV_RENDER = 3,
+    MB_DRM_DEV_RADEON = 4,
 };
 
 constexpr uint32_t MB_DRM_CAP_MODESET = 1U << 0;
@@ -54,6 +55,10 @@ typedef struct {
                                           mb_sleepable_t *MB_NONNULL ctx);
     mb_errno_t (*MB_NONNULL signal_syncobj)(void *MB_NONNULL opaque, uint32_t handle, bool timeline,
                                             uint64_t point, mb_fence_t *MB_NONNULL fence);
+    mb_errno_t (*MB_NONNULL alloc_syncobj)(void *MB_NONNULL opaque, mb_fence_t *MB_NULLABLE fence,
+                                           uint32_t *MB_NONNULL out_handle);
+    mb_errno_t (*MB_NONNULL install_sync_fd)(void *MB_NONNULL opaque, mb_fence_t *MB_NONNULL fence,
+                                             int *MB_NONNULL out_fd);
 } mb_drm_ioctl_ctx_t;
 
 typedef struct {
@@ -230,13 +235,10 @@ void mb_sky1_display_init(const mb_graph_t *MB_NONNULL g);
 void mb_panthor_init(const mb_graph_t *MB_NONNULL g);
 [[nodiscard]] mb_errno_t mb_panthor_rebind(mb_lease_t *MB_NULLABLE parent_lease);
 [[nodiscard]] mb_errno_t mb_panthor_unbind(uint32_t *MB_NONNULL out_ledger_rem);
-void mb_panthor_format_mcu(char *MB_NONNULL buf, size_t cap);
-void mb_panthor_format_power(char *MB_NONNULL buf, size_t cap);
-uint64_t mb_panthor_get_resets(void);
-[[nodiscard]] mb_errno_t mb_panthor_test_hang(int32_t kind, mb_sleepable_t *MB_NONNULL ctx)
-    MB_REQUIRES(ctx);
-[[nodiscard]] mb_errno_t mb_panthor_request_mcu_boot(int32_t val, mb_sleepable_t *MB_NONNULL ctx)
-    MB_REQUIRES(ctx);
+
+/* Track G5 Radeon (RDNA2 + Southern Islands) loadable driver hooks. */
+[[nodiscard]] mb_errno_t mb_radeon_module_load(mb_lease_t *MB_NONNULL mod_lease);
+[[nodiscard]] mb_errno_t mb_radeon_module_unload(uint32_t *MB_NONNULL out_ledger_rem);
 void mb_sky1_media_init(const mb_graph_t *MB_NONNULL g);
 [[nodiscard]] mb_errno_t mb_sky1_vpu_unbind(uint32_t *MB_NONNULL out_ledger_rem);
 [[nodiscard]] mb_errno_t mb_sky1_npu_unbind(uint32_t *MB_NONNULL out_ledger_rem);

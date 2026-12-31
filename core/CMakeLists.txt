@@ -13,6 +13,7 @@ mb_c_module(core
     exec/rank.c
     exec/sched.c
     exec/sleeplock.c
+    exec/sysctl.c
     exec/wait.c
     kld/kld.c
     lease/lease.c

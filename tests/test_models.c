@@ -3573,6 +3573,163 @@ static bool run_m34_panthor_hang_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 35: Track G5 Radeon Full-Chip Reset vs Concurrent Command Submission
+ * =========================================================================
+ * Resetter acquires reset_lock, takes GPU rings down (resetting=1), restores
+ * page tables & rings (resetting=0), and unlocks. Submitter must hold
+ * reset_lock before writing ring commands; planted bug skips reset_lock and
+ * writes to a resetting GPU ring!
+ */
+
+static bool g_m35_bug = false;
+
+typedef struct {
+    uint32_t w_reset_lock;
+    uint32_t w_resetting;
+    uint32_t w_corrupt;
+} m35_rad_reset_t;
+
+static void m35_init(chk_engine_t *eng, void *raw) {
+    m35_rad_reset_t *c = (m35_rad_reset_t *)raw;
+    c->w_reset_lock = chk_word_alloc(eng, 0ULL);
+    c->w_resetting = chk_word_alloc(eng, 0ULL);
+    c->w_corrupt = chk_word_alloc(eng, 0ULL);
+}
+
+static void m35_resetter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m35_rad_reset_t *c = (m35_rad_reset_t *)raw;
+    m21_lock(eng, c->w_reset_lock);
+    chk_word_store(eng, c->w_resetting, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_resetting, 0ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_reset_lock);
+}
+
+static void m35_submitter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m35_rad_reset_t *c = (m35_rad_reset_t *)raw;
+    if (!g_m35_bug) {
+        m21_lock(eng, c->w_reset_lock);
+    }
+    if (chk_word_load(eng, c->w_resetting, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_corrupt, 1ULL, CHK_MO_SEQ_CST);
+    }
+    if (!g_m35_bug) {
+        m21_unlock(eng, c->w_reset_lock);
+    }
+}
+
+static void m35_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    (void)terminal;
+    m35_rad_reset_t *c = (m35_rad_reset_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_corrupt) == 0ULL,
+               "radeon submitter touched GPU ring while chip reset was in progress");
+}
+
+static bool run_m35_radeon_reset_model(bool bug) {
+    g_m35_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "chip-reset", .fn = m35_resetter, .cpu = 0U, .is_irq = false },
+        { .name = "cs-submit", .fn = m35_submitter, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "radeon-reset-vs-submit",
+        .state_size = sizeof(m35_rad_reset_t),
+        .init_fn = m35_init,
+        .invariant_fn = m35_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 36: Track G5 Radeon SI Mac Pro Persistent platform_limit vs DPM
+ * =========================================================================
+ * Mac Pro 6,1 SMC asserts platform_limit (persistent state, not edge) while
+ * DPM switches clocks. Clean protocol re-evaluates platform_limit under
+ * state_lock so clock never exceeds 300 MHz while limited; planted bug uses
+ * a stale pre-lock peek -> raises D700 to 850 MHz under active plimit!
+ */
+
+static bool g_m36_bug = false;
+
+typedef struct {
+    uint32_t w_state_lock;
+    uint32_t w_plimit;
+    uint32_t w_clock_mhz;
+    uint32_t w_viol;
+} m36_rad_plimit_t;
+
+static void m36_init(chk_engine_t *eng, void *raw) {
+    m36_rad_plimit_t *c = (m36_rad_plimit_t *)raw;
+    c->w_state_lock = chk_word_alloc(eng, 0ULL);
+    c->w_plimit = chk_word_alloc(eng, 0ULL);
+    c->w_clock_mhz = chk_word_alloc(eng, 300ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m36_smc_limit(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m36_rad_plimit_t *c = (m36_rad_plimit_t *)raw;
+    m21_lock(eng, c->w_state_lock);
+    chk_word_store(eng, c->w_plimit, 1ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_clock_mhz, 300ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_state_lock);
+}
+
+static void m36_dpm_boost(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m36_rad_plimit_t *c = (m36_rad_plimit_t *)raw;
+    uint64_t pre = chk_word_load(eng, c->w_plimit, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_state_lock);
+    bool limited = g_m36_bug ? (pre != 0ULL)
+                             : (chk_word_load(eng, c->w_plimit, CHK_MO_SEQ_CST) != 0ULL);
+    uint64_t target = limited ? 300ULL : 850ULL;
+    chk_word_store(eng, c->w_clock_mhz, target, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, c->w_plimit, CHK_MO_SEQ_CST) != 0ULL && target > 300ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_state_lock);
+}
+
+static void m36_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    (void)terminal;
+    m36_rad_plimit_t *c = (m36_rad_plimit_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "radeon SI DPM raised D700 clock above 300 MHz while Mac Pro plimit active");
+}
+
+static bool run_m36_radeon_plimit_model(bool bug) {
+    g_m36_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "smc-plimit", .fn = m36_smc_limit, .cpu = 0U, .is_irq = false },
+        { .name = "si-dpm-boost", .fn = m36_dpm_boost, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "radeon-si-thermal-plimit",
+        .state_size = sizeof(m36_rad_plimit_t),
+        .init_fn = m36_init,
+        .invariant_fn = m36_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -3714,6 +3871,14 @@ int main(void) {
     must(run_m34_panthor_hang_model(false), "clean panthor hang recovery reset-before-free must pass");
     must(!run_m34_panthor_hang_model(true), "planted bug: freeing GPU job buffer before reset UAF must be caught");
 
-    printf("test_models: 34 kernel models passed, 38/38 planted bugs caught by check/\n");
+    /* 35. Track G5 Radeon full-chip reset vs concurrent command submission serialization */
+    must(run_m35_radeon_reset_model(false), "clean radeon reset-vs-submit serialization must pass");
+    must(!run_m35_radeon_reset_model(true), "planted bug: submitting to ring during active chip reset must be caught");
+
+    /* 36. Track G5 Radeon SI Mac Pro persistent platform_limit vs DPM level switch */
+    must(run_m36_radeon_plimit_model(false), "clean radeon SI persistent plimit clamp must pass");
+    must(!run_m36_radeon_plimit_model(true), "planted bug: stale pre-lock plimit check raising clock while limited must be caught");
+
+    printf("test_models: 36 kernel models passed, 40/40 planted bugs caught by check/\n");
     return 0;
 }

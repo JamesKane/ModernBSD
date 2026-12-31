@@ -15,6 +15,7 @@
 #include <core/lease.h>
 #include <core/mem.h>
 #include <core/power.h>
+#include <core/sysctl.h>
 #include <drivers/accel.h>
 #include <drivers/block.h>
 #include <drivers/input.h>
@@ -86,6 +87,9 @@ MB_EXPORT_SYMBOL(mb_lease_grant_pub);
 MB_EXPORT_SYMBOL(mb_lease_track_dma);
 MB_EXPORT_SYMBOL(mb_lease_untrack_dma);
 MB_EXPORT_SYMBOL(mb_lease_ledger_count);
+MB_EXPORT_SYMBOL(mb_sysctl_register);
+MB_EXPORT_SYMBOL(mb_sysctl_unregister);
+MB_EXPORT_SYMBOL(mb_sysctl_unregister_owner);
 MB_EXPORT_SYMBOL(mb_memview_for_pci);
 MB_EXPORT_SYMBOL(mb_dma_alloc_coherent);
 MB_EXPORT_SYMBOL(mb_dma_free_coherent);
@@ -128,6 +132,8 @@ MB_EXPORT_SYMBOL(mb_accel_drm_register);
 MB_EXPORT_SYMBOL(mb_accel_drm_unregister);
 MB_EXPORT_SYMBOL(mb_panthor_rebind);
 MB_EXPORT_SYMBOL(mb_panthor_unbind);
+MB_EXPORT_SYMBOL(mb_radeon_module_load);
+MB_EXPORT_SYMBOL(mb_radeon_module_unload);
 MB_EXPORT_SYMBOL(mb_input_register);
 MB_EXPORT_SYMBOL(mb_input_unregister);
 MB_EXPORT_SYMBOL(mb_input_push_event);

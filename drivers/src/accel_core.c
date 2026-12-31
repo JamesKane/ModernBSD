@@ -6,6 +6,7 @@
  */
 
 #include <core/power.h>
+#include <core/sysctl.h>
 #include <drivers/accel.h>
 #include <mb/log.h>
 #include <mb/mem.h>
@@ -42,27 +43,146 @@ mb_errno_t mb_accel_read_firmware(const char *MB_NONNULL rel_path,
     return g_fw_reader(rel_path, out_buf, out_len, ctx);
 }
 
+enum {
+    DRM_SYSCTL_NAME = 0,
+    DRM_SYSCTL_BUSID = 1,
+    DRM_SYSCTL_MODESETTING = 2,
+};
+
+static mb_errno_t drm_sysctl_handler(void *MB_NULLABLE opaque, uint32_t arg,
+                                     mb_sysctl_req_t *MB_NONNULL req,
+                                     mb_sleepable_t *MB_NONNULL ctx) {
+    (void)ctx;
+    const mb_drm_dev_t *dev = (const mb_drm_dev_t *)opaque;
+    if (dev == nullptr || !dev->active) {
+        return MB_ENXIO;
+    }
+    switch (arg) {
+    case DRM_SYSCTL_NAME:
+        return mb_sysctl_out_str(req, dev->name);
+    case DRM_SYSCTL_BUSID:
+        return mb_sysctl_out_str(req, dev->busid);
+    case DRM_SYSCTL_MODESETTING:
+        return mb_sysctl_out_i32(req, dev->has_card ? 1 : 0);
+    default:
+        return MB_ENOENT;
+    }
+}
+
+static uint32_t drm_alloc_card_minor_locked(void) MB_REQUIRES(g_reg_lock) {
+    for (uint32_t m = 0U; m < 64U; m++) {
+        bool used = false;
+        for (size_t j = 0U; j < ACCEL_MAX_DRM; j++) {
+            if (g_drm_devs[j] != nullptr && g_drm_devs[j]->active && g_drm_devs[j]->has_card &&
+                g_drm_devs[j]->card_minor == m) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) {
+            if (m >= g_next_card_minor) {
+                g_next_card_minor = m + 1U;
+            }
+            return m;
+        }
+    }
+    return g_next_card_minor++;
+}
+
+static uint32_t drm_alloc_render_minor_locked(void) MB_REQUIRES(g_reg_lock) {
+    for (uint32_t m = 128U; m < 192U; m++) {
+        bool used = false;
+        for (size_t j = 0U; j < ACCEL_MAX_DRM; j++) {
+            if (g_drm_devs[j] != nullptr && g_drm_devs[j]->active && g_drm_devs[j]->has_render &&
+                g_drm_devs[j]->render_minor == m) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) {
+            if (m >= g_next_render_minor) {
+                g_next_render_minor = m + 1U;
+            }
+            return m;
+        }
+    }
+    return g_next_render_minor++;
+}
+
 mb_errno_t mb_accel_drm_register(mb_drm_dev_t *MB_NONNULL dev) MB_REQUIRES(!&g_reg_lock) {
+    size_t slot = ACCEL_MAX_DRM;
     mb_spin_lock(&g_reg_lock);
     for (size_t i = 0U; i < ACCEL_MAX_DRM; i++) {
         if (g_drm_devs[i] == nullptr) {
-            if (dev->has_card && dev->card_minor == UINT32_MAX) {
-                dev->card_minor = g_next_card_minor++;
+            if (dev->has_card) {
+                if (dev->card_minor == UINT32_MAX) {
+                    dev->card_minor = drm_alloc_card_minor_locked();
+                } else if (dev->card_minor >= g_next_card_minor) {
+                    g_next_card_minor = dev->card_minor + 1U;
+                }
             }
-            if (dev->has_render && dev->render_minor == UINT32_MAX) {
-                dev->render_minor = g_next_render_minor++;
+            if (dev->has_render) {
+                if (dev->render_minor == UINT32_MAX) {
+                    dev->render_minor = drm_alloc_render_minor_locked();
+                } else if (dev->render_minor >= g_next_render_minor) {
+                    g_next_render_minor = dev->render_minor + 1U;
+                }
             }
             dev->active = true;
             g_drm_devs[i] = dev;
-            mb_spin_unlock(&g_reg_lock);
-            return MB_OK;
+            slot = i;
+            break;
         }
     }
     mb_spin_unlock(&g_reg_lock);
-    return MB_ENOSPC;
+    if (slot == ACCEL_MAX_DRM) {
+        return MB_ENOSPC;
+    }
+
+    char sname[MB_SYSCTL_NAME_MAX];
+    (void)mb_snprintf(sname, sizeof(sname), "hw.dri.%u.name", (unsigned int)slot);
+    mb_sysctl_desc_t d_name = {
+        .name = sname,
+        .descr = "DRM device driver name",
+        .type = MB_SYSCTL_STRING,
+        .flags = MB_SYSCTL_RD,
+        .handler = drm_sysctl_handler,
+        .opaque = dev,
+        .arg = DRM_SYSCTL_NAME,
+        .lease = dev->lease,
+    };
+    (void)mb_sysctl_register(&d_name, nullptr);
+
+    (void)mb_snprintf(sname, sizeof(sname), "hw.dri.%u.busid", (unsigned int)slot);
+    mb_sysctl_desc_t d_bus = {
+        .name = sname,
+        .descr = "DRM device bus identifier",
+        .type = MB_SYSCTL_STRING,
+        .flags = MB_SYSCTL_RD,
+        .handler = drm_sysctl_handler,
+        .opaque = dev,
+        .arg = DRM_SYSCTL_BUSID,
+        .lease = dev->lease,
+    };
+    (void)mb_sysctl_register(&d_bus, nullptr);
+
+    (void)mb_snprintf(sname, sizeof(sname), "hw.dri.%u.modesetting", (unsigned int)slot);
+    mb_sysctl_desc_t d_ms = {
+        .name = sname,
+        .descr = "DRM device KMS modesetting enabled",
+        .type = MB_SYSCTL_INT,
+        .flags = MB_SYSCTL_RD,
+        .handler = drm_sysctl_handler,
+        .opaque = dev,
+        .arg = DRM_SYSCTL_MODESETTING,
+        .lease = dev->lease,
+    };
+    (void)mb_sysctl_register(&d_ms, nullptr);
+    return MB_OK;
 }
 
 void mb_accel_drm_unregister(mb_drm_dev_t *MB_NONNULL dev) MB_REQUIRES(!&g_reg_lock) {
+    mb_sysctl_unregister_owner(dev);
     mb_spin_lock(&g_reg_lock);
     for (size_t i = 0U; i < ACCEL_MAX_DRM; i++) {
         if (g_drm_devs[i] == dev) {

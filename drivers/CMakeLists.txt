@@ -20,6 +20,7 @@ mb_c_module(drivers
     src/virtio_gpu.c
     src/sky1_display.c
     src/panthor.c
+    src/radeon.c
     src/sky1_media.c
     src/input_core.c
     src/virtio_input.c

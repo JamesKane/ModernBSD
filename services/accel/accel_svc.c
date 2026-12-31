@@ -48,6 +48,8 @@ typedef struct {
     bool used;
     uint32_t handle;
     mb_fence_t *MB_NULLABLE fence;
+    bool has_shared_comp;
+    mb_fence_completer_t shared_comp;
     drm_timeline_pt_t points[DRM_SYNCOBJ_MAX_POINTS];
 } drm_syncobj_slot_t;
 
@@ -198,6 +200,14 @@ void mb_drm_client_release(mb_drm_client_t *MB_NONNULL cl) {
         for (size_t i = 0U; i < DRM_MAX_SYNCOBJS && f == nullptr; i++) {
             if (!cl->syncobjs[i].used) {
                 continue;
+            }
+            if (cl->syncobjs[i].has_shared_comp) {
+                mb_fence_completer_t sc = cl->syncobjs[i].shared_comp;
+                cl->syncobjs[i].has_shared_comp = false;
+                mb_fence_signal_ctx_t sctx = {};
+                mb_fence_signal_enter(&sctx);
+                mb_fence_fail(&sc, MB_ECANCELED, &sctx);
+                mb_fence_signal_leave(&sctx);
             }
             if (cl->syncobjs[i].fence != nullptr) {
                 f = cl->syncobjs[i].fence;
@@ -367,7 +377,23 @@ static mb_errno_t syncobj_set_fence(mb_drm_client_t *MB_NONNULL cl, uint32_t han
             cl->syncobjs[i].points[slot].fence = fence;
             ok = true;
         } else {
-            old = cl->syncobjs[i].fence;
+            mb_fence_t *prev = cl->syncobjs[i].fence;
+            bool complete_shared = (fence != nullptr && mb_fence_is_done(fence));
+            if (complete_shared && prev != nullptr) {
+                /* Complete any shared-syncobj completer attached to this fence. */
+                for (size_t s = 0U; s < DRM_MAX_SYNCOBJS; s++) {
+                    if (cl->syncobjs[s].used && cl->syncobjs[s].has_shared_comp &&
+                        cl->syncobjs[s].fence == prev) {
+                        mb_fence_completer_t sc = cl->syncobjs[s].shared_comp;
+                        cl->syncobjs[s].has_shared_comp = false;
+                        mb_fence_signal_ctx_t sctx = {};
+                        mb_fence_signal_enter(&sctx);
+                        mb_fence_signal(&sc, &sctx);
+                        mb_fence_signal_leave(&sctx);
+                    }
+                }
+            }
+            old = prev;
             cl->syncobjs[i].fence = fence;
             ok = true;
         }
@@ -386,6 +412,11 @@ static mb_errno_t syncobj_set_fence(mb_drm_client_t *MB_NONNULL cl, uint32_t han
     return MB_OK;
 }
 
+typedef struct {
+    mb_drm_client_t *MB_NONNULL cl;
+    mb_fdtable_t *MB_NONNULL fdt;
+} drm_icx_env_t;
+
 static mb_errno_t icx_copy_in(void *MB_NONNULL opaque, void *MB_NONNULL dst, uint64_t user_addr,
                               size_t len) {
     (void)opaque;
@@ -401,14 +432,14 @@ static mb_errno_t icx_copy_out(void *MB_NONNULL opaque, const void *MB_NONNULL s
 static mb_errno_t icx_new_gem(void *MB_NONNULL opaque, uint64_t size,
                               uint32_t *MB_NONNULL out_handle,
                               mb_buffer_t *MB_NULLABLE *MB_NONNULL out_buf) {
-    mb_drm_client_t *cl = (mb_drm_client_t *)opaque;
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
     mb_buffer_t *buf = nullptr;
     mb_errno_t err = mb_buffer_create(MB_BUF_SYSTEM, size, 0U, 0U, 0U, MB_FMT_XRGB8888, &buf);
     if (mb_is_err(err) || buf == nullptr) {
         return mb_is_err(err) ? err : MB_ENOMEM;
     }
     uint32_t h = 0U;
-    err = client_insert_gem(cl, buf, &h);
+    err = client_insert_gem(env->cl, buf, &h);
     if (mb_is_err(err)) {
         mb_buffer_release(buf);
         return err;
@@ -420,15 +451,16 @@ static mb_errno_t icx_new_gem(void *MB_NONNULL opaque, uint64_t size,
 
 static mb_buffer_t *MB_NULLABLE icx_get_gem(void *MB_NONNULL opaque, uint32_t handle,
                                             uint64_t *MB_NULLABLE out_mmap_off) {
-    return client_lookup_gem((mb_drm_client_t *)opaque, handle, out_mmap_off);
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
+    return client_lookup_gem(env->cl, handle, out_mmap_off);
 }
 
 static mb_errno_t icx_wait_syncobj(void *MB_NONNULL opaque, uint32_t handle, bool timeline,
                                    uint64_t point, uint64_t timeout_ns,
                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
-    mb_drm_client_t *cl = (mb_drm_client_t *)opaque;
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
     bool exists = false;
-    mb_fence_t *f = syncobj_get_fence(cl, handle, timeline, point, &exists);
+    mb_fence_t *f = syncobj_get_fence(env->cl, handle, timeline, point, &exists);
     if (!exists) {
         return MB_ENOENT;
     }
@@ -437,7 +469,6 @@ static mb_errno_t icx_wait_syncobj(void *MB_NONNULL opaque, uint32_t handle, boo
     }
     mb_errno_t err = mb_fence_wait_ns(f, timeout_ns, ctx);
     mb_fence_release(f);
-    /* A completed fence (even with error) releases the waiter just like DRM syncobj waits. */
     if (err.code == MB_ETIMEDOUT.code) {
         return MB_ETIMEDOUT;
     }
@@ -446,7 +477,44 @@ static mb_errno_t icx_wait_syncobj(void *MB_NONNULL opaque, uint32_t handle, boo
 
 static mb_errno_t icx_signal_syncobj(void *MB_NONNULL opaque, uint32_t handle, bool timeline,
                                      uint64_t point, mb_fence_t *MB_NONNULL fence) {
-    return syncobj_set_fence((mb_drm_client_t *)opaque, handle, timeline, point, fence);
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
+    return syncobj_set_fence(env->cl, handle, timeline, point, fence);
+}
+
+static mb_errno_t icx_alloc_syncobj(void *MB_NONNULL opaque, mb_fence_t *MB_NULLABLE fence,
+                                    uint32_t *MB_NONNULL out_handle) {
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
+    mb_drm_client_t *cl = env->cl;
+    if (fence != nullptr) {
+        mb_fence_retain(fence);
+    }
+    mb_spin_lock(&cl->lock);
+    for (size_t i = 0U; i < DRM_MAX_SYNCOBJS; i++) {
+        if (!cl->syncobjs[i].used) {
+            uint32_t h = cl->next_syncobj++;
+            cl->syncobjs[i].used = true;
+            cl->syncobjs[i].handle = h;
+            cl->syncobjs[i].fence = fence;
+            cl->syncobjs[i].has_shared_comp = false;
+            *out_handle = h;
+            mb_spin_unlock(&cl->lock);
+            return MB_OK;
+        }
+    }
+    mb_spin_unlock(&cl->lock);
+    if (fence != nullptr) {
+        mb_fence_release(fence);
+    }
+    return MB_ENOSPC;
+}
+
+static mb_errno_t install_sync_fd(mb_fdtable_t *MB_NONNULL fdt, mb_fence_t *MB_NONNULL fence,
+                                  int *MB_NONNULL out_fd);
+
+static mb_errno_t icx_install_sync_fd(void *MB_NONNULL opaque, mb_fence_t *MB_NONNULL fence,
+                                      int *MB_NONNULL out_fd) {
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
+    return install_sync_fd(env->fdt, fence, out_fd);
 }
 
 static mb_errno_t lookup_dmabuf_fd(mb_fdtable_t *MB_NONNULL fdt, int fd,
@@ -524,8 +592,9 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
     /* Dispatch driver-private ioctls (0x40..0x9f, excluding M8 composite 0x5f) to driver. */
     if (nr >= MB_DRM_COMMAND_BASE && nr < MB_DRM_COMMAND_END && nr != MB_DRM_NR_MB_COMPOSITE &&
         dev->ops->driver_ioctl != nullptr) {
+        drm_icx_env_t env = { .cl = cl, .fdt = fdt };
         mb_drm_ioctl_ctx_t icx = {
-            .opaque = cl,
+            .opaque = &env,
             .file_id = cl->file_id,
             .may_prioritize = is_priv,
             .copy_in = icx_copy_in,
@@ -534,6 +603,8 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
             .get_gem = icx_get_gem,
             .wait_syncobj = icx_wait_syncobj,
             .signal_syncobj = icx_signal_syncobj,
+            .alloc_syncobj = icx_alloc_syncobj,
+            .install_sync_fd = icx_install_sync_fd,
         };
         return dev->ops->driver_ioctl(dev, &icx, nr, data, user_len, ctx);
     }
@@ -928,6 +999,14 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
         mb_spin_lock(&cl->lock);
         for (size_t i = 0U; i < DRM_MAX_SYNCOBJS; i++) {
             if (cl->syncobjs[i].used && cl->syncobjs[i].handle == sc->handle) {
+                if (cl->syncobjs[i].has_shared_comp) {
+                    mb_fence_completer_t shc = cl->syncobjs[i].shared_comp;
+                    cl->syncobjs[i].has_shared_comp = false;
+                    mb_fence_signal_ctx_t sctx = {};
+                    mb_fence_signal_enter(&sctx);
+                    mb_fence_fail(&shc, MB_ECANCELED, &sctx);
+                    mb_fence_signal_leave(&sctx);
+                }
                 victim = cl->syncobjs[i].fence;
                 cl->syncobjs[i].fence = nullptr;
                 cl->syncobjs[i].used = false;
@@ -950,11 +1029,29 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
             return MB_EINVAL;
         }
         mb_drm_syncobj_handle_t *sh = (mb_drm_syncobj_handle_t *)data;
+        if ((sh->flags & ~1U) != 0U) {
+            return MB_EINVAL;
+        }
+        bool export_sf = (sh->flags & 1U) != 0U;
         mb_fence_t *f = nullptr;
+        bool found = false;
         mb_spin_lock(&cl->lock);
         for (size_t i = 0U; i < DRM_MAX_SYNCOBJS; i++) {
             if (cl->syncobjs[i].used && cl->syncobjs[i].handle == sh->handle) {
+                found = true;
                 f = cl->syncobjs[i].fence;
+                if (f == nullptr && !export_sf) {
+                    /* Exporting an empty syncobj object FD: create a shared placeholder fence. */
+                    mb_fence_t *nf = nullptr;
+                    mb_fence_completer_t nc = {};
+                    if (mb_is_ok(mb_fence_create(dev->name, "syncobj", sh->handle, &nf, &nc)) &&
+                        nf != nullptr) {
+                        cl->syncobjs[i].fence = nf;
+                        cl->syncobjs[i].shared_comp = nc;
+                        cl->syncobjs[i].has_shared_comp = true;
+                        f = nf;
+                    }
+                }
                 if (f != nullptr) {
                     mb_fence_retain(f);
                 }
@@ -962,8 +1059,11 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
             }
         }
         mb_spin_unlock(&cl->lock);
-        if (f == nullptr) {
+        if (!found) {
             return MB_ENOENT;
+        }
+        if (f == nullptr) {
+            return MB_EINVAL;
         }
         int fd = -1;
         mb_errno_t err = install_sync_fd(fdt, f, &fd);
@@ -980,20 +1080,38 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
             return MB_EINVAL;
         }
         mb_drm_syncobj_handle_t *sh = (mb_drm_syncobj_handle_t *)data;
+        if ((sh->flags & ~1U) != 0U || sh->fd < 0) {
+            return MB_EINVAL;
+        }
         mb_fence_t *f = nullptr;
         mb_errno_t err = lookup_sync_fd(fdt, sh->fd, &f);
         if (mb_is_err(err) || f == nullptr) {
-            return mb_is_err(err) ? err : MB_EINVAL;
+            return MB_EINVAL;
         }
         mb_fence_t *old = nullptr;
         bool ok = false;
         mb_spin_lock(&cl->lock);
-        for (size_t i = 0U; i < DRM_MAX_SYNCOBJS; i++) {
-            if (cl->syncobjs[i].used && cl->syncobjs[i].handle == sh->handle) {
-                old = cl->syncobjs[i].fence;
-                cl->syncobjs[i].fence = f;
-                ok = true;
-                break;
+        if (sh->handle == 0U) {
+            for (size_t i = 0U; i < DRM_MAX_SYNCOBJS; i++) {
+                if (!cl->syncobjs[i].used) {
+                    uint32_t h = cl->next_syncobj++;
+                    cl->syncobjs[i].used = true;
+                    cl->syncobjs[i].handle = h;
+                    cl->syncobjs[i].fence = f;
+                    cl->syncobjs[i].has_shared_comp = false;
+                    sh->handle = h;
+                    ok = true;
+                    break;
+                }
+            }
+        } else {
+            for (size_t i = 0U; i < DRM_MAX_SYNCOBJS; i++) {
+                if (cl->syncobjs[i].used && cl->syncobjs[i].handle == sh->handle) {
+                    old = cl->syncobjs[i].fence;
+                    cl->syncobjs[i].fence = f;
+                    ok = true;
+                    break;
+                }
             }
         }
         mb_spin_unlock(&cl->lock);
@@ -1002,7 +1120,7 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
         }
         if (!ok) {
             mb_fence_release(f);
-            return MB_ENOENT;
+            return (sh->handle == 0U) ? MB_ENOSPC : MB_ENOENT;
         }
         return MB_OK;
     }
@@ -1355,6 +1473,51 @@ mb_errno_t mb_dmabuf_ioctl(mb_buffer_t *MB_NONNULL buf, uint8_t nr, void *MB_NON
     return MB_OK;
 }
 
+static uint32_t sync_count_leaf_fences(const mb_fence_t *MB_NONNULL f, uint32_t depth) {
+    if (depth >= 8U || (f->merge_a == nullptr && f->merge_b == nullptr)) {
+        return 1U;
+    }
+    uint32_t n = 0U;
+    if (f->merge_a != nullptr) {
+        n += sync_count_leaf_fences(f->merge_a, depth + 1U);
+    }
+    if (f->merge_b != nullptr) {
+        n += sync_count_leaf_fences(f->merge_b, depth + 1U);
+    }
+    return (n > 0U) ? n : 1U;
+}
+
+static void sync_collect_leaf_fences(mb_fence_t *MB_NONNULL f, uint32_t depth,
+                                     mb_sync_fence_info_t *MB_NONNULL out, uint32_t cap,
+                                     uint32_t *MB_NONNULL idx) {
+    if (*idx >= cap) {
+        return;
+    }
+    if (depth >= 8U || (f->merge_a == nullptr && f->merge_b == nullptr)) {
+        mb_sync_fence_info_t *e = &out[(*idx)++];
+        memset(e, 0, sizeof(*e));
+        memcpy(e->obj_name, f->timeline_name, sizeof(f->timeline_name));
+        memcpy(e->driver_name, f->driver_name, sizeof(f->driver_name));
+        enum mb_fence_state st = mb_fence_get_state(f);
+        if (st == MB_FENCE_PENDING) {
+            e->status = 0;
+        } else if (st == MB_FENCE_SIGNALLED) {
+            e->status = 1;
+        } else {
+            mb_errno_t fe = mb_fence_get_error(f);
+            e->status = -((int32_t)(fe.code != 0 ? fe.code : MB_EIO.code));
+        }
+        e->timestamp_ns = mb_fence_get_timestamp_ns(f);
+        return;
+    }
+    if (f->merge_a != nullptr) {
+        sync_collect_leaf_fences(f->merge_a, depth + 1U, out, cap, idx);
+    }
+    if (f->merge_b != nullptr) {
+        sync_collect_leaf_fences(f->merge_b, depth + 1U, out, cap, idx);
+    }
+}
+
 mb_errno_t mb_sync_file_ioctl(mb_fence_t *MB_NONNULL f, mb_fdtable_t *MB_NONNULL fdt, uint8_t nr,
                               void *MB_NONNULL data, size_t data_len) {
     if (nr == MB_SYNC_NR_MERGE) {
@@ -1388,9 +1551,11 @@ mb_errno_t mb_sync_file_ioctl(mb_fence_t *MB_NONNULL f, mb_fdtable_t *MB_NONNULL
             return MB_EINVAL;
         }
         mb_sync_file_info_t *info = (mb_sync_file_info_t *)data;
+        uint32_t req_n = info->num_fences;
+        uint64_t dst_ua = info->sync_fence_info;
+        uint32_t total = sync_count_leaf_fences(f, 0U);
         memset(info, 0, sizeof(*info));
-        memcpy(info->name, f->timeline_name, sizeof(f->timeline_name));
-        memcpy(info->driver_name, f->driver_name, sizeof(f->driver_name));
+        memcpy(info->name, f->driver_name, sizeof(f->driver_name));
         enum mb_fence_state st = mb_fence_get_state(f);
         if (st == MB_FENCE_PENDING) {
             info->status = 0;
@@ -1400,7 +1565,21 @@ mb_errno_t mb_sync_file_ioctl(mb_fence_t *MB_NONNULL f, mb_fdtable_t *MB_NONNULL
             mb_errno_t fe = mb_fence_get_error(f);
             info->status = -((int32_t)(fe.code != 0 ? fe.code : MB_EIO.code));
         }
-        info->timestamp_ns = mb_fence_get_timestamp_ns(f);
+        info->num_fences = total;
+        info->sync_fence_info = dst_ua;
+        if (req_n > 0U && dst_ua != 0ULL) {
+            if (req_n < total) {
+                return MB_ENOMEM;
+            }
+            uint32_t cap = (total > 8U) ? 8U : total;
+            mb_sync_fence_info_t arr[8] = {};
+            uint32_t cnt = 0U;
+            sync_collect_leaf_fences(f, 0U, arr, cap, &cnt);
+            mb_errno_t cerr = arch_copyout(arr, dst_ua, cnt * sizeof(mb_sync_fence_info_t));
+            if (mb_is_err(cerr)) {
+                return cerr;
+            }
+        }
         return MB_OK;
     }
     return MB_ENOTTY;
