@@ -626,8 +626,9 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
             return MB_EINVAL;
         }
         mb_drm_version_t *v = (mb_drm_version_t *)data;
-        v->version_major = (dev->version_major > 0) ? dev->version_major : 1;
-        v->version_minor = (dev->version_major > 0) ? dev->version_minor : 4;
+        bool use_dev_ver = dev->explicit_version || (dev->version_major > 0);
+        v->version_major = use_dev_ver ? dev->version_major : 1;
+        v->version_minor = use_dev_ver ? dev->version_minor : 4;
         v->version_patchlevel = dev->version_patchlevel;
         mb_errno_t e = copyout_drm_str(v->name_ua, &v->name_len, dev->name);
         if (mb_is_ok(e)) {

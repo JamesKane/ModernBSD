@@ -29,6 +29,8 @@ mb_c_module(drivers
     src/panthor.c
     src/radeon.c
     src/i915.c
+    src/adreno.c
+    src/nova.c
     src/sky1_media.c
     src/input_core.c
     src/virtio_input.c

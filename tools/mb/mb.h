@@ -95,6 +95,8 @@ int cmd_modtest(int argc, char **argv);
 int cmd_panthtest(int argc, char **argv);
 int cmd_radtest(int argc, char **argv);
 int cmd_i915test(int argc, char **argv);
+int cmd_adrentest(int argc, char **argv);
+int cmd_novatest(int argc, char **argv);
 int cmd_jailtest(int argc, char **argv);
 int cmd_sectest(int argc, char **argv);
 int cmd_pftest(int argc, char **argv);

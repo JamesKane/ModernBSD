@@ -26,6 +26,8 @@ enum mb_drm_dev_kind : uint8_t {
     MB_DRM_DEV_RENDER = 3,
     MB_DRM_DEV_RADEON = 4,
     MB_DRM_DEV_I915 = 5,
+    MB_DRM_DEV_MSM = 6,
+    MB_DRM_DEV_NOVA = 7,
 };
 
 constexpr uint32_t MB_DRM_CAP_MODESET = 1U << 0;
@@ -94,6 +96,7 @@ struct mb_drm_dev {
     bool active;
     bool has_card;
     bool has_render;
+    bool explicit_version;
     uint32_t card_minor;
     uint32_t render_minor;
     enum mb_drm_dev_kind kind;
@@ -245,6 +248,12 @@ void mb_panthor_init(const mb_graph_t *MB_NONNULL g);
 /* Track G8 Intel Gen 9.5 (i915 / UHD 630) loadable driver hooks. */
 [[nodiscard]] mb_errno_t mb_i915_module_load(mb_lease_t *MB_NONNULL mod_lease);
 [[nodiscard]] mb_errno_t mb_i915_module_unload(uint32_t *MB_NONNULL out_ledger_rem);
+/* Track G6 Qualcomm Adreno 690 (msm) + MDSS v8.1 loadable driver hooks. */
+[[nodiscard]] mb_errno_t mb_adreno_module_load(mb_lease_t *MB_NONNULL mod_lease);
+[[nodiscard]] mb_errno_t mb_adreno_module_unload(uint32_t *MB_NONNULL out_ledger_rem);
+/* Track G7 NVIDIA Ada/Blackwell (nova) loadable driver hooks. */
+[[nodiscard]] mb_errno_t mb_nova_module_load(mb_lease_t *MB_NONNULL mod_lease);
+[[nodiscard]] mb_errno_t mb_nova_module_unload(uint32_t *MB_NONNULL out_ledger_rem);
 void mb_sky1_media_init(const mb_graph_t *MB_NONNULL g);
 [[nodiscard]] mb_errno_t mb_sky1_vpu_unbind(uint32_t *MB_NONNULL out_ledger_rem);
 [[nodiscard]] mb_errno_t mb_sky1_npu_unbind(uint32_t *MB_NONNULL out_ledger_rem);

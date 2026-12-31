@@ -25,6 +25,8 @@ mb_c_module(lib_core
     src/panthor.c
     src/radeon.c
     src/i915.c
+    src/adreno.c
+    src/nova.c
     src/jail.c
     src/security.c
     src/pf.c

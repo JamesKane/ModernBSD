@@ -12,7 +12,7 @@
 #include <mb/mem.h>
 #include <stdatomic.h>
 
-constexpr size_t ACCEL_MAX_DRM = 8U;
+constexpr size_t ACCEL_MAX_DRM = 16U;
 constexpr size_t ACCEL_MAX_MEDIA = 4U;
 constexpr size_t ACCEL_MAX_NPU = 4U;
 

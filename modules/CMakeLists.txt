@@ -49,3 +49,15 @@ mb_c_kmodule(i915kms
   SOURCES i915kms/i915kms.c
   DEPS foundation core drivers
 )
+
+mb_c_kmodule(msm
+  LAYER 4
+  SOURCES msm/msm.c
+  DEPS foundation core drivers
+)
+
+mb_c_kmodule(nova
+  LAYER 4
+  SOURCES nova/nova.c
+  DEPS foundation core drivers
+)

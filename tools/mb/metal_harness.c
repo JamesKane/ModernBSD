@@ -2050,6 +2050,330 @@ int cmd_i915test(int argc, char **argv) {
     return 0;
 }
 
+/* ---------------- `./mb adrentest [isa...]` (Track G6 Adreno 690 + MDSS v8.1 + msm.ko) ---------------- */
+
+static int adrentest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "adrentest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/adrentest", isa_name(isa));
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char bin_g6[PATH_MAX];
+    snprintf(bin_g6, sizeof(bin_g6), "%s/%s/g6_adreno_test", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/g6/g6_adreno_test.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_g6);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "adrentest (%s): cross-compile g6_adreno_test failed\n", isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-g6\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./boot/kernel/msm.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/modules/msm.ko\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/g6_adreno_test type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/g6_adreno_inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/g6/g6_adreno_inspect.sh\n",
+             cwd, isa_name(isa), cwd, isa_name(isa), fstab_path, rcconf_path, bin_g6, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    printf("==> adrentest (%s): booting ModernBSD for Track G6 Adreno 690 + MDSS v8.1 + msm.ko suite\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, nullptr, nullptr, nullptr, nullptr, nullptr, 4,
+                         &vm)) {
+        goto cleanup;
+    }
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "adrentest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "adrentest (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/g6_adreno_inspect.sh; printf 'TRACK_G6_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "TRACK_G6_DONE", mark, 120) ||
+        strstr(vm.log + mark, "=== TRACK_G6_ADRENO_FULL_OK ===") == nullptr ||
+        strstr(vm.log + mark, "DYNAMIC_SYSCTL_CLEANUP=OK") == nullptr ||
+        strstr(vm.log + mark, "=== TRACK_G6_INSPECT_OK ===") == nullptr) {
+        fprintf(stderr, "adrentest (%s): g6_adreno_inspect.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30)) {
+        fprintf(stderr, "adrentest (%s): clean halt -p FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- adrentest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (!ok) {
+        return 1;
+    }
+    printf("adrentest (%s): PASSED (msm.ko load/unload, Adreno 690 msm v1.13.0 UAPI, GMU HFI v2 & IFPC fenced write, 4-ring submit/preempt, VM_BIND, MDSS v8.1 KMS/DP TU, SMMU hang recovery)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_adrentest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    printf("==> adrentest: building & running 50,000 libFuzzer inputs on fuzz_g6 (GMU fw + HFI v2 + PM4 IB + MDSS/DISP_CC/DP AUX/TU + QMP V5)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include tests/fuzz_g6.c "
+               "lib/src/adreno.c -o build/host/fuzz_g6 && "
+               "./build/host/fuzz_g6 -runs=50000 -max_len=4096 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_g6 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("adrentest: fuzz_g6 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (adrentest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (adrentest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- `./mb novatest [isa...]` (Track G7 NVIDIA Ada/Blackwell + nova.ko) ---------------- */
+
+static int novatest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "novatest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/novatest", isa_name(isa));
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char bin_g7[PATH_MAX];
+    snprintf(bin_g7, sizeof(bin_g7), "%s/%s/g7_nova_test", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/g7/g7_nova_test.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_g7);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "novatest (%s): cross-compile g7_nova_test failed\n", isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-g7\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./boot/kernel/nova.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/modules/nova.ko\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/g7_nova_test type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/g7_nova_inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/g7/g7_nova_inspect.sh\n",
+             cwd, isa_name(isa), cwd, isa_name(isa), fstab_path, rcconf_path, bin_g7, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    printf("==> novatest (%s): booting ModernBSD for Track G7 NVIDIA Ada/Blackwell + nova.ko suite\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, nullptr, nullptr, nullptr, nullptr, nullptr, 4,
+                         &vm)) {
+        goto cleanup;
+    }
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "novatest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "novatest (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/g7_nova_inspect.sh; printf 'TRACK_G7_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "TRACK_G7_DONE", mark, 120) ||
+        strstr(vm.log + mark, "=== TRACK_G7_NOVA_FULL_OK ===") == nullptr ||
+        strstr(vm.log + mark, "DYNAMIC_SYSCTL_CLEANUP=OK") == nullptr ||
+        strstr(vm.log + mark, "=== TRACK_G7_INSPECT_OK ===") == nullptr) {
+        fprintf(stderr, "novatest (%s): g7_nova_inspect.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30)) {
+        fprintf(stderr, "novatest (%s): clean halt -p FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- novatest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (!ok) {
+        return 1;
+    }
+    printf("novatest (%s): PASSED (nova.ko load/unload, UEFI GOP preserved, AD104 RTX 4070 + GB203 RTX 5070 Ti nova-drm 0.0.0 UAPI, GIN doorbell/ISR, PRAMIN, MMU v2/v3, BAR1 VMM)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_novatest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    printf("==> novatest: building & running 50,000 libFuzzer inputs on fuzz_g7 (BOOT_42 + sysmembar + WPR2 + VBIOS/FWSEC + NVFW .tlv + FSP MCTP/PRC + GSP RPC/Sequencer + MMU v2/v3)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include tests/fuzz_g7.c "
+               "lib/src/nova.c -o build/host/fuzz_g7 && "
+               "./build/host/fuzz_g7 -runs=50000 -max_len=4096 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_g7 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("novatest: fuzz_g7 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (novatest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (novatest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---------------- `./mb jailtest [isa...]` (Track C1 Jails + Per-Jail VNET) ---------------- */
 
 static int jailtest_one_isa(mb_isa_t isa) {
@@ -3094,7 +3418,7 @@ static int devtest_one_isa(mb_isa_t isa) {
              "lib/src/lease.c lib/src/epoch.c lib/src/power.c lib/src/accel.c lib/src/input.c "
              "lib/src/sound.c lib/src/kld.c lib/src/panthor.c lib/src/radeon.c lib/src/i915.c "
              "lib/src/jail.c lib/src/security.c lib/src/pf.c lib/src/dma_safety.c lib/src/qcom.c "
-             "lib/src/m10_boards.c lib/src/m11_dev.c lib/src/sched.c foundation/src/sync.c "
+             "lib/src/m10_boards.c lib/src/m11_dev.c lib/src/adreno.c lib/src/nova.c lib/src/sched.c foundation/src/sync.c "
              "foundation/src/log.c -o '%s' && "
              "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
              "tests/m5/pkg_static.c -o '%s' && "
@@ -3436,8 +3760,9 @@ static int metalimg_one_isa(mb_isa_t isa) {
 
         char b650e_mf[4096];
         snprintf(b650e_mf, sizeof(b650e_mf),
-                 "%s./boot/kernel/amdgpu.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/amd64/modules/amdgpu.ko\n",
-                 mf, cwd);
+                 "%s./boot/kernel/amdgpu.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/amd64/modules/amdgpu.ko\n"
+                 "./boot/kernel/nova.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/amd64/modules/nova.ko\n",
+                 mf, cwd, cwd);
         char b650e_raw[PATH_MAX];
         if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
                               "vfs.root.mountfrom=\"ufs:da0p2\"\nhw.block.protect_internal=\"1\"\n",
@@ -3452,9 +3777,13 @@ static int metalimg_one_isa(mb_isa_t isa) {
         printf("metalimg (amd64): created B650E dev-machine UEFI GPT image %s (separate USB test disk, internal NVMe/SATA RO-locked, amdgpu.ko)\n",
                b650e_final);
     } else if (isa == ISA_ARM64) {
+        char arm_mf[4096];
+        snprintf(arm_mf, sizeof(arm_mf),
+                 "%s./boot/kernel/msm.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/arm64/modules/msm.ko\n",
+                 mf, cwd);
         char usb_raw[PATH_MAX];
         if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
-                              "vfs.root.mountfrom=\"ufs:da0p2\"\n", "128m", mf, usb_raw,
+                              "vfs.root.mountfrom=\"ufs:da0p2\"\n", "128m", arm_mf, usb_raw,
                               sizeof(usb_raw))) {
             return 1;
         }

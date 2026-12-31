@@ -12,6 +12,8 @@
 #include <lib/dma_safety.h>
 #include <lib/m10_boards.h>
 #include <lib/m11_dev.h>
+#include <lib/adreno.h>
+#include <lib/nova.h>
 #include <lib/qcom.h>
 #include <lib/epoch.h>
 #include <lib/lease.h>
@@ -5220,6 +5222,321 @@ static bool run_m54_dev_disk_ro_latch_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 55: Track G6 Adreno 690 GMU IFPC vs Host Fenced CP_RB_WPTR Write
+ * ========================================================================= */
+
+static bool g_m55_bug = false;
+
+typedef struct {
+    uint32_t w_gx_collapsed;
+    uint32_t w_fence_dropped;
+    uint32_t w_wptr_reached;
+    uint32_t w_host_done;
+} m55_ifpc_t;
+
+static void m55_init(chk_engine_t *eng, void *raw) {
+    m55_ifpc_t *c = (m55_ifpc_t *)raw;
+    c->w_gx_collapsed = chk_word_alloc(eng, 0ULL);
+    c->w_fence_dropped = chk_word_alloc(eng, 0ULL);
+    c->w_wptr_reached = chk_word_alloc(eng, 0ULL);
+    c->w_host_done = chk_word_alloc(eng, 0ULL);
+}
+
+static void m55_gmu_ifpc(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m55_ifpc_t *c = (m55_ifpc_t *)raw;
+    /* GMU briefly collapses GX (IFPC), then wakes GX if a fenced AHB write hit. */
+    chk_word_store(eng, c->w_gx_collapsed, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_gx_collapsed, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m55_host_submit(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m55_ifpc_t *c = (m55_ifpc_t *)raw;
+    for (;;) {
+        if (chk_word_load(eng, c->w_gx_collapsed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_fence_dropped, 1ULL, CHK_MO_SEQ_CST);
+        } else {
+            chk_word_store(eng, c->w_fence_dropped, 0ULL, CHK_MO_SEQ_CST);
+            chk_word_store(eng, c->w_wptr_reached, 1ULL, CHK_MO_SEQ_CST);
+        }
+        if (g_m55_bug) {
+            /* Bug: skip polling GMU_AHB_FENCE_STATUS after CP_RB_WPTR write. */
+            break;
+        }
+        if (chk_word_load(eng, c->w_fence_dropped, CHK_MO_SEQ_CST) == 0ULL) {
+            break;
+        }
+        if (chk_word_load(eng, c->w_gx_collapsed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, c->w_host_done, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m55_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m55_ifpc_t *c = (m55_ifpc_t *)raw;
+    if (at_end) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_wptr_reached) == 1ULL,
+                   "Adreno 690 CP_RB_WPTR dropped by GMU IFPC without fenced retry");
+    }
+}
+
+static bool run_m55_adreno_ifpc_fence_model(bool bug) {
+    g_m55_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "gmu-ifpc", .fn = m55_gmu_ifpc, .cpu = 0U, .is_irq = false },
+        { .name = "host-submit", .fn = m55_host_submit, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "g6-adreno-ifpc-fence",
+        .state_size = sizeof(m55_ifpc_t),
+        .init_fn = m55_init,
+        .invariant_fn = m55_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 60U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 56: Track G6 MDSS v8.1 Atomic Flip (CTL_FLUSH clear at VSYNC before FB reuse)
+ * ========================================================================= */
+
+static bool g_m56_bug = false;
+
+typedef struct {
+    uint32_t w_ctl_flush;
+    uint32_t w_dpu_scanning_old;
+    uint32_t w_old_fb_freed;
+    uint32_t w_scanout_uaf;
+} m56_mdss_t;
+
+static void m56_init(chk_engine_t *eng, void *raw) {
+    m56_mdss_t *c = (m56_mdss_t *)raw;
+    c->w_ctl_flush = chk_word_alloc(eng, 0ULL);
+    c->w_dpu_scanning_old = chk_word_alloc(eng, 1ULL);
+    c->w_old_fb_freed = chk_word_alloc(eng, 0ULL);
+    c->w_scanout_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m56_flip_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m56_mdss_t *c = (m56_mdss_t *)raw;
+    /* Program SSPP_SRC0_ADDR and trigger CTL_FLUSH. */
+    chk_word_store(eng, c->w_ctl_flush, 1ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+    if (!g_m56_bug) {
+        while (chk_word_load(eng, c->w_ctl_flush, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, c->w_old_fb_freed, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, c->w_dpu_scanning_old, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_scanout_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m56_vsync_irq(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m56_mdss_t *c = (m56_mdss_t *)raw;
+    while (chk_word_load(eng, c->w_ctl_flush, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_block(eng);
+    }
+    /* VSYNC edge latches new SSPP address, stops scanning old FB, clears CTL_FLUSH. */
+    chk_word_store(eng, c->w_dpu_scanning_old, 0ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_ctl_flush, 0ULL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m56_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m56_mdss_t *c = (m56_mdss_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_scanout_uaf) == 0ULL,
+               "MDSS old framebuffer freed before CTL_FLUSH cleared at VSYNC");
+}
+
+static bool run_m56_mdss_vsync_flip_model(bool bug) {
+    g_m56_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "mdss-flip", .fn = m56_flip_actor, .cpu = 0U, .is_irq = false },
+        { .name = "mdss-vsync", .fn = m56_vsync_irq, .cpu = 1U, .is_irq = true },
+    };
+    chk_config_t cfg = {
+        .name = "g6-mdss-vsync-flip",
+        .state_size = sizeof(m56_mdss_t),
+        .init_fn = m56_init,
+        .invariant_fn = m56_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 60U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 57: Track G7 Nova GIN Quiesce Order (drain LEAF before IRQSCLR.SWGEN0)
+ * ========================================================================= */
+
+static bool g_m57_bug = false;
+
+typedef struct {
+    uint32_t w_swgen0_latched;
+    uint32_t w_leaf_pending;
+    uint32_t w_gsp_posted_late;
+    uint32_t w_quiesce_done;
+} m57_gin_t;
+
+static void m57_init(chk_engine_t *eng, void *raw) {
+    m57_gin_t *c = (m57_gin_t *)raw;
+    /* Boot polling left SWGEN0 and LEAF[4] bit 27 stale/latched. */
+    c->w_swgen0_latched = chk_word_alloc(eng, 1ULL);
+    c->w_leaf_pending = chk_word_alloc(eng, 1ULL);
+    c->w_gsp_posted_late = chk_word_alloc(eng, 0ULL);
+    c->w_quiesce_done = chk_word_alloc(eng, 0ULL);
+}
+
+static void m57_gsp_msg(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m57_gin_t *c = (m57_gin_t *)raw;
+    /* GSP posts a new message: only fires rising edge into LEAF if SWGEN0 was 0. */
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_swgen0_latched, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_store(eng, c->w_swgen0_latched, 1ULL, CHK_MO_SEQ_CST);
+        chk_word_store(eng, c->w_leaf_pending, 1ULL, CHK_MO_SEQ_CST);
+        chk_word_store(eng, c->w_gsp_posted_late, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m57_host_quiesce(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m57_gin_t *c = (m57_gin_t *)raw;
+    if (g_m57_bug) {
+        /* Bug (Spec 04 §4.1.5 step 5): clearing SWGEN0 BEFORE draining LEAF[4]
+         * lets a late GSP message set both SWGEN0 and LEAF[4], then LEAF drain
+         * wipes LEAF[4] while leaving SWGEN0 latched forever (wedged IRQ!). */
+        chk_word_store(eng, c->w_swgen0_latched, 0ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_leaf_pending, 0ULL, CHK_MO_SEQ_CST);
+    } else {
+        /* Correct order: drain LEAF[4] FIRST, then clear SWGEN0. */
+        chk_word_store(eng, c->w_leaf_pending, 0ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_swgen0_latched, 0ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, c->w_quiesce_done, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m57_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m57_gin_t *c = (m57_gin_t *)raw;
+    if (at_end) {
+        /* Wedged state: SWGEN0 is stuck latched=1 while LEAF[4] pending=0! */
+        uint64_t sw = chk_word_peek(eng, c->w_swgen0_latched);
+        uint64_t lf = chk_word_peek(eng, c->w_leaf_pending);
+        CHK_ASSERT(eng, !(sw == 1ULL && lf == 0ULL),
+                   "Nova GIN quiesce race left SWGEN0 latched with LEAF cleared (wedged IRQ)");
+    }
+}
+
+static bool run_m57_nova_gin_quiesce_model(bool bug) {
+    g_m57_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "gsp-msg", .fn = m57_gsp_msg, .cpu = 0U, .is_irq = false },
+        { .name = "host-quiesce", .fn = m57_host_quiesce, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "g7-nova-gin-quiesce",
+        .state_size = sizeof(m57_gin_t),
+        .init_fn = m57_init,
+        .invariant_fn = m57_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 50U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 58: Track G7 Nova PRAMIN Window Serialization + Trailing read8 Flush
+ * ========================================================================= */
+
+static bool g_m58_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_win_base;
+    uint32_t w_pte_corrupted;
+} m58_pramin_t;
+
+static void m58_init(chk_engine_t *eng, void *raw) {
+    m58_pramin_t *c = (m58_pramin_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_win_base = chk_word_alloc(eng, 0ULL);
+    c->w_pte_corrupted = chk_word_alloc(eng, 0ULL);
+}
+
+static void m58_writer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    m58_pramin_t *c = (m58_pramin_t *)raw;
+    uint64_t my_base = (aid == 0U) ? 0x10000ULL : 0x20000ULL;
+    if (!g_m58_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    chk_word_store(eng, c->w_win_base, my_base, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    /* Write PTE through PRAMIN aperture and perform trailing read8 flush. */
+    if (chk_word_load(eng, c->w_win_base, CHK_MO_SEQ_CST) != my_base) {
+        chk_word_store(eng, c->w_pte_corrupted, 1ULL, CHK_MO_SEQ_CST);
+    }
+    if (!g_m58_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+}
+
+static void m58_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m58_pramin_t *c = (m58_pramin_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_pte_corrupted) == 0ULL,
+               "concurrent PRAMIN reposition corrupted VRAM page-table write");
+}
+
+static bool run_m58_nova_pramin_model(bool bug) {
+    g_m58_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "pramin-cpu0", .fn = m58_writer, .cpu = 0U, .is_irq = false },
+        { .name = "pramin-cpu1", .fn = m58_writer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "g7-nova-pramin-serialize",
+        .state_size = sizeof(m58_pramin_t),
+        .init_fn = m58_init,
+        .invariant_fn = m58_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 60U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -5441,6 +5758,22 @@ int main(void) {
     must(run_m54_dev_disk_ro_latch_model(false), "clean separate-test-disk RO latch must pass");
     must(!run_m54_dev_disk_ro_latch_model(true), "planted bug: dropping RO latch on re-taste must be caught");
 
-    printf("test_models: 54 kernel models passed, 58/58 planted bugs caught by check/\n");
+    /* 55. Track G6 Adreno 690 GMU IFPC GX collapse vs host fenced CP_RB_WPTR write */
+    must(run_m55_adreno_ifpc_fence_model(false), "clean Adreno IFPC fenced WPTR retry must pass");
+    must(!run_m55_adreno_ifpc_fence_model(true), "planted bug: dropping fenced WPTR during IFPC must be caught");
+
+    /* 56. Track G6 MDSS v8.1 atomic flip CTL_FLUSH clear at VSYNC before old FB free */
+    must(run_m56_mdss_vsync_flip_model(false), "clean MDSS atomic vsync flip must pass");
+    must(!run_m56_mdss_vsync_flip_model(true), "planted bug: freeing scanout FB before VSYNC latch must be caught");
+
+    /* 57. Track G7 Nova GIN quiesce ordering (drain LEAF[4] before clearing SWGEN0) */
+    must(run_m57_nova_gin_quiesce_model(false), "clean Nova GIN quiesce ordering must pass");
+    must(!run_m57_nova_gin_quiesce_model(true), "planted bug: clearing SWGEN0 before LEAF drain wedges IRQ");
+
+    /* 58. Track G7 Nova PRAMIN 1 MiB sliding window serialization */
+    must(run_m58_nova_pramin_model(false), "clean Nova PRAMIN serialization must pass");
+    must(!run_m58_nova_pramin_model(true), "planted bug: unserialized PRAMIN window shift must be caught");
+
+    printf("test_models: 58 kernel models passed, 62/62 planted bugs caught by check/\n");
     return 0;
 }

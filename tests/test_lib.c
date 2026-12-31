@@ -12,6 +12,8 @@
 #include <lib/panthor.h>
 #include <lib/radeon.h>
 #include <lib/i915.h>
+#include <lib/adreno.h>
+#include <lib/nova.h>
 #include <lib/jail.h>
 #include <lib/pf.h>
 #include <lib/dma_safety.h>
@@ -3098,6 +3100,299 @@ static void test_m11_dev_machine(void) {
           "latched disk rejects writes with EROFS and preserves RO on re-taste");
 }
 
+static void test_g6_adreno_and_mdss(void) {
+    /* 1. ACPI \_SB.GPU0 non-overlapping resource split & GMU offsets */
+    mb_adreno_acpi_layout_t acpi = {};
+    mb_adreno_resolve_acpi_layout(&acpi);
+    check(acpi.gfx3d_base == 0x03d00000ULL && acpi.gmu_base == 0x03d6a000ULL &&
+              acpi.gmu_base + acpi.gmu_size == acpi.rscc_base &&
+              acpi.rscc_base + acpi.rscc_size == acpi.gpucc_base &&
+              acpi.gsiv_rbbm == 332U && acpi.gsiv_gmu_hfi == 336U && acpi.gsiv_gmu_ao == 337U,
+          "Adreno 690 ACPI non-overlapping layout & GSIVs");
+    check(mb_adreno_gmu_byte_offset(0x1f800U) == 0x14000U &&
+              mb_adreno_gmu_byte_offset(0x23b13U) == 0x24c4cU,
+          "GMU dword-to-byte offset conversion");
+
+    /* 2. Lucid 5LPE PLL & RPMh ARC vote math */
+    uint64_t pll1_even = mb_adreno_lucid_pll_hz(52U, 0x1555U, true);
+    check(pll1_even >= 499900000ULL && pll1_even <= 500100000ULL,
+          "GPUCC Lucid 5LPE PLL1 500 MHz even output");
+    static const uint16_t k_pri[4] = { 0U, 64U, 128U, 256U };
+    static const uint16_t k_sec[4] = { 0U, 128U, 256U, 384U };
+    uint32_t vote = mb_adreno_arc_vote(128U, k_pri, 4U, k_sec, 4U);
+    check((vote >> 16) == 128U && ((vote >> 8) & 0xffU) == 1U && (vote & 0xffU) == 2U,
+          "GMU RPMh ARC vote encoding");
+
+    /* 3. GMU block firmware parser + HFI v2 4-dword 0xfafafafa padding */
+    uint8_t fake_gmu_fw[64] = {};
+    /* Block 0: 16 bytes into ITCM 0x00000000 */
+    fake_gmu_fw[4] = 16U;
+    /* Block 1: 16 bytes into DTCM 0x10007fe0 containing fw_version = 0x20020001 */
+    uint32_t dtcm_addr = 0x10007fe0U;
+    memcpy(fake_gmu_fw + 32U, &dtcm_addr, 4U);
+    uint32_t dtcm_sz = 16U;
+    memcpy(fake_gmu_fw + 36U, &dtcm_sz, 4U);
+    uint32_t fw_ver = 0x20020001U;
+    memcpy(fake_gmu_fw + 48U, &fw_ver, 4U);
+    mb_gmu_fw_summary_t gsum = {};
+    check(mb_is_ok(mb_adreno_parse_gmu_fw(fake_gmu_fw, sizeof(fake_gmu_fw), &gsum)) &&
+              gsum.total_blocks == 2U && gsum.itcm_bytes == 16U && gsum.dtcm_bytes == 16U &&
+              gsum.fw_version == 0x20020001U,
+          "a660_gmu.bin block parser");
+
+    uint32_t hring[64] = {};
+    uint32_t hw = 0U, hr = 0U;
+    uint32_t msg[3] = { mb_adreno_hfi_header(MB_HFI_MSG_PREPARE_SLUMBER, 3U, 0U, 7U), 0U, 0U };
+    check(mb_is_ok(mb_adreno_hfi_ring_push(hring, 64U, &hw, hr, msg, 3U)) && hw == 4U &&
+              hring[3] == MB_HFI_PAD_MAGIC,
+          "HFI v2 push pads 3-dword msg to 4-dword boundary with 0xfafafafa");
+    uint32_t popped[8] = {};
+    uint32_t pop_n = 0U;
+    check(mb_is_ok(mb_adreno_hfi_ring_pop(hring, 64U, &hr, hw, popped, 8U, &pop_n)) &&
+              pop_n == 3U && hr == 4U && popped[0] == msg[0],
+          "HFI v2 pop aligns consumer index to 4-dword boundary");
+
+    /* 4. PM4 odd-parity packets, privilege validator & preemption records */
+    uint32_t sec_hdr = mb_adreno_pkt7(MB_PM4_CP_SET_SECURE_MODE, 1U);
+    check(sec_hdr == MB_ADRENO_PKT7_SET_SECURE_MODE_HDR && mb_adreno_pkt_verify_parity(sec_hdr),
+          "PKT7(CP_SET_SECURE_MODE, 1) exact bit pattern 0x70668001");
+    uint32_t good_ib[2] = { mb_adreno_pkt7(MB_PM4_CP_NOP, 1U), 0x1234U };
+    uint32_t priv_ib[2] = { sec_hdr, 0U };
+    check(mb_is_ok(mb_adreno_validate_pm4_ib(good_ib, 2U)) &&
+              mb_adreno_validate_pm4_ib(priv_ib, 2U).code == MB_EPERM.code,
+          "PM4 IB validator allows NOP and rejects privileged opcodes");
+
+    /* 5. SC8280XP MDSS v8.1, widebus INTF timing, DISP_CC M/N/D, DP AUX/TU & QMP V5 */
+    check(mb_mdss_ubwc_static_reg(6U, true, 16U, true) == 0x103eU,
+          "MDSS v8.1 UBWC 4.0 HBB=16 UBWC_STATIC == 0x103e");
+    check(mb_mdss_validate_sspp_addr(MB_MDSS0_UEFI_FB_PA, 7680U).code == MB_OK.code &&
+              mb_is_err(mb_mdss_validate_sspp_addr(0x100000000ULL, 7680U)),
+          "MDSS SSPP enforces 32-bit <4 GiB address constraint");
+
+    mb_mdss_mode_t m1080 = {
+        .hdisplay = 1920U, .hsync_start = 2008U, .hsync_end = 2052U, .htotal = 2200U,
+        .vdisplay = 1080U, .vsync_start = 1084U, .vsync_end = 1089U, .vtotal = 1125U,
+        .pclk_khz = 148500U, .bpc = 8U,
+    };
+    mb_mdss_intf_timing_t itim = {};
+    check(mb_is_ok(mb_mdss_calc_intf_timing(&m1080, true, &itim)) && !itim.dual_lm &&
+              (itim.hsync_ctl >> 16) == 1100U && itim.config2 == 0x11U,
+          "MDSS widebus 1080p60 INTF timing (htotal>>1 = 1100)");
+
+    mb_dispcc_mnd_t mnd = {};
+    check(mb_is_ok(mb_dispcc_calc_pixel_mnd(148500U, MB_DP_RATE_HBR3, true, &mnd)) &&
+              mnd.m == 11U && mnd.n == 200U && mnd.reg_n == 0xff42U && mnd.reg_d == 0xff37U,
+          "DISP_CC 1080p60 HBR3 widebus M=11 N=200 (0xff42/0xff37)");
+
+    uint8_t aux_hdr[4] = {};
+    uint32_t aux_tc = 0U;
+    check(mb_is_ok(mb_mdss_dp_pack_aux_hdr(0x9U, 0x00202U, 6U, aux_hdr, &aux_tc)) &&
+              aux_hdr[0] == 0x90U && aux_hdr[1] == 0x02U && aux_hdr[2] == 0x02U &&
+              aux_hdr[3] == 5U && aux_tc == 0x203U,
+          "DP Native AUX read header packing");
+
+    mb_dp_tu_cfg_t tu = {};
+    check(mb_is_ok(mb_mdss_dp_calc_tu(&m1080, MB_DP_RATE_HBR3, 4U, true, &tu)) &&
+              tu.tu_size >= 32U && tu.tu_size <= 64U && tu.valid_boundary_link >= 4U &&
+              tu.nvid == 0x8000U && tu.mvid > 0U,
+          "DP Transfer Unit & MVID/NVID calculation for 1080p60 HBR3 4-lane");
+
+    mb_qmp_v5_cfg_t qmp = {};
+    check(mb_is_ok(mb_mdss_qmp_v5_configure(MB_TYPEC_USB3_DP_2LANE, false, MB_DP_RATE_HBR3, 0U,
+                                            0U, &qmp)) &&
+              qmp.dp_com_phy_mode == 3U && qmp.dp_com_typec_ctrl == 2U && qmp.dp_phy_mode == 0x5cU &&
+              qmp.dp_phy_pd_ctl == 0x75U && qmp.tx_drv_lvl == 0x22U &&
+              qmp.tx_emp_post1_lvl == 0x20U,
+          "QMP V5 Type-C concurrent USB3+2-lane DP normal orientation");
+
+    /* 6. End-to-end Adreno 690 + MDSS v8.1 simulator */
+    mb_adreno_sim_t *sim = (mb_adreno_sim_t *)calloc(1U, sizeof(mb_adreno_sim_t));
+    check(sim != nullptr, "alloc adreno sim");
+    mb_adreno_sim_init(sim);
+    check(mb_is_ok(mb_adreno_sim_boot(sim, fake_gmu_fw, sizeof(fake_gmu_fw))) &&
+              !sim->secure_mode && sim->zap_authenticated && sim->hwcg_programmed == 50U &&
+              sim->protect_programmed == 35U,
+          "Adreno 690 sim cold boot + HFI v2 + 50 HWCG + 35 CP_PROTECT + Zap PAS 13");
+    sim->inject_fence_drop_once = true;
+    uint32_t fseq = 0U;
+    check(mb_is_ok(mb_adreno_sim_submit(sim, 1U, good_ib, 2U, &fseq)) && fseq == 1U &&
+              sim->gmu_ahb_fence_drops == 1U && sim->rings[1].preempt_switches == 1U,
+          "Adreno 690 sim fenced WPTR retry + Ring 1 preemption");
+    check(mb_is_ok(mb_adreno_sim_smmu_map(sim, MB_ADRENO_A690_VA_START, 0x80000000ULL, 4096ULL,
+                                          true, true)),
+          "SMMUv2 CB0 map RO");
+    uint64_t tpa = 0ULL;
+    check(mb_is_ok(mb_adreno_sim_smmu_translate(sim, MB_ADRENO_A690_VA_START, false, &tpa)) &&
+              tpa == 0x80000000ULL &&
+              mb_adreno_sim_smmu_translate(sim, MB_ADRENO_A690_VA_START, true, &tpa).code ==
+                  MB_EACCES.code,
+          "SMMUv2 CB0 enforces GPU_READONLY permission");
+    check(mb_is_ok(mb_adreno_sim_recover_hang(sim)) && sim->total_faults == 1U &&
+              mb_is_ok(mb_adreno_sim_slumber(sim)) && sim->suspends == 1U,
+          "Adreno 690 sim hang recovery & GMU slumber");
+    free(sim);
+}
+
+static void test_g7_nvidia_nova(void) {
+    /* 1. BOOT_0 pre-Fermi guard + BOOT_42 AD104 (RTX 4070) & GB203 (RTX 5070 Ti) */
+    mb_nova_chip_info_t ad = {}, gb = {}, bad = {};
+    check(mb_is_err(mb_nova_identify(0x05000000U, 0x19400000U, &bad)),
+          "Nova rejects pre-Fermi NV50 without trusting BOOT_42");
+    check(mb_is_ok(mb_nova_identify(0x174000a1U, 0x1940a100U, &ad)) &&
+              ad.arch == MB_NOVA_ARCH_ADA && ad.chipid == MB_NOVA_CHIP_AD104 &&
+              !ad.bar0_is_64bit && ad.bar1_slot == 1U && ad.dma_bits == 47U &&
+              ad.cfg_mirror_base == 0x088000U && ad.pramin_win_reg == 0x001700U &&
+              ad.gin_leaves == 8U && ad.gin_subtree_mask == 0x0fU &&
+              ad.mmu_ver == MB_NOVA_MMU_V2 && !ad.uses_fsp,
+          "Nova AD104 (RTX 4070) identity & platform matrix");
+    check(mb_is_ok(mb_nova_identify(0x173000a1U, 0x1b30a100U, &gb)) &&
+              gb.arch == MB_NOVA_ARCH_BLACKWELL_GB20X && gb.chipid == MB_NOVA_CHIP_GB203 &&
+              gb.bar0_is_64bit && gb.bar1_slot == 2U && gb.dma_bits == 52U &&
+              gb.cfg_mirror_base == 0x092000U && gb.pramin_win_reg == 0x10fd40U &&
+              gb.gin_leaves == 16U && gb.gin_subtree_mask == 0xffU &&
+              gb.mmu_ver == MB_NOVA_MMU_V3 && gb.uses_fsp,
+          "Nova GB203 (RTX 5070 Ti) identity & platform matrix");
+
+    /* 2. sysmembar AD104 (>>8) vs GB203 (unshifted 52-bit) */
+    uint32_t hi = 0U, lo = 0U;
+    uint64_t pa47 = 0x0000456789abc000ULL;
+    check(mb_is_ok(mb_nova_encode_sysmembar(MB_NOVA_ARCH_ADA, pa47, &hi, &lo)) &&
+              mb_nova_decode_sysmembar(MB_NOVA_ARCH_ADA, hi, lo) == pa47,
+          "AD104 NISO sysmembar >>8 round-trip");
+    uint64_t pa52 = 0x000abcde12345000ULL;
+    check(mb_is_err(mb_nova_encode_sysmembar(MB_NOVA_ARCH_ADA, pa52, &hi, &lo)) &&
+              mb_is_ok(mb_nova_encode_sysmembar(MB_NOVA_ARCH_BLACKWELL_GB20X, pa52, &hi, &lo)) &&
+              mb_nova_decode_sysmembar(MB_NOVA_ARCH_BLACKWELL_GB20X, hi, lo) == pa52,
+          "GB203 FBHUB0 unshifted 52-bit sysmembar round-trip");
+
+    /* 3. LIBOS3 WPR2 heap sizing (128 MiB AD104, 134 MiB GB203) & measured bound check */
+    check(mb_nova_calc_wpr2_heap_size(MB_NOVA_ARCH_ADA, 12ULL << 30, false) == 0x08000000ULL &&
+              mb_nova_calc_wpr2_heap_size(MB_NOVA_ARCH_BLACKWELL_GB20X, 16ULL << 30, false) ==
+                  0x08600000ULL,
+          "LIBOS3 WPR2 heap: 128 MiB (12 GiB AD104) and 134 MiB (16 GiB GB203)");
+    mb_nova_fb_layout_t fba = {}, fbg = {};
+    check(mb_is_ok(mb_nova_calc_fb_layout(&ad, 12ULL << 30, 0x02000000ULL, 0x40000ULL, false, 0U,
+                                          &fba)) &&
+              fba.offsets_computed && fba.frts_size == 0x100000ULL &&
+              fba.non_wpr_heap_size == 0x100000ULL,
+          "AD104 downward VRAM carveout layout");
+    check(mb_is_ok(mb_nova_calc_fb_layout(&gb, 16ULL << 30, 0x02000000ULL, 0x40000ULL, false, 0U,
+                                          &fbg)) &&
+              !fbg.offsets_computed && fbg.non_wpr_heap_size == 0x220000ULL &&
+              fbg.pmu_reserved_size == 0x1820000U,
+          "GB203 size-only WPR2 layout");
+    /* Spec 01 §5.3 measured RTX 4070 values: frts 0x2ff800000..0x2ff900000 -> hi=0x2ff8e0000 */
+    uint32_t m_lo = (uint32_t)((0x2ff800000ULL >> 12) << 4);
+    uint32_t m_hi = (uint32_t)((0x2ff8e0000ULL >> 12) << 4);
+    check(mb_nova_check_wpr2_bounds(m_lo, m_hi, 0x2ff800000ULL, 0x2ff900000ULL),
+          "WPR2 bound check accepts measured hi_val<<12 + 0x20000 == frts.end");
+
+    /* 4. Fuse version fls, NVFW TLV parser, Radix-3 counts, FSP COT v2 & PRC */
+    check(mb_nova_fuse_version_from_mask(0U) == 0U &&
+              mb_nova_fuse_version_from_mask(0x0007U) == 3U &&
+              mb_nova_fuse_version_from_mask(0x8000U) == 16U,
+          "FPF fuse bitmask fls conversion");
+
+    uint8_t tlv[64] = {};
+    memcpy(tlv + 0U, "NVFW", 4U);
+    memcpy(tlv + 4U, "VERS", 4U);
+    tlv[8] = 7U; /* "570.144" padded to 8 */
+    memcpy(tlv + 12U, "570.144", 7U);
+    memcpy(tlv + 20U, "APPV", 4U);
+    tlv[24] = 4U;
+    uint32_t appv = 0x57014400U;
+    memcpy(tlv + 28U, &appv, 4U);
+    mb_nova_tlv_info_t ti = {};
+    check(mb_is_ok(mb_nova_parse_tlv(tlv, 32U, &ti)) && ti.has_vers &&
+              strcmp(ti.vers, "570.144") == 0 && ti.app_version == 0x57014400U,
+          "NVFW .tlv container parser");
+
+    uint32_t dp = 0U, l2 = 0U, l1 = 0U;
+    check(mb_is_ok(mb_nova_build_radix3_counts(32U * 1024U * 1024U, &dp, &l2, &l1)) &&
+              dp == 8192U && l2 == 16U && l1 == 1U,
+          "Radix-3 3-level page counts for 32 MiB GSP image");
+
+    uint8_t h48[48] = { 0xaaU }, pk384[384] = { 0xbbU }, sg384[384] = { 0xccU };
+    uint8_t cot[MB_NOVA_COT_PACKET_SIZE] = {};
+    check(mb_is_ok(mb_nova_build_fsp_cot_v2(0x10000000ULL, 0x100000ULL, 0x100000U, h48, pk384,
+                                            sg384, 0x20000000ULL, cot)) &&
+              cot[8] == 2U && cot[9] == 0U && cot[10] == 0x5cU && cot[11] == 0x03U,
+          "FSP NVDM_PAYLOAD_COT v2 868-byte builder");
+    uint8_t fsp_ok[24] = {};
+    uint32_t mctp = MB_NOVA_MCTP_SINGLE, nvdm = MB_NOVA_NVDM_FSP_RESP, ctype = 0x13U;
+    memcpy(fsp_ok + 0U, &mctp, 4U);
+    memcpy(fsp_ok + 4U, &nvdm, 4U);
+    memcpy(fsp_ok + 12U, &ctype, 4U);
+    fsp_ok[20] = 1U; /* vGPU enabled */
+    bool vgpu = false;
+    check(mb_is_ok(mb_nova_parse_fsp_prc_vgpu(fsp_ok, sizeof(fsp_ok), &vgpu)) && vgpu,
+          "FSP PRC vGPU response parser");
+
+    /* 5. GSP 129-page queue XOR checksum, RPC framing & CPU Sequencer */
+    uint8_t rpc_buf[128] = {};
+    uint8_t pay[8] = { 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
+    size_t rtot = 0U;
+    uint32_t relems = 0U, rfn = 0U, rlen = 0U;
+    check(mb_is_ok(mb_nova_gsp_pack_msg(1U, MB_NOVA_RPC_FN_UNLOADING_GUEST_DRIVER, pay, 8U,
+                                        rpc_buf, sizeof(rpc_buf), &rtot, &relems)) &&
+              relems == 1U &&
+              mb_is_ok(mb_nova_gsp_verify_msg(rpc_buf, rtot, &rfn, &rlen)) &&
+              rfn == MB_NOVA_RPC_FN_UNLOADING_GUEST_DRIVER && rlen == 40U,
+          "GSP RPC 80-byte header + rotl64 XOR checksum round-trip");
+    rpc_buf[80] ^= 0x01U;
+    check(mb_nova_gsp_verify_msg(rpc_buf, rtot, &rfn, &rlen).code == MB_EIO.code,
+          "GSP RPC corrupted byte caught by XOR checksum");
+    check(mb_nova_gsp_writable_slots(0U, 0U) == 62U && mb_nova_gsp_readable_slots(60U, 2U) == 5U,
+          "GSP 63-slot ring space accounting with 1 empty sentinel");
+
+    uint32_t seq_words[7] = {
+        MB_NOVA_SEQ_OP_REG_WRITE, 0x110040U, 0x1234U,
+        MB_NOVA_SEQ_OP_DELAY_US,  100U,
+        MB_NOVA_SEQ_OP_CORE_RESET,
+        MB_NOVA_SEQ_OP_CORE_RESUME,
+    };
+    mb_nova_seq_report_t srep = {};
+    check(mb_is_ok(mb_nova_exec_cpu_sequencer((const uint8_t *)seq_words, sizeof(seq_words), 4U,
+                                              &srep)) &&
+              srep.ops_executed == 4U && srep.reg_writes == 1U && srep.delays_us == 100U &&
+              srep.core_reset_seen && srep.core_resume_seen,
+          "AD104 CPU Sequencer bytecode execution");
+
+    /* 6. MMU v2 & v3 descriptors + Dual-generation AD104 & GB203 full simulator */
+    check(mb_nova_mmu_v2_pde(0ULL, false) == 1ULL &&
+              (mb_nova_mmu_v2_pte(0x00100000ULL, false, true) & (1ULL << 6)) != 0ULL,
+          "MMU v2 inverted-valid PDE & read-only PTE");
+    check(((mb_nova_mmu_v3_pte(0x00200000ULL, false, true, true) >> 3) & 0x1fULL) == 0x08ULL &&
+              ((mb_nova_mmu_v3_pte(0x00200000ULL, true, false, true) >> 3) & 0x1fULL) == 0x0dULL,
+          "MMU v3 standard PCF values (VRAM RW 0x08, Sysmem Coherent RO 0x0d)");
+
+    mb_nova_sim_t *nsim = (mb_nova_sim_t *)calloc(1U, sizeof(mb_nova_sim_t));
+    check(nsim != nullptr, "alloc nova sim");
+    for (int gen = 0; gen < 2; gen++) {
+        enum mb_nova_chipid cid = (gen == 0) ? MB_NOVA_CHIP_AD104 : MB_NOVA_CHIP_GB203;
+        mb_nova_sim_init(nsim, cid);
+        check(mb_is_ok(mb_nova_sim_boot(nsim)) && nsim->boot_state == MB_NOVA_BOOT_ONLINE &&
+                  nsim->gin_doorbell_count == 2U,
+              "Nova sim full boot + GIN doorbell self-test");
+        uint64_t va = 0ULL, pa = 0ULL;
+        check(mb_is_ok(mb_nova_sim_bar1_map_vram(nsim, 4U, true, &va, &pa)) &&
+                  nsim->vram_pages_allocated == 4U && nsim->tlb_flushes == 1U &&
+                  mb_is_ok(mb_nova_sim_bar1_unmap(nsim, va, 4U)) &&
+                  nsim->vram_pages_allocated == 0U && nsim->tlb_flushes == 2U,
+              "Nova sim BAR1 map/unmap + PRAMIN flush + TLB invalidation");
+        check(mb_is_ok(mb_nova_sim_gsp_isr(nsim, false)) && nsim->gin_gsp_irqs == 1U,
+              "Nova sim GSP SWGEN0 ISR handling");
+        check(mb_nova_sim_gsp_isr(nsim, true).code == MB_EIO.code &&
+                  nsim->gin_vec155_disabled_on_fault &&
+                  (nsim->gin_leaf_en[4] & (1U << 27)) == 0U,
+              "Nova sim persistent Falcon fault disables vector 155 without retrigger storm");
+        check(mb_is_ok(mb_nova_sim_unload(nsim)) && nsim->boot_state == MB_NOVA_BOOT_UNLOADED &&
+                  nsim->sysmembar_pa == 0ULL && nsim->gsp_riscv_halted,
+              "Nova sim clean unload & sysmembar teardown");
+    }
+    free(nsim);
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -3126,6 +3421,8 @@ int main(void) {
     test_dma_safety_and_riscv();
     test_m10_boards_and_qcom();
     test_m11_dev_machine();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine passed\n");
+    test_g6_adreno_and_mdss();
+    test_g7_nvidia_nova();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova passed\n");
     return 0;
 }

@@ -93,6 +93,8 @@ static void print_help(void) {
            "  ./mb modtest [isa...]            Run Track K native C23 .ko ELF64 linker, loader.efi preload, driver+FS load/unload & fuzz_k\n"
            "  ./mb panthtest [isa...]          Run Track G4 Mali-G720 CSF panthor UAPI, pt_job, fault/idle/hang/limit/share, panthor.ko & fuzz_g4\n"
            "  ./mb radtest [isa...]            Run Track G5 AMD Radeon RDNA2 + SI amdgpu 3.64 UAPI, amdsync, amdhang, plimit, amdgpu.ko & fuzz_g5\n"
+           "  ./mb adrentest [isa...]          Run Track G6 Qualcomm Adreno 690 msm 1.13 UAPI, MDSS v8.1 KMS/DP TU, GMU IFPC, msm.ko & fuzz_g6\n"
+           "  ./mb novatest [isa...]           Run Track G7 NVIDIA Ada AD104 + Blackwell GB203 nova-drm 0.0.0 UAPI, GIN/PRAMIN/MMU, nova.ko & fuzz_g7\n"
            "  ./mb i915test [isa...]           Run Track G8 Intel Gen 9.5 i915 1.6 UAPI, BCS checker, PPGTT, KMS/CRC, hang/ban, i915kms.ko & fuzz_g8\n"
            "  ./mb jailtest [isa...]           Run Track C1 hierarchical jails, per-jail VNET, epair, stock jail/jls/jexec/ifconfig/ping & fuzz_c1\n"
            "  ./mb sectest [isa...]            Run Track C2 BSM audit (praudit/auditreduce), MAC (biba/ugidfw/seeotheruids/portacl), rctl/racct & fuzz_c2\n"
@@ -169,6 +171,12 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "i915test") == 0) {
         return cmd_i915test(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "adrentest") == 0) {
+        return cmd_adrentest(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "novatest") == 0) {
+        return cmd_novatest(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "jailtest") == 0) {
         return cmd_jailtest(argc - 2, argv + 2);
