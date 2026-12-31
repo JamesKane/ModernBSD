@@ -9,9 +9,11 @@
 #include <check/checker.h>
 #include <core/mem.h>
 #include <lib/accel.h>
+#include <lib/dma_safety.h>
 #include <lib/epoch.h>
 #include <lib/lease.h>
 #include <lib/power.h>
+#include <lib/sched.h>
 #include <mb/log.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4547,6 +4549,250 @@ static bool run_m46_tuntap_close_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 47 (M9): Non-IOMMU Step 5 Reset Failure -> Mandatory Quarantine
+ * =========================================================================
+ * When Step 5 hardware reset fails on a device without an IOMMU, the rogue
+ * device may still DMA into the lent bounce frame. Clean Step 6 moves the
+ * frame to MB_FRAME_QUARANTINED (never FREE), so new kernel allocations never
+ * alias the rogue DMA write. Planted bug ignores Step 5 failure and frees the
+ * frame back to buddy -> rogue DMA corrupts kernel page!
+ */
+static bool g_m47_bug = false;
+
+typedef struct {
+    uint32_t w_frame_state; /* 1=LENT, 2=QUARANTINED, 3=REUSED_KERNEL */
+    uint32_t w_iso_proven;  /* 0=failed, 1=proven */
+    uint32_t w_corrupted;
+} m47_quar_t;
+
+static void m47_init(chk_engine_t *eng, void *raw) {
+    m47_quar_t *c = (m47_quar_t *)raw;
+    c->w_frame_state = chk_word_alloc(eng, 1ULL);
+    c->w_iso_proven = chk_word_alloc(eng, 0ULL);
+    c->w_corrupted = chk_word_alloc(eng, 0ULL);
+}
+
+static void m47_unbind(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m47_quar_t *c = (m47_quar_t *)raw;
+    /* Step 5: non-IOMMU hardware reset timed out -> iso_proven stays 0. */
+    uint64_t iso = chk_word_load(eng, c->w_iso_proven, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    /* Step 6: settle DMA frame. */
+    if (iso != 0ULL || g_m47_bug) {
+        /* Return to buddy and reallocate to unrelated kernel caller. */
+        chk_word_store(eng, c->w_frame_state, 3ULL, CHK_MO_SEQ_CST);
+    } else {
+        chk_word_store(eng, c->w_frame_state, 2ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m47_rogue_dma(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m47_quar_t *c = (m47_quar_t *)raw;
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_iso_proven, CHK_MO_SEQ_CST) == 0ULL) {
+        if (chk_word_load(eng, c->w_frame_state, CHK_MO_SEQ_CST) == 3ULL) {
+            chk_word_store(eng, c->w_corrupted, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+}
+
+static void m47_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m47_quar_t *c = (m47_quar_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_corrupted) == 0ULL,
+               "rogue non-IOMMU DMA corrupted a reused kernel frame");
+}
+
+static bool run_m47_non_iommu_quarantine_model(bool bug) {
+    g_m47_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "lease-unbind", .fn = m47_unbind, .cpu = 0U, .is_irq = false },
+        { .name = "rogue-dma", .fn = m47_rogue_dma, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m9-non-iommu-quarantine-unbind",
+        .state_size = sizeof(m47_quar_t),
+        .init_fn = m47_init,
+        .invariant_fn = m47_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 48 (M9): Non-Coherent FROM_DEVICE DMA Cache Invalidation Ordering
+ * =========================================================================
+ * On SpacemiT K1/K3 (dma-noncoherent), CPU cache holds stale value (0x11) while
+ * device writes new value (0x22) to RAM. Clean post-DMA path runs Zicbom
+ * cbo.inval (syncing CPU cache with RAM) before reading. Planted bug skips
+ * post-DMA invalidate -> CPU reads stale 0x11!
+ */
+static bool g_m48_bug = false;
+
+typedef struct {
+    uint32_t w_ram_val;
+    uint32_t w_cache_val;
+    uint32_t w_dma_done;
+    uint32_t w_stale_read;
+} m48_cache_t;
+
+static void m48_init(chk_engine_t *eng, void *raw) {
+    m48_cache_t *c = (m48_cache_t *)raw;
+    c->w_ram_val = chk_word_alloc(eng, 0x11ULL);
+    c->w_cache_val = chk_word_alloc(eng, 0x11ULL);
+    c->w_dma_done = chk_word_alloc(eng, 0ULL);
+    c->w_stale_read = chk_word_alloc(eng, 0ULL);
+}
+
+static void m48_device(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m48_cache_t *c = (m48_cache_t *)raw;
+    /* Non-coherent DMA writes RAM directly without updating CPU D-cache. */
+    chk_word_store(eng, c->w_ram_val, 0x22ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_dma_done, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m48_cpu(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m48_cache_t *c = (m48_cache_t *)raw;
+    if (chk_word_load(eng, c->w_dma_done, CHK_MO_SEQ_CST) == 0ULL) {
+        return;
+    }
+    mb_dma_policy_t pol = mb_dma_resolve_policy(false, false, true, 0ULL, 0xffffffffULL, 64U);
+    enum mb_cache_op op = mb_dma_plan_sync(&pol, MB_DMA_DIR_FROM_DEV, false);
+    if (!g_m48_bug && op == MB_CACHE_OP_INVALIDATE) {
+        /* Post-DMA cbo.inval reloads cache from RAM. */
+        uint64_t fresh = chk_word_load(eng, c->w_ram_val, CHK_MO_SEQ_CST);
+        chk_word_store(eng, c->w_cache_val, fresh, CHK_MO_SEQ_CST);
+    }
+    if (chk_word_load(eng, c->w_cache_val, CHK_MO_SEQ_CST) != 0x22ULL) {
+        chk_word_store(eng, c->w_stale_read, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m48_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m48_cache_t *c = (m48_cache_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_stale_read) == 0ULL,
+               "CPU observed stale non-coherent cache line after FROM_DEVICE DMA");
+}
+
+static bool run_m48_noncoherent_dma_cache_model(bool bug) {
+    g_m48_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "dma-engine", .fn = m48_device, .cpu = 0U, .is_irq = false },
+        { .name = "cpu-unmap", .fn = m48_cpu, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m9-noncoherent-dma-cache-inval",
+        .state_size = sizeof(m48_cache_t),
+        .init_fn = m48_init,
+        .invariant_fn = m48_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 49 (M9): SpacemiT K3 Asymmetric Hart Work-Stealing ISA Guard
+ * =========================================================================
+ * Hart 0 has AI-matrix (MB_ISA_RV_AI_MATRIX), Hart 1 does not. A task requiring
+ * AI-matrix is enqueued on Hart 0 while Hart 1 attempts to steal. Clean stealer
+ * verifies mb_sched_cpu_supports_isa under runq lock and refuses; planted bug
+ * ignores required_isa and steals onto Hart 1 -> illegal ISA execution caught!
+ */
+static bool g_m49_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_enqueued;
+    uint32_t w_req_isa;
+    uint32_t w_illegal_exec;
+} m49_asym_t;
+
+static void m49_init(chk_engine_t *eng, void *raw) {
+    m49_asym_t *c = (m49_asym_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_enqueued = chk_word_alloc(eng, 0ULL);
+    c->w_req_isa = chk_word_alloc(eng, 0ULL);
+    c->w_illegal_exec = chk_word_alloc(eng, 0ULL);
+}
+
+static void m49_enq(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m49_asym_t *c = (m49_asym_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_req_isa, MB_ISA_RV_V | MB_ISA_RV_AI_MATRIX, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_enqueued, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m49_steal(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m49_asym_t *c = (m49_asym_t *)raw;
+    mb_sched_cpu_info_t hart1 = {
+        .cpu_id = 1U,
+        .isa_features = MB_ISA_RV_V, /* Lacks MB_ISA_RV_AI_MATRIX */
+        .online = true,
+    };
+    m21_lock(eng, c->w_lock);
+    if (chk_word_load(eng, c->w_enqueued, CHK_MO_SEQ_CST) != 0ULL) {
+        uint64_t req = chk_word_load(eng, c->w_req_isa, CHK_MO_SEQ_CST);
+        if (g_m49_bug || mb_sched_cpu_supports_isa(&hart1, req)) {
+            chk_word_store(eng, c->w_enqueued, 0ULL, CHK_MO_SEQ_CST);
+            if ((hart1.isa_features & req) != req) {
+                chk_word_store(eng, c->w_illegal_exec, 1ULL, CHK_MO_SEQ_CST);
+            }
+        }
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m49_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m49_asym_t *c = (m49_asym_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_illegal_exec) == 0ULL,
+               "AI-matrix task stolen onto incompatible K3 hart");
+}
+
+static bool run_m49_asym_hart_steal_isa_model(bool bug) {
+    g_m49_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "hart0-enqueue", .fn = m49_enq, .cpu = 0U, .is_irq = false },
+        { .name = "hart1-steal", .fn = m49_steal, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m9-asym-hart-steal-isa-guard",
+        .state_size = sizeof(m49_asym_t),
+        .init_fn = m49_init,
+        .invariant_fn = m49_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -4736,6 +4982,18 @@ int main(void) {
     must(run_m46_tuntap_close_model(false), "clean tuntap enqueue vs close must pass");
     must(!run_m46_tuntap_close_model(true), "planted bug: tuntap packet leaked after close must be caught");
 
-    printf("test_models: 46 kernel models passed, 50/50 planted bugs caught by check/\n");
+    /* 47. M9 Non-IOMMU Step 5 reset failure -> mandatory frame quarantine */
+    must(run_m47_non_iommu_quarantine_model(false), "clean non-IOMMU quarantine on reset failure must pass");
+    must(!run_m47_non_iommu_quarantine_model(true), "planted bug: freeing unisolated non-IOMMU frame must be caught");
+
+    /* 48. M9 Non-coherent FROM_DEVICE DMA post-DMA cache invalidation ordering */
+    must(run_m48_noncoherent_dma_cache_model(false), "clean non-coherent FROM_DEVICE cache invalidate must pass");
+    must(!run_m48_noncoherent_dma_cache_model(true), "planted bug: missing post-DMA cache invalidate must be caught");
+
+    /* 49. M9 SpacemiT K3 asymmetric hart work-stealing ISA compatibility guard */
+    must(run_m49_asym_hart_steal_isa_model(false), "clean asymmetric hart steal ISA guard must pass");
+    must(!run_m49_asym_hart_steal_isa_model(true), "planted bug: stealing AI task onto non-AI hart must be caught");
+
+    printf("test_models: 49 kernel models passed, 53/53 planted bugs caught by check/\n");
     return 0;
 }

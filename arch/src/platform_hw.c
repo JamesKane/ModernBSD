@@ -458,6 +458,23 @@ int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
     return -1;
 }
 
+void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes) {
+    (void)common_isa;
+    (void)cbo_line_bytes;
+}
+
+bool arch_riscv_has_zicbom(void) {
+    return false;
+}
+
+bool arch_riscv_has_sstc(void) {
+    return false;
+}
+
+bool arch_riscv_has_aia(void) {
+    return false;
+}
+
 /* =========================================================================
  * arm64: GICv3 Distributor/Redistributor/CPU-IF, Generic Timer, PSCI CPU_ON
  * ========================================================================= */
@@ -814,15 +831,56 @@ int arch_console_getc_nonblock(void) {
     return (int)(mb_mmio_read32(raw_va_ptr(va + 0x00U)) & 0xffU);
 }
 
+void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes) {
+    (void)common_isa;
+    (void)cbo_line_bytes;
+}
+
+bool arch_riscv_has_zicbom(void) {
+    return false;
+}
+
+bool arch_riscv_has_sstc(void) {
+    return false;
+}
+
+bool arch_riscv_has_aia(void) {
+    return false;
+}
+
 /* =========================================================================
- * riscv64: S-mode Interrupts, SBI Timer/IPI/HSM, PLIC, 16550 MMIO RX
+ * riscv64: S-mode Interrupts, SBI/Sstc Timer, PLIC/AIA, SBI HSM, 16550/XScale
  * ========================================================================= */
 #elif defined(__riscv)
 
 static uint64_t g_rv_freq = 10000000ULL;
 static uint64_t g_plic_va = 0ULL;
+static uint64_t g_aplic_va = 0ULL;
+static uint64_t g_imsic_va = 0ULL;
+static bool g_rv_has_aia = false;
+static bool g_rv_has_zicbom = false;
+static bool g_rv_has_sstc = false;
 static uint32_t g_plic_sctx = 1U;
+static uint32_t g_aplic_hart = 0U;
 static atomic_uint_least32_t g_rv_ipi_pending[MB_MAX_CPUS];
+
+void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes) {
+    /* MB_ISA_RV_ZICBOM = (1<<9), MB_ISA_RV_SSTC = (1<<10). */
+    g_rv_has_zicbom = ((common_isa & (1ULL << 9)) != 0ULL) && (cbo_line_bytes >= 64U);
+    g_rv_has_sstc = ((common_isa & (1ULL << 10)) != 0ULL);
+}
+
+bool arch_riscv_has_zicbom(void) {
+    return g_rv_has_zicbom;
+}
+
+bool arch_riscv_has_sstc(void) {
+    return g_rv_has_sstc;
+}
+
+bool arch_riscv_has_aia(void) {
+    return g_rv_has_aia;
+}
 
 extern char riscv_boot_tables[];
 extern void riscv_ap_entry(void);
@@ -856,11 +914,25 @@ static long sbi_call(unsigned long eid, unsigned long fid, unsigned long a0_in,
 
 void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
     g_plic_va = cfg->plic_va;
+    g_aplic_va = cfg->aplic_va;
+    g_imsic_va = cfg->imsic_va;
+    g_rv_has_aia = (cfg->has_aia && g_aplic_va != 0ULL);
     g_plic_sctx = cfg->bsp_hw_id * 2U + 1U;
+    g_aplic_hart = cfg->bsp_hw_id;
     for (size_t i = 0U; i < MB_MAX_CPUS; i++) {
         atomic_init(&g_rv_ipi_pending[i], 0U);
     }
-    if (g_plic_va != 0ULL) {
+    if (g_rv_has_aia) {
+        /* Enable S-mode APLIC domain (domaincfg bit 8 = IE; bit 2 = DM when IMSIC present). */
+        uint32_t dcfg = (1U << 8) | ((g_imsic_va != 0ULL) ? (1U << 2) : 0U);
+        mb_mmio_write32(raw_va_ptr(g_aplic_va + 0x0000ULL), dcfg);
+        if (g_imsic_va == 0ULL) {
+            /* Direct-mode IDC[bsp_hw_id]: enable delivery (idclivery=1) and threshold=0. */
+            uint64_t idc = 0x4000ULL + (uint64_t)g_aplic_hart * 0x20ULL;
+            mb_mmio_write32(raw_va_ptr(g_aplic_va + idc + 0x00ULL), 1U);
+            mb_mmio_write32(raw_va_ptr(g_aplic_va + idc + 0x08ULL), 0U);
+        }
+    } else if (g_plic_va != 0ULL) {
         /* Set S-mode context priority threshold to 0 so any priority >= 1 fires. */
         mb_mmio_write32(raw_va_ptr(g_plic_va + 0x200000ULL + (uint64_t)g_plic_sctx * 0x1000ULL),
                         0U);
@@ -871,7 +943,7 @@ void arch_intc_init_bsp(const mb_intc_cfg_t *MB_NONNULL cfg) {
 void arch_intc_init_ap(uint32_t cpu_id) {
     /* Enable S-mode software (SSIE=1<<1), timer (STIE=1<<5), and on BSP external (SEIE=1<<9). */
     uint64_t mask = (1ULL << 1) | (1ULL << 5);
-    if (cpu_id == 0U && g_plic_va != 0ULL) {
+    if (cpu_id == 0U && (g_plic_va != 0ULL || g_rv_has_aia)) {
         mask |= (1ULL << 9);
     }
     /* Sound: enable SSIE, STIE, and SEIE bits in supervisor interrupt-enable CSR (sie). */
@@ -879,7 +951,19 @@ void arch_intc_init_ap(uint32_t cpu_id) {
 }
 
 void arch_intc_enable_irq(uint32_t irq_num) {
-    if (g_plic_va == 0ULL || irq_num == 0U || irq_num >= 1024U) {
+    if (irq_num == 0U || irq_num >= 1024U) {
+        return;
+    }
+    if (g_rv_has_aia && g_aplic_va != 0ULL) {
+        /* Configure APLIC sourcecfg[irq] = Level1 (6), target[irq] -> bsp_hw_id, setienum. */
+        mb_mmio_write32(raw_va_ptr(g_aplic_va + (uint64_t)irq_num * 4ULL), 6U);
+        uint32_t tgt = (g_imsic_va != 0ULL) ? ((g_aplic_hart << 18) | irq_num)
+                                            : ((g_aplic_hart << 18) | 1U);
+        mb_mmio_write32(raw_va_ptr(g_aplic_va + 0x3000ULL + (uint64_t)irq_num * 4ULL), tgt);
+        mb_mmio_write32(raw_va_ptr(g_aplic_va + 0x1edcULL), irq_num); /* setienum */
+        return;
+    }
+    if (g_plic_va == 0ULL) {
         return;
     }
     mb_mmio_write32(raw_va_ptr(g_plic_va + (uint64_t)irq_num * 4ULL), 1U);
@@ -890,7 +974,14 @@ void arch_intc_enable_irq(uint32_t irq_num) {
 }
 
 void arch_intc_disable_irq(uint32_t irq_num) {
-    if (g_plic_va == 0ULL || irq_num == 0U || irq_num >= 1024U) {
+    if (irq_num == 0U || irq_num >= 1024U) {
+        return;
+    }
+    if (g_rv_has_aia && g_aplic_va != 0ULL) {
+        mb_mmio_write32(raw_va_ptr(g_aplic_va + 0x1fdcULL), irq_num); /* clrienum */
+        return;
+    }
+    if (g_plic_va == 0ULL) {
         return;
     }
     uint64_t en_off =
@@ -923,16 +1014,31 @@ uint32_t arch_intc_ack(uint32_t trap_vector) {
         __asm__ volatile("csrci sip, 2" : : : "memory");
         return MB_IRQ_IPI_RESCHED; /* Dispatcher checks arch_ipi_take_pending() for all bits */
     }
-    if (trap_vector == 9U && g_plic_va != 0ULL) {
-        uint32_t claim = mb_mmio_read32(
-            raw_va_ptr(g_plic_va + 0x200004ULL + (uint64_t)g_plic_sctx * 0x1000ULL));
-        return claim != 0U ? claim : MB_IRQ_SPURIOUS;
+    if (trap_vector == 9U) {
+        if (g_rv_has_aia) {
+            if (g_imsic_va != 0ULL) {
+                uint64_t topei = 0ULL;
+                /* Sound: RISC-V AIA IMSIC CSR stopei (0x15c) atomically claims top external IRQ. */
+                __asm__ volatile("csrrw %0, 0x15c, zero" : "=r"(topei) : : "memory");
+                uint32_t id = (uint32_t)(topei >> 16);
+                return id != 0U ? id : MB_IRQ_SPURIOUS;
+            }
+            uint64_t idc = 0x4000ULL + (uint64_t)g_aplic_hart * 0x20ULL;
+            uint32_t claim = mb_mmio_read32(raw_va_ptr(g_aplic_va + idc + 0x1cULL)); /* claimi */
+            uint32_t id = claim >> 16;
+            return id != 0U ? id : MB_IRQ_SPURIOUS;
+        }
+        if (g_plic_va != 0ULL) {
+            uint32_t claim = mb_mmio_read32(
+                raw_va_ptr(g_plic_va + 0x200004ULL + (uint64_t)g_plic_sctx * 0x1000ULL));
+            return claim != 0U ? claim : MB_IRQ_SPURIOUS;
+        }
     }
     return MB_IRQ_SPURIOUS;
 }
 
 void arch_intc_eoi(uint32_t irq_token) {
-    if (g_plic_va != 0ULL && irq_token > 0U && irq_token < 1024U) {
+    if (!g_rv_has_aia && g_plic_va != 0ULL && irq_token > 0U && irq_token < 1024U) {
         mb_mmio_write32(raw_va_ptr(g_plic_va + 0x200004ULL + (uint64_t)g_plic_sctx * 0x1000ULL),
                         irq_token);
     }
@@ -954,15 +1060,27 @@ uint32_t arch_ipi_take_pending(uint32_t cpu_id) {
     return atomic_exchange_explicit(&g_rv_ipi_pending[cpu_id], 0U, memory_order_acq_rel);
 }
 
+static inline void rv_set_timer_cmp(uint64_t target) {
+    if (g_rv_has_sstc) {
+        /* Sound: RISC-V Sstc CSR stimecmp (0x14d) programs S-mode timer directly without SBI. */
+        __asm__ volatile("csrw 0x14d, %0" : : "r"(target) : "memory");
+        return;
+    }
+    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, target, 0UL, 0UL);
+}
+
 void arch_timer_init_bsp(const mb_timer_cfg_t *MB_NONNULL cfg) {
     if (cfg->freq_hz > 0ULL) {
         g_rv_freq = cfg->freq_hz;
+    }
+    if (cfg->has_sstc) {
+        g_rv_has_sstc = true;
     }
     arch_timer_init_ap();
 }
 
 void arch_timer_init_ap(void) {
-    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, UINT64_MAX, 0UL, 0UL);
+    rv_set_timer_cmp(UINT64_MAX);
 }
 
 uint64_t arch_ticks_now(void) {
@@ -978,11 +1096,11 @@ uint64_t arch_ticks_freq(void) {
 
 void arch_timer_arm_oneshot(uint64_t delta_ticks) {
     uint64_t target = (delta_ticks == 0ULL) ? UINT64_MAX : (arch_ticks_now() + delta_ticks);
-    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, target, 0UL, 0UL);
+    rv_set_timer_cmp(target);
 }
 
 void arch_timer_ack(void) {
-    (void)sbi_call(0x54494d45UL /* TIME */, 0UL, UINT64_MAX, 0UL, 0UL);
+    rv_set_timer_cmp(UINT64_MAX);
 }
 
 mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
@@ -1005,13 +1123,18 @@ mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_to
 
 int arch_console_getc_nonblock(void) {
     if (g_console_mmio_va != 0ULL) {
+        if (g_console_model == 6U /* MB_UART_XSCALE_MMIO: 32-bit regs, reg-shift=2 */) {
+            if ((mb_mmio_read32(raw_va_ptr(g_console_mmio_va + 0x14U)) & 1U) == 0U) {
+                return -1;
+            }
+            return (int)(mb_mmio_read32(raw_va_ptr(g_console_mmio_va + 0x00U)) & 0xffU);
+        }
         /* 16550 MMIO LSR (+5) bit 0 = Data Ready */
         if ((mb_mmio_read8(raw_va_ptr(g_console_mmio_va + 5U)) & 1U) == 0U) {
             return -1;
         }
         return (int)mb_mmio_read8(raw_va_ptr(g_console_mmio_va + 0U));
     }
-    (void)g_console_model;
     return -1;
 }
 

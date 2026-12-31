@@ -98,6 +98,7 @@ int cmd_i915test(int argc, char **argv);
 int cmd_jailtest(int argc, char **argv);
 int cmd_sectest(int argc, char **argv);
 int cmd_pftest(int argc, char **argv);
+int cmd_rvmetaltest(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
 int cmd_metalimg(int argc, char **argv);
 

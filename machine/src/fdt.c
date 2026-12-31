@@ -5,6 +5,7 @@
  * reserved-memory walker. Zero raw-boundary lines (docs/lld/machine-graph.md).
  */
 
+#include <lib/dma_safety.h>
 #include <machine/graph.h>
 #include <mb/mem.h>
 
@@ -16,7 +17,7 @@ constexpr uint32_t FDT_NOP = 4U;
 constexpr uint32_t FDT_END = 9U;
 constexpr size_t FDT_MAX_TOTAL_SIZE = 2U * 1024U * 1024U;
 constexpr size_t FDT_MAX_DEPTH = 32U;
-constexpr int PARSE_MAX_DEPTH = 16;
+constexpr int PARSE_MAX_DEPTH = 12;
 
 static uint32_t read_be32(const uint8_t *MB_NONNULL p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
@@ -284,13 +285,16 @@ typedef struct {
 } fdt_range_map_t;
 
 typedef struct {
-    uint32_t addr_cells;
-    uint32_t size_cells;
     uint32_t irq_parent;
+    uint8_t addr_cells;
+    uint8_t size_cells;
+    uint8_t range_count;
     bool is_cpus;
     bool is_chosen;
     bool is_aliases;
-    uint8_t range_count;
+    bool dma_noncoherent;
+    uint64_t dma_max_addr;
+    uint64_t dma_offset;
     fdt_range_map_t ranges[2];
 } fdt_scope_t;
 
@@ -307,12 +311,22 @@ typedef struct {
     uint32_t method_len;
     const uint8_t *MB_NULLABLE devtype_raw;
     uint32_t devtype_len;
+    const uint8_t *MB_NULLABLE isa_raw;
+    uint32_t isa_len;
+    const uint8_t *MB_NULLABLE isa_ext_raw;
+    uint32_t isa_ext_len;
     uint32_t phandle;
     uint32_t irq_parent;
     uint32_t reg_shift;
+    uint32_t cbo_block_size;
+    uint16_t capacity;
     uint64_t freq_hz;
     bool disabled;
     bool is_intc;
+    bool dma_noncoherent_set;
+    bool dma_coherent_set;
+    bool has_resets;
+    bool is_m_mode_aplic;
 } fdt_node_props_t;
 
 static uint64_t translate_addr(const fdt_scope_t *MB_NONNULL scopes, int parent_depth,
@@ -398,9 +412,22 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
             if (n->freq_hz > 0ULL && *cpu_timebase_hz == 0ULL) {
                 *cpu_timebase_hz = n->freq_hz;
             }
+            uint64_t isa_bits = 0ULL;
+            if (n->isa_raw != nullptr && n->isa_len > 0U) {
+                isa_bits |= mb_riscv_parse_isa_str((const char *)n->isa_raw, n->isa_len);
+            }
+            if (n->isa_ext_raw != nullptr && n->isa_ext_len > 0U) {
+                isa_bits |= mb_riscv_parse_ext_list(n->isa_ext_raw, n->isa_ext_len);
+            }
+            if (n->cbo_block_size > 0U && g->cbo_block_size == 0U) {
+                g->cbo_block_size = n->cbo_block_size;
+            }
             (void)mb_graph_add_cpu(g, (mb_cpu_desc_t){
                                           .hw_id = hw_id,
                                           .acpi_uid = (uint32_t)hw_id,
+                                          .capacity = n->capacity,
+                                          .isa_features = isa_bits,
+                                          .cbo_block_size = n->cbo_block_size,
                                           .can_start = true,
                                           .is_boot_cpu = (hw_id == boot_hw_cpu),
                                       });
@@ -410,14 +437,27 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
 
     enum mb_block_kind kind = MB_BLK_UNKNOWN;
     uint8_t sub_model = 0U;
+    uint32_t eff_reg_shift = n->reg_shift;
 
     if (compat_contains(n->compat_raw, n->compat_len, "arm,gic-v3")) {
         kind = MB_BLK_INTC;
         sub_model = MB_INTC_GICV3_DIST;
     } else if (compat_contains(n->compat_raw, n->compat_len, "riscv,plic0") ||
-               compat_contains(n->compat_raw, n->compat_len, "sifive,plic-1.0.0")) {
+               compat_contains(n->compat_raw, n->compat_len, "sifive,plic-1.0.0") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-plic")) {
         kind = MB_BLK_INTC;
         sub_model = MB_INTC_PLIC;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "riscv,aplic") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-aplic")) {
+        if (n->is_m_mode_aplic) {
+            return; /* M-mode APLIC delegates to S-mode APLIC; skip in S-mode kernel */
+        }
+        kind = MB_BLK_INTC;
+        sub_model = MB_INTC_APLIC;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "riscv,imsics") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-imsics")) {
+        kind = MB_BLK_INTC;
+        sub_model = MB_INTC_IMSIC;
     } else if (compat_contains(n->compat_raw, n->compat_len, "riscv,cpu-intc")) {
         kind = MB_BLK_INTC;
         sub_model = MB_INTC_RISCV_INTC;
@@ -431,6 +471,14 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
     } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-uart")) {
         kind = MB_BLK_UART;
         sub_model = MB_UART_DW_APB;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-uart") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-uart") ||
+               compat_contains(n->compat_raw, n->compat_len, "intel,xscale-uart")) {
+        kind = MB_BLK_UART;
+        sub_model = MB_UART_XSCALE_MMIO;
+        if (eff_reg_shift == 0U) {
+            eff_reg_shift = 2U;
+        }
     } else if (compat_contains(n->compat_raw, n->compat_len, "ns16550a") ||
                compat_contains(n->compat_raw, n->compat_len, "ns16550")) {
         kind = MB_BLK_UART;
@@ -438,21 +486,55 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
     } else if (compat_contains(n->compat_raw, n->compat_len, "arm,smmu-v3")) {
         kind = MB_BLK_IOMMU;
         sub_model = MB_IOMMU_MODEL_SMMUV3;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "riscv,iommu") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-iommu")) {
+        kind = MB_BLK_IOMMU;
+        sub_model = MB_IOMMU_MODEL_RISCV;
     } else if (compat_contains(n->compat_raw, n->compat_len, "arm,scmi") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,scmi-shmem")) {
         kind = MB_BLK_PEER;
         sub_model = MB_PEER_SCMI;
     } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-i2c") ||
-               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-i2c")) {
+               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-i2c") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-i2c") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-i2c")) {
         kind = MB_BLK_I2C;
     } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-gpio") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,pl061") ||
-               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-gpio")) {
+               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-gpio") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-gpio") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-gpio")) {
         kind = MB_BLK_GPIO;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-sdhci") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-sdhci")) {
+        kind = MB_BLK_SDHCI;
+        sub_model = 1U; /* SpacemiT SDHCI quirks (preset/timeout) */
     } else if (compat_contains(n->compat_raw, n->compat_len, "generic-sdhci") ||
                compat_contains(n->compat_raw, n->compat_len, "arasan,sdhci") ||
                compat_contains(n->compat_raw, n->compat_len, "cix,sky1-sdhci")) {
         kind = MB_BLK_SDHCI;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-emac")) {
+        kind = MB_BLK_NIC;
+        sub_model = MB_NIC_SPACEMIT_EMAC;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-dwmac") ||
+               compat_contains(n->compat_raw, n->compat_len, "snps,dwmac-5.40a")) {
+        kind = MB_BLK_NIC;
+        sub_model = MB_NIC_SNPS_DWMAC;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-syscon-apmu")) {
+        kind = MB_BLK_CLOCK;
+        sub_model = 1U; /* SpacemiT K1 APMU clock/reset controller */
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-syscon-apmu")) {
+        kind = MB_BLK_CLOCK;
+        sub_model = 2U; /* SpacemiT K3 APMU clock/reset controller */
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-syscon-apbc") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-syscon-apbc") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-syscon-mpmu") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-syscon-mpmu")) {
+        kind = MB_BLK_RESET;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-dwc3") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-dwc3")) {
+        kind = MB_BLK_USB;
+        sub_model = 1U;
     } else if (compat_contains(n->compat_raw, n->compat_len, "arm,psci-1.0") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,psci-0.2") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,psci")) {
@@ -464,7 +546,9 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
     } else if (compat_contains(n->compat_raw, n->compat_len, "arm,mali-valhall-csf") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,mali-tyr")) {
         kind = MB_BLK_GPU;
-    } else if (compat_contains(n->compat_raw, n->compat_len, "pci-host-ecam-generic")) {
+    } else if (compat_contains(n->compat_raw, n->compat_len, "pci-host-ecam-generic") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-pcie") ||
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-pcie")) {
         kind = MB_BLK_PCI_HOST;
     } else if (n->is_intc) {
         kind = MB_BLK_INTC;
@@ -482,6 +566,22 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
     if (n->disabled) {
         blk->state = MB_START_DISABLED;
     }
+    bool parent_nc = (parent >= 0) ? scopes[parent].dma_noncoherent : false;
+    if (n->dma_noncoherent_set) {
+        blk->dma_noncoherent = true;
+    } else if (n->dma_coherent_set) {
+        blk->dma_noncoherent = false;
+    } else {
+        blk->dma_noncoherent = parent_nc;
+    }
+    if (parent >= 0) {
+        blk->dma_max_addr = scopes[parent].dma_max_addr;
+        blk->dma_offset = scopes[parent].dma_offset;
+    }
+    if (kind == MB_BLK_NIC && sub_model == MB_NIC_SPACEMIT_EMAC && blk->dma_max_addr == 0ULL) {
+        blk->dma_max_addr = 0xffffffffULL; /* SpacemiT K1 EMAC is 32-bit DMA */
+    }
+    blk->has_reset_iso = n->has_resets;
 
     /* Decode reg tuples */
     if (n->reg_raw != nullptr && ac <= 2U && sc <= 2U && (ac + sc) > 0U) {
@@ -497,7 +597,7 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
                                          (mb_reg_range_t){
                                              .base = phys,
                                              .size = sz,
-                                             .reg_shift = (uint8_t)n->reg_shift,
+                                             .reg_shift = (uint8_t)eff_reg_shift,
                                              .is_io_port = false,
                                          });
             }
@@ -631,7 +731,7 @@ mb_errno_t mb_graph_from_fdt(mb_span_t dtb, uint64_t boot_hw_cpu, mb_graph_t *MB
     }
 
     /* Pass 2: walk tree, translate ranges, resolve aliases, build blocks/CPUs/edges. */
-    fdt_scope_t scopes[16] = {};
+    fdt_scope_t scopes[PARSE_MAX_DEPTH] = {};
     fdt_node_props_t cur = {};
     bool cur_active = false;
     uint64_t cpu_timebase_hz = 0ULL;
@@ -666,6 +766,9 @@ mb_errno_t mb_graph_from_fdt(mb_span_t dtb, uint64_t boot_hw_cpu, mb_graph_t *MB
             sc->addr_cells = 2U;
             sc->size_cells = 2U;
             sc->irq_parent = (depth > 0) ? scopes[depth - 1].irq_parent : 0U;
+            sc->dma_noncoherent = (depth > 0) ? scopes[depth - 1].dma_noncoherent : false;
+            sc->dma_max_addr = (depth > 0) ? scopes[depth - 1].dma_max_addr : 0ULL;
+            sc->dma_offset = (depth > 0) ? scopes[depth - 1].dma_offset : 0ULL;
             sc->is_cpus = (depth == 1 && strcmp(name, "cpus") == 0);
             sc->is_chosen = (depth == 1 && strcmp(name, "chosen") == 0);
             sc->is_aliases = (depth == 1 && strcmp(name, "aliases") == 0);
@@ -709,9 +812,11 @@ mb_errno_t mb_graph_from_fdt(mb_span_t dtb, uint64_t boot_hw_cpu, mb_graph_t *MB
                 continue;
             }
             if (strcmp(pname, "#address-cells") == 0 && len == 4U) {
-                scopes[d].addr_cells = read_be32(val);
+                uint32_t v = read_be32(val);
+                scopes[d].addr_cells = (v > 255U) ? 255U : (uint8_t)v;
             } else if (strcmp(pname, "#size-cells") == 0 && len == 4U) {
-                scopes[d].size_cells = read_be32(val);
+                uint32_t v = read_be32(val);
+                scopes[d].size_cells = (v > 255U) ? 255U : (uint8_t)v;
             } else if (strcmp(pname, "interrupt-parent") == 0 && len == 4U) {
                 uint32_t ph = read_be32(val);
                 scopes[d].irq_parent = ph;
@@ -735,6 +840,39 @@ mb_errno_t mb_graph_from_fdt(mb_span_t dtb, uint64_t boot_hw_cpu, mb_graph_t *MB
                                 .parent_base = pb,
                                 .size = sz,
                             };
+                        }
+                    }
+                }
+            } else if (strcmp(pname, "dma-noncoherent") == 0) {
+                scopes[d].dma_noncoherent = true;
+                out->bus_dma_noncoherent = true;
+                if (cur_active) {
+                    cur.dma_noncoherent_set = true;
+                }
+            } else if (strcmp(pname, "dma-coherent") == 0) {
+                scopes[d].dma_noncoherent = false;
+                if (cur_active) {
+                    cur.dma_coherent_set = true;
+                }
+            } else if (strcmp(pname, "dma-ranges") == 0 && len > 0U && d > 0) {
+                uint32_t cac = scopes[d].addr_cells;
+                uint32_t pac = scopes[d - 1].addr_cells;
+                uint32_t csc = scopes[d].size_cells;
+                if (cac <= 2U && pac <= 2U && csc <= 2U && (cac + pac + csc) > 0U) {
+                    size_t stride = (size_t)(cac + pac + csc) * 4U;
+                    if (stride <= len) {
+                        uint64_t cb = 0ULL, pb = 0ULL, sz = 0ULL;
+                        if (fdt_read_cells(val, len, cac, &cb) &&
+                            fdt_read_cells(val + (size_t)cac * 4U, len - (size_t)cac * 4U, pac,
+                                           &pb) &&
+                            fdt_read_cells(val + (size_t)(cac + pac) * 4U,
+                                           len - (size_t)(cac + pac) * 4U, csc, &sz) &&
+                            sz > 0ULL) {
+                            uint64_t end_addr = 0ULL;
+                            if (!ckd_add(&end_addr, cb, sz - 1ULL)) {
+                                scopes[d].dma_max_addr = end_addr;
+                                scopes[d].dma_offset = (cb >= pb) ? (cb - pb) : 0ULL;
+                            }
                         }
                     }
                 }
@@ -762,6 +900,22 @@ mb_errno_t mb_graph_from_fdt(mb_span_t dtb, uint64_t boot_hw_cpu, mb_graph_t *MB
                 } else if (strcmp(pname, "device_type") == 0) {
                     cur.devtype_raw = val;
                     cur.devtype_len = len;
+                } else if (strcmp(pname, "riscv,isa") == 0 && len > 0U) {
+                    cur.isa_raw = val;
+                    cur.isa_len = len;
+                } else if (strcmp(pname, "riscv,isa-extensions") == 0 && len > 0U) {
+                    cur.isa_ext_raw = val;
+                    cur.isa_ext_len = len;
+                } else if (strcmp(pname, "riscv,cbom-block-size") == 0 && len == 4U) {
+                    cur.cbo_block_size = read_be32(val);
+                } else if (strcmp(pname, "capacity-dmips-mhz") == 0 && len == 4U) {
+                    uint32_t cap = read_be32(val);
+                    cur.capacity = (cap > 1024U) ? 1024U : (uint16_t)cap;
+                } else if (strcmp(pname, "resets") == 0 && len > 0U) {
+                    cur.has_resets = true;
+                } else if (strcmp(pname, "riscv,delegation") == 0 ||
+                           strcmp(pname, "riscv,children") == 0) {
+                    cur.is_m_mode_aplic = true;
                 } else if ((strcmp(pname, "phandle") == 0 ||
                             strcmp(pname, "linux,phandle") == 0) &&
                            len == 4U) {

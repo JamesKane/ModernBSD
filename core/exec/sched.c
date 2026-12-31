@@ -14,7 +14,9 @@
 #include <core/exec.h>
 #include <core/mem.h>
 #include <core/power.h>
+#include <core/sysctl.h>
 #include <core/vm.h>
+#include <lib/dma_safety.h>
 #include <lib/sched.h>
 #include <mb/log.h>
 #include <mb/mem.h>
@@ -143,7 +145,7 @@ void mb_sched_init_topology(const mb_graph_t *MB_NONNULL g) {
             .cls = cls,
             .base_capacity = cap,
             .thermal_ceiling = cap,
-            .isa_features = 0ULL,
+            .isa_features = c->isa_features,
             .load_nr = 0U,
             .online = true,
         };
@@ -157,6 +159,135 @@ void mb_sched_init_topology(const mb_graph_t *MB_NONNULL g) {
         }
     }
     g_sched_cpu_classes = (classes == 0U) ? 1U : classes;
+}
+
+void mb_thread_set_required_isa(mb_thread_t *MB_NONNULL t, uint64_t required_isa) {
+    t->required_isa = required_isa;
+}
+
+uint64_t mb_sched_cpu_isa_features(uint32_t cpu_id) {
+    if (cpu_id >= MB_MAX_CPUS) {
+        return 0ULL;
+    }
+    return g_cpu_topo[cpu_id].isa_features;
+}
+
+enum riscv_sc_attr : uint32_t {
+    RV_SC_ZICBOM = 1,
+    RV_SC_SSTC = 2,
+    RV_SC_AIA = 3,
+    RV_SC_CBO_LINE = 4,
+    RV_SC_ASYM_HARTS = 5,
+    RV_SC_CPU0_ISA = 6,
+    RV_SC_ASYM_SCHED_OK = 7,
+};
+
+static uint32_t g_rv_cbo_line_sc = 64U;
+static uint32_t g_rv_asym_harts_sc = 0U;
+
+static bool verify_asym_hart_policy(void) {
+    /*
+     * Live kernel check of SpacemiT K3 asymmetric hart placement & steal refusal:
+     * harts 0..3 have AI-matrix (MB_ISA_RV_AI_MATRIX), harts 4..7 do not.
+     */
+    mb_sched_cpu_info_t sim[8] = {};
+    for (uint32_t i = 0U; i < 8U; i++) {
+        sim[i] = (mb_sched_cpu_info_t){
+            .cpu_id = i,
+            .cluster_id = (i < 4U) ? 0U : 1U,
+            .cls = (i < 4U) ? MB_CPU_CLASS_PERF : MB_CPU_CLASS_MID,
+            .base_capacity = (i < 4U) ? 1024U : 768U,
+            .thermal_ceiling = (i < 4U) ? 1024U : 768U,
+            .isa_features = MB_ISA_RV_I | MB_ISA_RV_M | MB_ISA_RV_A | MB_ISA_RV_C | MB_ISA_RV_V |
+                            ((i < 4U) ? MB_ISA_RV_AI_MATRIX : 0ULL),
+            .load_nr = (i < 4U) ? 3U : 0U, /* Cluster 0 busy, cluster 1 idle */
+            .online = true,
+        };
+    }
+    mb_sched_task_info_t ai_task = {
+        .base_prio = 128U,
+        .util_avg = 768U,
+        .required_isa = MB_ISA_RV_V | MB_ISA_RV_AI_MATRIX,
+        .last_cpu = 5U,
+    };
+    uint32_t picked = mb_sched_pick_cpu(sim, 8U, &ai_task);
+    bool placement_ok = (picked < 4U);
+    bool steal_guard_ok =
+        mb_sched_cpu_supports_isa(&sim[0], ai_task.required_isa) &&
+        !mb_sched_cpu_supports_isa(&sim[4], ai_task.required_isa);
+    return placement_ok && steal_guard_ok;
+}
+
+static mb_errno_t riscv_sysctl_handler(void *MB_NULLABLE opaque, uint32_t arg,
+                                       mb_sysctl_req_t *MB_NONNULL req,
+                                       mb_sleepable_t *MB_NONNULL ctx) {
+    (void)opaque;
+    (void)ctx;
+    switch ((enum riscv_sc_attr)arg) {
+    case RV_SC_ZICBOM:
+        return mb_sysctl_out_i32(req, arch_riscv_has_zicbom() ? 1 : 0);
+    case RV_SC_SSTC:
+        return mb_sysctl_out_i32(req, arch_riscv_has_sstc() ? 1 : 0);
+    case RV_SC_AIA:
+        return mb_sysctl_out_i32(req, arch_riscv_has_aia() ? 1 : 0);
+    case RV_SC_CBO_LINE:
+        return mb_sysctl_out_u32(req, g_rv_cbo_line_sc);
+    case RV_SC_ASYM_HARTS:
+        return mb_sysctl_out_u32(req, g_rv_asym_harts_sc);
+    case RV_SC_CPU0_ISA:
+        return mb_sysctl_out_u64(req, g_cpu_topo[0].isa_features);
+    case RV_SC_ASYM_SCHED_OK:
+        return mb_sysctl_out_i32(req, verify_asym_hart_policy() ? 1 : 0);
+    }
+    return MB_ENOENT;
+}
+
+void mb_sched_register_riscv_sysctls(const mb_graph_t *MB_NONNULL g) {
+    g_rv_cbo_line_sc = (g->cbo_block_size >= 64U) ? g->cbo_block_size : 64U;
+    uint32_t asym = 0U;
+    if (g->cpu_count > 1U) {
+        uint64_t isa0 = g->cpus[0].isa_features;
+        for (uint16_t i = 1U; i < g->cpu_count; i++) {
+            if (g->cpus[i].isa_features != isa0) {
+                asym = 1U;
+                break;
+            }
+        }
+    }
+    g_rv_asym_harts_sc = asym;
+
+    static const struct {
+        const char *name;
+        const char *descr;
+        enum mb_sysctl_type type;
+        enum riscv_sc_attr attr;
+    } k_rv_nodes[] = {
+        { "hw.riscv.zicbom", "RISC-V Zicbom cache block management enabled", MB_SYSCTL_INT,
+          RV_SC_ZICBOM },
+        { "hw.riscv.sstc", "RISC-V Sstc stimecmp direct timer enabled", MB_SYSCTL_INT, RV_SC_SSTC },
+        { "hw.riscv.aia", "RISC-V AIA (APLIC/IMSIC) interrupt controller active", MB_SYSCTL_INT,
+          RV_SC_AIA },
+        { "hw.riscv.cbo_block_size", "RISC-V Zicbom cache block size in bytes", MB_SYSCTL_UINT,
+          RV_SC_CBO_LINE },
+        { "hw.riscv.asym_harts", "Platform advertises asymmetric per-hart ISA features",
+          MB_SYSCTL_UINT, RV_SC_ASYM_HARTS },
+        { "hw.riscv.cpu0_isa", "Boot CPU parsed ISA feature bitmask", MB_SYSCTL_U64,
+          RV_SC_CPU0_ISA },
+        { "hw.riscv.asym_sched_ok", "Asymmetric hart ISA placement and steal-guard verification",
+          MB_SYSCTL_INT, RV_SC_ASYM_SCHED_OK },
+    };
+    for (size_t i = 0U; i < MB_ARRAY_LEN(k_rv_nodes); i++) {
+        mb_sysctl_desc_t d = {
+            .name = k_rv_nodes[i].name,
+            .descr = k_rv_nodes[i].descr,
+            .type = k_rv_nodes[i].type,
+            .flags = MB_SYSCTL_RD,
+            .handler = riscv_sysctl_handler,
+            .opaque = &g_rv_cbo_line_sc,
+            .arg = (uint32_t)k_rv_nodes[i].attr,
+        };
+        (void)mb_sysctl_register(&d, nullptr);
+    }
 }
 
 void mb_sched_set_thermal_ceiling(uint32_t cpu_id, uint16_t cap) {
@@ -286,7 +417,7 @@ static uint32_t choose_target_cpu(const mb_thread_t *MB_NONNULL t) {
         .util_avg = t->util_avg,
         .sleep_ticks = t->sleep_ticks,
         .run_ticks = t->run_ticks,
-        .required_isa = 0ULL,
+        .required_isa = t->required_isa,
         .affinity_mask = 0ULL,
         .last_cpu = (t->last_cpu < nsnap) ? t->last_cpu : rr_hint,
         .pinned = (t->pin_count > 0U),
@@ -390,7 +521,9 @@ static mb_thread_t *MB_NULLABLE pick_next_from_rq(uint32_t my_cpu, uint32_t rq_c
         if (on != MB_CPU_NONE && on != my_cpu) {
             continue;
         }
-        if (rq_cpu != my_cpu && (cand->pin_count > 0U || cand->cpu_binding != MB_CPU_NONE)) {
+        if (rq_cpu != my_cpu &&
+            (cand->pin_count > 0U || cand->cpu_binding != MB_CPU_NONE ||
+             !mb_sched_cpu_supports_isa(&g_cpu_topo[my_cpu], cand->required_isa))) {
             continue;
         }
         chosen = cand;

@@ -16,6 +16,7 @@
 #include <arch/trap.h>
 #include <contract/syscall.h>
 #include <core/debug.h>
+#include <core/dma.h>
 #include <core/exec.h>
 #include <core/iommu.h>
 #include <core/kld.h>
@@ -597,6 +598,8 @@ static void usb_kbd_to_console(uint8_t ch) {
 static void init_pci_and_geom(void) {
     mb_power_init(&g_machine_graph);
     mb_iommu_init(&g_machine_graph);
+    mb_dma_init(&g_machine_graph);
+    mb_sched_register_riscv_sysctls(&g_machine_graph);
     mb_geom_init();
     mb_usb_set_kbd_callback(usb_kbd_to_console);
     mb_platform_bus_init(&g_machine_graph);

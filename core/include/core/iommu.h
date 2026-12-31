@@ -18,6 +18,7 @@ enum mb_iommu_backend : uint8_t {
     MB_IOMMU_BACKEND_VTD = 1,
     MB_IOMMU_BACKEND_AMDVI = 2,
     MB_IOMMU_BACKEND_SMMUV3 = 3,
+    MB_IOMMU_BACKEND_RISCV = 4,
 };
 
 typedef struct {

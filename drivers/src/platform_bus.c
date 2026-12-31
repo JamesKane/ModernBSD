@@ -11,6 +11,7 @@
 #include <core/power.h>
 #include <drivers/platform.h>
 #include <drivers/sdhci.h>
+#include <drivers/spacemit.h>
 #include <lib/power.h>
 #include <mb/log.h>
 #include <mb/mem.h>
@@ -345,6 +346,18 @@ void mb_platform_bus_init(const mb_graph_t *MB_NONNULL g) {
     }
     mb_lease_mark_live(g_plat_lease);
 
+    /* Pass 1: attach SoC clock/reset controllers (SpacemiT K1/K3 APMU) before peripherals. */
+    for (uint16_t i = 0U; i < g->block_count; i++) {
+        const mb_block_t *b = &g->blocks[i];
+        if (b->state != MB_START_OK) {
+            continue;
+        }
+        if (b->kind == MB_BLK_CLOCK && (b->sub_model == 1U || b->sub_model == 2U)) {
+            (void)mb_spacemit_apmu_attach(g, b, g_plat_lease);
+        }
+    }
+
+    uint8_t sdh_idx = 0U;
     for (uint16_t i = 0U; i < g->block_count; i++) {
         const mb_block_t *b = &g->blocks[i];
         if (b->state != MB_START_OK) {
@@ -373,8 +386,17 @@ void mb_platform_bus_init(const mb_graph_t *MB_NONNULL g) {
                 g_gpio_count++;
             }
         } else if (b->kind == MB_BLK_SDHCI && r0 != nullptr) {
-            (void)mb_sdhci_attach_mmio((mb_paddr_t){ r0->base },
-                                       r0->size < 4096ULL ? 4096U : (size_t)r0->size, g_plat_lease);
+            uint32_t quirks = 0U;
+            if (b->sub_model == 1U) {
+                (void)mb_spacemit_apmu_enable_sdh(sdh_idx);
+                quirks = MB_SDHCI_QUIRK_BROKEN_PRESET | MB_SDHCI_QUIRK_BROKEN_TIMEOUT;
+            }
+            sdh_idx++;
+            (void)mb_sdhci_attach_mmio_quirks((mb_paddr_t){ r0->base },
+                                              r0->size < 4096ULL ? 4096U : (size_t)r0->size,
+                                              g_plat_lease, quirks);
+        } else if (b->kind == MB_BLK_NIC && r0 != nullptr) {
+            (void)mb_spacemit_nic_attach(g, b, g_plat_lease);
         } else if (b->kind == MB_BLK_PEER && b->sub_model == MB_PEER_SCMI && r0 != nullptr &&
                    !g_scmi.active) {
             mb_spin_init_rank(&g_scmi.lock, MB_RANK_PLATFORM);

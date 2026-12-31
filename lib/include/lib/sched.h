@@ -57,6 +57,10 @@ uint16_t mb_sched_update_util(uint16_t prev_util, bool was_running);
 uint32_t mb_sched_pick_cpu(const mb_sched_cpu_info_t *MB_NONNULL cpus, size_t ncpus,
                            const mb_sched_task_info_t *MB_NONNULL task);
 
+/* True iff a task requiring task_required_isa may execute or be stolen onto cpu. */
+bool mb_sched_cpu_supports_isa(const mb_sched_cpu_info_t *MB_NONNULL cpu,
+                               uint64_t task_required_isa);
+
 /* Select best donor CPU for an idle thief CPU to steal work from, or MB_CPU_NONE. */
 uint32_t mb_sched_pick_steal_donor(const mb_sched_cpu_info_t *MB_NONNULL cpus, size_t ncpus,
                                    uint32_t thief_cpu);

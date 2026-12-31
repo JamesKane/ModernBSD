@@ -2872,6 +2872,8 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
                 bname = "amd-vi";
             } else if (is.backend == MB_IOMMU_BACKEND_SMMUV3) {
                 bname = "arm-smmuv3";
+            } else if (is.backend == MB_IOMMU_BACKEND_RISCV) {
+                bname = "riscv-iommu";
             }
             return sysctl_out_str(oldp, oldlenp, bname);
         }

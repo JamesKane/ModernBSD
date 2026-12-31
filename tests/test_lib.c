@@ -14,6 +14,7 @@
 #include <lib/i915.h>
 #include <lib/jail.h>
 #include <lib/pf.h>
+#include <lib/dma_safety.h>
 #include <lib/security.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
@@ -2701,6 +2702,121 @@ static void test_pf_viface(void) {
           "lagg loadbalance deterministic per-flow hash");
 }
 
+static void test_dma_safety_and_riscv(void) {
+    /* 1. Policy resolution: IOMMU vs bounce+reset vs untrusted */
+    mb_dma_policy_t p_iommu = mb_dma_resolve_policy(true, true, true, 0ULL, UINT64_MAX, 64U);
+    check(p_iommu.iso_mode == MB_DMA_ISO_IOMMU && !p_iommu.force_bounce, "IOMMU policy");
+    check(mb_dma_plan_sync(&p_iommu, MB_DMA_DIR_TO_DEV, true) == MB_CACHE_OP_NONE,
+          "coherent sync is NONE");
+
+    mb_dma_policy_t p_k1 = mb_dma_resolve_policy(false, false, true, 0ULL, 0xffffffffULL, 64U);
+    check(p_k1.iso_mode == MB_DMA_ISO_BOUNCE_RESET && p_k1.force_bounce &&
+              p_k1.cache_line_bytes == 64U,
+          "K1 non-IOMMU non-coherent policy");
+    check(mb_dma_plan_sync(&p_k1, MB_DMA_DIR_TO_DEV, true) == MB_CACHE_OP_CLEAN,
+          "TO_DEV pre-DMA clean");
+    check(mb_dma_plan_sync(&p_k1, MB_DMA_DIR_TO_DEV, false) == MB_CACHE_OP_NONE,
+          "TO_DEV post-DMA none");
+    check(mb_dma_plan_sync(&p_k1, MB_DMA_DIR_FROM_DEV, true) == MB_CACHE_OP_CLEAN_INVALIDATE,
+          "FROM_DEV pre-DMA clean+inval");
+    check(mb_dma_plan_sync(&p_k1, MB_DMA_DIR_FROM_DEV, false) == MB_CACHE_OP_INVALIDATE,
+          "FROM_DEV post-DMA inval");
+    check(mb_dma_plan_sync(&p_k1, MB_DMA_DIR_BIDIR, true) == MB_CACHE_OP_CLEAN_INVALIDATE &&
+              mb_dma_plan_sync(&p_k1, MB_DMA_DIR_BIDIR, false) == MB_CACHE_OP_INVALIDATE,
+          "BIDIR pre/post sync");
+
+    mb_dma_policy_t p_untrusted = mb_dma_resolve_policy(false, false, false, 0ULL, 0xffffffffULL, 32U);
+    check(p_untrusted.iso_mode == MB_DMA_ISO_UNTRUSTED && p_untrusted.cache_line_bytes == 64U,
+          "untrusted policy + min 64B line clamp");
+
+    /* 2. Alignment & 32-bit/40-bit bus reachability */
+    check(mb_dma_align_bounce_size(1U, 64U) == 64U && mb_dma_align_bounce_size(65U, 64U) == 128U &&
+              mb_dma_align_bounce_size(0U, 64U) == 0U &&
+              mb_dma_align_bounce_size(SIZE_MAX, 64U) == 0U,
+          "bounce cache-line alignment + overflow check");
+    check(mb_dma_range_reachable(0x80000000ULL, 0ULL, 4096U, 0xffffffffULL), "32-bit reachable");
+    check(!mb_dma_range_reachable(0x100000000ULL, 0ULL, 4096U, 0xffffffffULL),
+          "4 GiB+ unreachable by 32-bit K1 DMA");
+    check(mb_dma_range_reachable(0x100000000ULL, 0ULL, 4096U, 0xffffffffffULL),
+          "4 GiB+ reachable by 40-bit K3 DMA");
+    check(mb_dma_max_phys_addr(0x10000000ULL, 0xffffffffULL) == 0xefffffffULL,
+          "max_phys_addr with bus_offset");
+
+    /* 3. Quarantine ceiling enforcement (blocks non-IOMMU, never blocks IOMMU) */
+    mb_dma_quarantine_state_t qs = {};
+    mb_dma_quarantine_init(&qs, 4ULL);
+    check(mb_dma_quarantine_can_alloc(&qs, &p_k1, 2ULL), "under ceiling allowed");
+    mb_dma_quarantine_record(&qs, 4ULL);
+    check(qs.ceiling_tripped && qs.quarantine_events == 1ULL, "ceiling tripped");
+    check(!mb_dma_quarantine_can_alloc(&qs, &p_k1, 1ULL) && qs.rejected_allocs == 1ULL,
+          "non-IOMMU rejected past ceiling");
+    check(mb_dma_quarantine_can_alloc(&qs, &p_iommu, 16ULL),
+          "IOMMU device unaffected by non-IOMMU quarantine ceiling");
+
+    /* 4. RISC-V ISA string & FDT extension-list parsers */
+    static const char k1_isa[] = "rv64imafdcbv_zicbom_zicond_sstc_svpbmt_svinval_svnapot";
+    uint64_t b1 = mb_riscv_parse_isa_str(k1_isa, sizeof(k1_isa) - 1U);
+    check((b1 & (MB_ISA_RV_I | MB_ISA_RV_M | MB_ISA_RV_A | MB_ISA_RV_F | MB_ISA_RV_D |
+                 MB_ISA_RV_C | MB_ISA_RV_B | MB_ISA_RV_V | MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC |
+                 MB_ISA_RV_SVPBMT | MB_ISA_RV_SVINVAL | MB_ISA_RV_SVNAPOT | MB_ISA_RV_ZICOND)) ==
+              b1 &&
+              (b1 & MB_ISA_RV_ZICBOM) != 0ULL && (b1 & MB_ISA_RV_SSTC) != 0ULL &&
+              (b1 & MB_ISA_RV_V) != 0ULL,
+          "K1 ISA string parse");
+
+    static const uint8_t k3_exts[] = "i\0m\0a\0f\0d\0c\0v\0h\0zba\0zicbom\0sstc\0xsmt";
+    uint64_t b3 = mb_riscv_parse_ext_list(k3_exts, sizeof(k3_exts));
+    check((b3 & (MB_ISA_RV_V | MB_ISA_RV_H | MB_ISA_RV_B | MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC |
+                 MB_ISA_RV_AI_MATRIX)) ==
+              (MB_ISA_RV_V | MB_ISA_RV_H | MB_ISA_RV_B | MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC |
+               MB_ISA_RV_AI_MATRIX),
+          "K3 FDT extension list parse");
+
+    /* 5. Asymmetric K3 hart scheduler placement & steal ISA guard */
+    mb_sched_cpu_info_t harts[4] = {
+        { .cpu_id = 0U, .cls = MB_CPU_CLASS_PERF, .base_capacity = 1024U, .thermal_ceiling = 1024U,
+          .isa_features = MB_ISA_RV_V | MB_ISA_RV_AI_MATRIX, .load_nr = 3U, .online = true },
+        { .cpu_id = 1U, .cls = MB_CPU_CLASS_PERF, .base_capacity = 1024U, .thermal_ceiling = 1024U,
+          .isa_features = MB_ISA_RV_V | MB_ISA_RV_AI_MATRIX, .load_nr = 2U, .online = true },
+        { .cpu_id = 2U, .cls = MB_CPU_CLASS_MID, .base_capacity = 768U, .thermal_ceiling = 768U,
+          .isa_features = MB_ISA_RV_V, .load_nr = 0U, .online = true },
+        { .cpu_id = 3U, .cls = MB_CPU_CLASS_MID, .base_capacity = 768U, .thermal_ceiling = 768U,
+          .isa_features = MB_ISA_RV_V, .load_nr = 0U, .online = true },
+    };
+    mb_sched_task_info_t ai_t = {
+        .base_prio = 128U,
+        .util_avg = 700U,
+        .required_isa = MB_ISA_RV_V | MB_ISA_RV_AI_MATRIX,
+        .last_cpu = 2U,
+    };
+    uint32_t picked = mb_sched_pick_cpu(harts, 4U, &ai_t);
+    check(picked == 1U, "AI task must land on AI-capable hart even when non-AI harts are idle");
+    check(mb_sched_cpu_supports_isa(&harts[0], ai_t.required_isa) &&
+              !mb_sched_cpu_supports_isa(&harts[2], ai_t.required_isa),
+          "asymmetric hart ISA support guard");
+
+    /* 6. SpacemiT APMU, EMAC 32-bit, DWMAC 64-bit, and APLIC register encoders */
+    uint32_t clk = mb_spacemit_apmu_clk_word(0U, 2U, 8U, 3U, 1U, 5U, 3U, 4U, true, 1U, true);
+    check((clk & (1U << 4)) != 0U && (clk & (1U << 1)) != 0U && ((clk >> 8) & 7U) == 2U,
+          "APMU clk/reset encode");
+
+    mb_spacemit_emac_desc_t ed = {};
+    check(mb_is_err(mb_spacemit_emac_desc_encode(0x100000000ULL, 1500U, true, true, false, &ed)),
+          "K1 EMAC must reject >32-bit DMA address");
+    check(mb_is_ok(mb_spacemit_emac_desc_encode(0x80001000ULL, 1500U, true, true, true, &ed)) &&
+              mb_spacemit_emac_desc_hw_owned(&ed) && ed.buf1_addr == 0x80001000U,
+          "K1 EMAC 32-bit descriptor encode");
+
+    mb_dwmac_desc_t dd = {};
+    check(mb_is_ok(mb_dwmac_desc_encode(0x180001000ULL, 1514U, true, true, &dd)) &&
+              mb_dwmac_desc_hw_owned(&dd) && dd.des1 == 1U && dd.des0 == 0x80001000U,
+          "K3 DWMAC 64-bit descriptor encode");
+
+    check(mb_aplic_sourcecfg_word(MB_APLIC_SM_LEVEL_HIGH, false, 0U) == 6U &&
+              mb_aplic_sourcecfg_word(MB_APLIC_SM_INACTIVE, true, 3U) == ((1U << 10) | 3U),
+          "APLIC sourcecfg encode");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -2726,6 +2842,7 @@ int main(void) {
     test_jail();
     test_security();
     test_pf_viface();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface passed\n");
+    test_dma_safety_and_riscv();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv passed\n");
     return 0;
 }

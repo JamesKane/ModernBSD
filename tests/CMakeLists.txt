@@ -73,6 +73,7 @@ add_executable(test_machine
   "${PROJECT_SOURCE_DIR}/machine/src/corrections.c"
   "${PROJECT_SOURCE_DIR}/machine/src/resolve.c"
   "${PROJECT_SOURCE_DIR}/lib/src/aml.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/dma_safety.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
 target_include_directories(test_machine PRIVATE
@@ -133,6 +134,8 @@ add_executable(test_models
   "${PROJECT_SOURCE_DIR}/lib/src/jail.c"
   "${PROJECT_SOURCE_DIR}/lib/src/security.c"
   "${PROJECT_SOURCE_DIR}/lib/src/pf.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/dma_safety.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/sched.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
@@ -180,6 +183,7 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/jail.c"
   "${PROJECT_SOURCE_DIR}/lib/src/security.c"
   "${PROJECT_SOURCE_DIR}/lib/src/pf.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/dma_safety.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE

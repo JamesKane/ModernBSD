@@ -154,6 +154,8 @@ static uint8_t block_tier(enum mb_block_kind kind) {
     case MB_BLK_RESET:
     case MB_BLK_POWER:
     case MB_BLK_GPU:
+    case MB_BLK_NIC:
+    case MB_BLK_USB:
         return 7U;
     case MB_BLK_UNKNOWN:
         return 8U;

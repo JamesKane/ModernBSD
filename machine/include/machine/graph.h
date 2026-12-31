@@ -41,6 +41,8 @@ enum mb_block_kind : uint8_t {
     MB_BLK_GPU,
     MB_BLK_RESET,
     MB_BLK_POWER,
+    MB_BLK_NIC,
+    MB_BLK_USB,
 };
 
 enum mb_iommu_model : uint8_t {
@@ -48,6 +50,7 @@ enum mb_iommu_model : uint8_t {
     MB_IOMMU_MODEL_VTD = 1,
     MB_IOMMU_MODEL_AMDVI = 2,
     MB_IOMMU_MODEL_SMMUV3 = 3,
+    MB_IOMMU_MODEL_RISCV = 4,
 };
 
 enum mb_intc_model : uint8_t {
@@ -59,6 +62,8 @@ enum mb_intc_model : uint8_t {
     MB_INTC_GICV3_ITS,
     MB_INTC_PLIC,
     MB_INTC_RISCV_INTC,
+    MB_INTC_APLIC,
+    MB_INTC_IMSIC,
 };
 
 enum mb_uart_model : uint8_t {
@@ -68,6 +73,13 @@ enum mb_uart_model : uint8_t {
     MB_UART_PL011,
     MB_UART_SBI,
     MB_UART_DW_APB,
+    MB_UART_XSCALE_MMIO,
+};
+
+enum mb_nic_model : uint8_t {
+    MB_NIC_NONE = 0,
+    MB_NIC_SPACEMIT_EMAC = 1,
+    MB_NIC_SNPS_DWMAC = 2,
 };
 
 enum mb_timer_model : uint8_t {
@@ -136,6 +148,8 @@ typedef struct {
     uint32_t acpi_uid;
     uint16_t cluster_id;
     uint16_t capacity; /* 0 = default 1024; 1..1024 normalized compute capacity */
+    uint64_t isa_features;
+    uint32_t cbo_block_size;
     bool can_start;
     bool is_boot_cpu;
 } mb_cpu_desc_t;
@@ -158,8 +172,12 @@ typedef struct {
     uint16_t edge_count;
     uint32_t gsi_base;
     uint64_t freq_hz;
+    uint64_t dma_max_addr; /* 0 = full 64-bit reach */
+    uint64_t dma_offset;
     uint32_t irq_nums[4];
     uint8_t irq_count;
+    bool dma_noncoherent;
+    bool has_reset_iso;
     char name[32];
     char compat[48];
 } mb_block_t;
@@ -168,6 +186,8 @@ typedef struct {
     char machine_id[64];
     bool from_acpi;
     bool has_legacy_8259;
+    bool bus_dma_noncoherent;
+    uint32_t cbo_block_size;
     uint64_t boot_hw_cpu_id;
     uint16_t block_count;
     uint16_t edge_count;

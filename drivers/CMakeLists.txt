@@ -15,6 +15,7 @@ mb_c_module(drivers
     src/xhci.c
     src/sdhci.c
     src/platform_bus.c
+    src/spacemit.c
     src/accel_core.c
     src/fwfb.c
     src/virtio_gpu.c

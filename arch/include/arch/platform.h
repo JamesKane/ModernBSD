@@ -35,15 +35,19 @@ typedef struct {
     uint64_t gic_its_mem_va; /* 256 KiB (order 6) physically contiguous zeroed RAM for ITS/LPIs */
     uint64_t gic_its_mem_pa;
     uint64_t plic_va;
+    uint64_t aplic_va;
+    uint64_t imsic_va;
     uint32_t bsp_hw_id;
     uint32_t timer_irq;
     bool has_legacy_8259;
+    bool has_aia;
 } mb_intc_cfg_t;
 
 typedef struct {
     uint64_t hpet_va;
     uint32_t pm_timer_port;
     uint64_t freq_hz;
+    bool has_sstc;
 } mb_timer_cfg_t;
 
 typedef void (*mb_ap_entry_fn_t)(uint32_t cpu_id);
@@ -85,5 +89,9 @@ void arch_fence_after_seq_cst(void);
 void arch_console_set_mmio(uint64_t va, uint8_t uart_model);
 int arch_console_getc_nonblock(void);
 int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
+void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes);
+bool arch_riscv_has_zicbom(void);
+bool arch_riscv_has_sstc(void);
+bool arch_riscv_has_aia(void);
 
 #endif /* MB_ARCH_PLATFORM_H */

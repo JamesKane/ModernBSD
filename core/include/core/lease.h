@@ -29,6 +29,7 @@ typedef struct {
 } mb_lease_ops_t;
 
 typedef void (*mb_bus_isolate_fn_t)(void *MB_NULLABLE bus_ctx);
+typedef bool (*mb_bus_isolate_check_fn_t)(void *MB_NULLABLE bus_ctx);
 typedef void (*mb_dma_settle_fn_t)(void *MB_NULLABLE dma_ctx, bool isolated);
 typedef void (*mb_pub_revoke_fn_t)(void *MB_NULLABLE pub_ctx);
 
@@ -88,6 +89,7 @@ struct mb_lease {
     mb_lease_t *MB_NULLABLE parent;
 
     mb_bus_isolate_fn_t MB_NULLABLE bus_isolate_fn;
+    mb_bus_isolate_check_fn_t MB_NULLABLE bus_isolate_check_fn;
     void *MB_NULLABLE bus_isolate_ctx;
 
     mb_reg_grant_t regs[MB_LEASE_MAX_REGS] MB_GUARDED_BY(lock);
@@ -105,6 +107,9 @@ struct mb_lease {
 void mb_lease_set_state(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_state);
 void mb_lease_set_bus_isolate(mb_lease_t *MB_NONNULL lease, mb_bus_isolate_fn_t MB_NONNULL fn,
                               void *MB_NULLABLE ctx);
+void mb_lease_set_bus_isolate_checked(mb_lease_t *MB_NONNULL lease,
+                                      mb_bus_isolate_check_fn_t MB_NONNULL fn,
+                                      void *MB_NULLABLE ctx);
 void mb_lease_mark_live(mb_lease_t *MB_NONNULL lease);
 void mb_lease_end(mb_lease_t *MB_NONNULL lease, enum mb_end_cause cause);
 enum mb_lease_state mb_lease_get_state(const mb_lease_t *MB_NONNULL lease);

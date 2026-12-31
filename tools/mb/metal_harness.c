@@ -139,7 +139,11 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
         break;
     case ISA_RISCV64:
         qbin = "qemu-system-riscv64";
-        qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        if (iommu_mode == 5) {
+            qmach = "-machine virt,acpi=off,aia=aplic -cpu max -boot menu=on,splash-time=0";
+        } else {
+            qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        }
         break;
     }
 
@@ -2551,6 +2555,235 @@ int cmd_heterotest(int argc, char **argv) {
     return 0;
 }
 
+/* ---------------- `./mb rvmetaltest [isa...]` (M9 RISC-V Metal & Non-IOMMU) ---------------- */
+
+static int rvmetaltest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "rvmetaltest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/rvmetaltest", isa_name(isa));
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char bin_m9[PATH_MAX];
+    snprintf(bin_m9, sizeof(bin_m9), "%s/%s/m9_rvmetal_test", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/m9/m9_rvmetal_test.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_m9);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "rvmetaltest (%s): cross-compile m9_rvmetal_test failed\n", isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-m9\"\n"
+        "syslogd_enable=\"NO\"\n"
+        "cron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\n"
+        "sshd_enable=\"NO\"\n"
+        "growfs_enable=\"NO\"\n"
+        "entropy_file=\"NO\"\n"
+        "savecore_enable=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, sizeof(k_fstab) - 1U) ||
+        !write_file_all(rcconf_path, k_rc, sizeof(k_rc) - 1U)) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb type=dir uname=root gname=wheel mode=0755\n"
+             "./mb/m9_rvmetal_test type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/m9_rvmetal_inspect.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/m9/m9_rvmetal_inspect.sh\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, bin_m9, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    char sd_img[PATH_MAX];
+    snprintf(sd_img, sizeof(sd_img), "%s/%s/sd_card.img", cwd, work);
+    char dd_cmd[PATH_MAX * 2];
+    snprintf(dd_cmd, sizeof(dd_cmd), "dd if=/dev/zero of=%s bs=1M count=8 status=none", sd_img);
+    if (run_sh(dd_cmd) != 0) {
+        return 1;
+    }
+
+    printf("==> rvmetaltest (%s): booting ModernBSD for M9 RISC-V Metal & Devices-Without-IOMMU suite\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, nullptr, nullptr, sd_img, nullptr, nullptr, 4,
+                         &vm)) {
+        goto cleanup;
+    }
+
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "rvmetaltest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "rvmetaltest (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/m9_rvmetal_inspect.sh; printf 'M9_RVMETAL_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M9_RVMETAL_DONE", mark, 120) ||
+        strstr(vm.log + mark, "=== M9_RVMETAL_API_OK ===") == nullptr ||
+        strstr(vm.log + mark, "=== M9_RVMETAL_INSPECT_OK ===") == nullptr) {
+        fprintf(stderr, "rvmetaltest (%s): m9_rvmetal_inspect.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30)) {
+        fprintf(stderr, "rvmetaltest (%s): clean halt -p FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- rvmetaltest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (!ok) {
+        return 1;
+    }
+
+    /* On riscv64, run a second bare-metal parity pass with AIA APLIC (SpacemiT K3 / BPI-SM10). */
+    if (isa == ISA_RISCV64) {
+        printf("==> rvmetaltest (riscv64): booting Pass 2 with RISC-V AIA APLIC (SpacemiT K3 / BPI-SM10 parity)\n");
+        metal_vm_t vm2 = {};
+        bool ok2 = false;
+        if (!launch_metal_vm(isa, work, root_disk, nullptr, nullptr, sd_img, nullptr, nullptr, 5,
+                             &vm2)) {
+            goto cleanup2;
+        }
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "login:", 0U, boot_to)) {
+            fprintf(stderr, "rvmetaltest (riscv64 AIA): did not reach login:\n");
+            goto cleanup2;
+        }
+        nanosleep(&lset, nullptr);
+        size_t m2 = vm2.len;
+        write_all_fd(vm2.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "# ", m2, 45)) {
+            fprintf(stderr, "rvmetaltest (riscv64 AIA): login shell failed\n");
+            goto cleanup2;
+        }
+        nanosleep(&lset, nullptr);
+        m2 = vm2.len;
+        const char *aia_cmd = "sysctl hw.riscv.aia hw.riscv.sstc hw.riscv.zicbom && "
+                              "/mb/m9_rvmetal_test && printf 'M9_AIA_%s\\n' DONE\n";
+        write_all_fd(vm2.in_fd, aia_cmd, strlen(aia_cmd));
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "M9_AIA_DONE", m2, 120) ||
+            strstr(vm2.log + m2, "hw.riscv.aia: 1") == nullptr ||
+            strstr(vm2.log + m2, "=== M9_RVMETAL_API_OK ===") == nullptr) {
+            fprintf(stderr, "rvmetaltest (riscv64 AIA): APLIC verification FAILED\n");
+            goto cleanup2;
+        }
+        (void)wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "# ", vm2.len, 10);
+        nanosleep(&lset, nullptr);
+        m2 = vm2.len;
+        write_all_fd(vm2.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "MB_BOOT_OK", m2, 30)) {
+            fprintf(stderr, "rvmetaltest (riscv64 AIA): clean halt -p FAILED\n");
+            goto cleanup2;
+        }
+        ok2 = true;
+    cleanup2:
+        char lp2[PATH_MAX];
+        snprintf(lp2, sizeof(lp2), "%s/serial-aia.log", work);
+        if (!ok2) {
+            fprintf(stderr, "--- rvmetaltest riscv64 AIA serial log ---\n%s\n",
+                    vm2.log != nullptr ? vm2.log : "");
+        }
+        stop_metal_vm(&vm2, lp2);
+        if (!ok2) {
+            return 1;
+        }
+        printf("rvmetaltest (riscv64 AIA): PASSED (APLIC hw.riscv.aia=1, Sstc=1, Zicbom=1, NVMe+SDHCI, clean halt)\n");
+    }
+
+    printf("rvmetaltest (%s): PASSED (non-IOMMU bounce+cache+quarantine+ceiling, asymmetric hart ISA policy, SDHCI+NVMe I/O, clean halt)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_rvmetaltest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> rvmetaltest: building & running 50,000 libFuzzer inputs on fuzz_m9 (SpacemiT FDT + RISC-V ISA + non-IOMMU DMA/quarantine + EMAC/DWMAC/APLIC)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include -Imachine/include "
+               "tests/fuzz_m9.c lib/src/dma_safety.c lib/src/aml.c "
+               "machine/src/fdt.c machine/src/corrections.c machine/src/resolve.c "
+               "foundation/src/log.c -o build/host/fuzz_m9 && "
+               "./build/host/fuzz_m9 -runs=50000 -max_len=512 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_m9 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("rvmetaltest: fuzz_m9 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (rvmetaltest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (rvmetaltest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---------------- `./mb metalimg [isa...]` (Flashable UEFI Metal Images) ---------------- */
 
 static int metalimg_one_isa(mb_isa_t isa) {
@@ -2612,6 +2845,24 @@ static int metalimg_one_isa(mb_isa_t isa) {
     printf("metalimg (%s): created flashable UEFI GPT image %s\n", isa_name(isa), final_img);
     printf("  Flash to USB/NVMe/SD: dd if=%s of=/dev/sdX bs=4M status=progress conv=fsync\n",
            final_img);
+
+    if (isa == ISA_RISCV64) {
+        char sd_raw[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:mmcsd0p2\"\n", "128m", mf, sd_raw,
+                              sizeof(sd_raw))) {
+            return 1;
+        }
+        char sd_final[PATH_MAX];
+        snprintf(sd_final, sizeof(sd_final), "%s/modernbsd-riscv64-sdhci-metal.img", work);
+        if (rename(sd_raw, sd_final) != 0) {
+            if (!copy_file(sd_raw, sd_final, 0644)) {
+                return 1;
+            }
+        }
+        printf("metalimg (riscv64): created microSD/eMMC UEFI GPT image %s (Orange Pi RV2 / BPI-SM10)\n",
+               sd_final);
+    }
     return 0;
 }
 

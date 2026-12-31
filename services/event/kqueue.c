@@ -137,8 +137,7 @@ void mb_kq_notify_io(void) MB_REQUIRES(!&g_kq_list_lock) {
     size_t n = 0U;
     mb_spin_lock(&g_kq_list_lock);
     for (size_t i = 0U; i < KQ_MAX_INSTANCES; i++) {
-        if (g_kq_list[i] != nullptr) {
-            mb_kq_retain(g_kq_list[i]);
+        if (g_kq_list[i] != nullptr && mb_ref_acquire_unless_zero(&g_kq_list[i]->refs)) {
             snap[n++] = g_kq_list[i];
         }
     }
@@ -159,8 +158,7 @@ void mb_kq_notify_vnode(const mb_mount_t *MB_NONNULL mnt, uint64_t ino, uint32_t
     size_t n = 0U;
     mb_spin_lock(&g_kq_list_lock);
     for (size_t i = 0U; i < KQ_MAX_INSTANCES; i++) {
-        if (g_kq_list[i] != nullptr) {
-            mb_kq_retain(g_kq_list[i]);
+        if (g_kq_list[i] != nullptr && mb_ref_acquire_unless_zero(&g_kq_list[i]->refs)) {
             snap[n++] = g_kq_list[i];
         }
     }
@@ -192,8 +190,7 @@ void mb_kq_notify_proc(int32_t pid, uint32_t note_flags, int64_t data)
     size_t n = 0U;
     mb_spin_lock(&g_kq_list_lock);
     for (size_t i = 0U; i < KQ_MAX_INSTANCES; i++) {
-        if (g_kq_list[i] != nullptr) {
-            mb_kq_retain(g_kq_list[i]);
+        if (g_kq_list[i] != nullptr && mb_ref_acquire_unless_zero(&g_kq_list[i]->refs)) {
             snap[n++] = g_kq_list[i];
         }
     }
@@ -225,8 +222,7 @@ void mb_kq_notify_signal(int32_t pid, int signo) MB_REQUIRES(!&g_kq_list_lock) {
     size_t n = 0U;
     mb_spin_lock(&g_kq_list_lock);
     for (size_t i = 0U; i < KQ_MAX_INSTANCES; i++) {
-        if (g_kq_list[i] != nullptr) {
-            mb_kq_retain(g_kq_list[i]);
+        if (g_kq_list[i] != nullptr && mb_ref_acquire_unless_zero(&g_kq_list[i]->refs)) {
             snap[n++] = g_kq_list[i];
         }
     }

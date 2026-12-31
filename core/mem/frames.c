@@ -125,6 +125,37 @@ static bool buddy_alloc_locked(uint32_t order, uint32_t *MB_NONNULL out_idx)
     return true;
 }
 
+static bool buddy_alloc_below_locked(uint32_t order, uint64_t max_pa, uint32_t *MB_NONNULL out_idx)
+    MB_REQUIRES(g_frame_lock) {
+    if (order > MB_BUDDY_MAX_ORDER) {
+        return false;
+    }
+    uint64_t req_bytes = (uint64_t)4096U << order;
+    if (max_pa < g_min_ram || (max_pa - g_min_ram) + 1ULL < req_bytes) {
+        return false;
+    }
+    for (uint32_t found = order; found <= MB_BUDDY_MAX_ORDER; found++) {
+        uint32_t cur = g_buddy_heads[found];
+        while (cur != FRAME_NONE) {
+            uint64_t pa = g_min_ram + (uint64_t)cur * 4096ULL;
+            if (pa <= max_pa && (max_pa - pa) >= (req_bytes - 1ULL)) {
+                buddy_remove(found, cur);
+                uint32_t ord = found;
+                while (ord > order) {
+                    ord--;
+                    uint32_t right = cur + (1U << ord);
+                    buddy_push(ord, right);
+                }
+                g_free_frames -= (1ULL << order);
+                *out_idx = cur;
+                return true;
+            }
+            cur = g_frames[cur].next;
+        }
+    }
+    return false;
+}
+
 void mb_frames_bootstrap(mb_frame_t *MB_NONNULL table, uint64_t min_ram, uint64_t frame_count,
                          const mb_boot_mem_t *MB_NONNULL bm) MB_REQUIRES(!&g_frame_lock) {
     g_frames = table;
@@ -310,6 +341,60 @@ bool mb_frame_alloc_lent(uint32_t order, mb_paddr_t *MB_NONNULL out_pa)
         frame_state_cas(idx + i, MB_FRAME_KERNEL, lent, true, exp);
     }
     return true;
+}
+
+bool mb_frame_alloc_lent_below(uint32_t order, uint64_t max_pa, mb_paddr_t *MB_NONNULL out_pa)
+    MB_REQUIRES(!&g_frame_lock) {
+    if (g_frames == nullptr || order > MB_BUDDY_MAX_ORDER || mb_alloc_should_fail()) {
+        return false;
+    }
+    if (max_pa == UINT64_MAX) {
+        return mb_frame_alloc_lent(order, out_pa);
+    }
+    mb_spin_lock(&g_frame_lock);
+    uint32_t idx = 0U;
+    bool ok = buddy_alloc_below_locked(order, max_pa, &idx);
+    if (ok) {
+        uint64_t count = 1ULL << order;
+        uint64_t lent = mb_frame_pack_state(MB_FRAME_LENT, order);
+        frame_state_cas(idx, MB_FRAME_FREE, lent, false, 0ULL);
+        for (uint64_t i = 1ULL; i < count; i++) {
+            atomic_store_explicit(&g_frames[idx + i].state, lent, memory_order_release);
+        }
+    }
+    mb_spin_unlock(&g_frame_lock);
+    if (!ok) {
+        return false;
+    }
+    out_pa->raw = g_min_ram + (uint64_t)idx * 4096ULL;
+    return true;
+}
+
+uint64_t mb_frame_free_below_count(uint64_t max_pa) MB_REQUIRES(!&g_frame_lock) {
+    if (g_frames == nullptr || max_pa < g_min_ram) {
+        return 0ULL;
+    }
+    uint64_t total = 0ULL;
+    mb_spin_lock(&g_frame_lock);
+    for (uint32_t ord = 0U; ord <= MB_BUDDY_MAX_ORDER; ord++) {
+        uint64_t blk_pages = 1ULL << ord;
+        uint64_t blk_bytes = blk_pages * 4096ULL;
+        uint32_t cur = g_buddy_heads[ord];
+        while (cur != FRAME_NONE) {
+            uint64_t pa = g_min_ram + (uint64_t)cur * 4096ULL;
+            if (pa <= max_pa) {
+                uint64_t avail_bytes = (max_pa - pa) + 1ULL;
+                if (avail_bytes >= blk_bytes) {
+                    total += blk_pages;
+                } else {
+                    total += avail_bytes / 4096ULL;
+                }
+            }
+            cur = g_frames[cur].next;
+        }
+    }
+    mb_spin_unlock(&g_frame_lock);
+    return total;
 }
 
 void mb_frame_return_lent(mb_paddr_t pa, uint32_t order, bool isolated)

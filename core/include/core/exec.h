@@ -74,7 +74,8 @@ typedef struct mb_thread {
     uint32_t pin_count;
     uint32_t cpu_binding; /* MB_CPU_NONE = any CPU */
     uint32_t last_cpu;
-    uint16_t util_avg;    /* 0..1024 EWMA utilization (lib/sched) */
+    uint64_t required_isa; /* Per-hart ISA feature bitmask (MB_ISA_RV_*) */
+    uint16_t util_avg;     /* 0..1024 EWMA utilization (lib/sched) */
     uint32_t sleep_ticks;
     uint32_t run_ticks;
     uint64_t timer_deadline;
@@ -185,6 +186,9 @@ typedef struct {
 } mb_sched_stats_t;
 
 void mb_sched_init_topology(const mb_graph_t *MB_NONNULL g);
+void mb_sched_register_riscv_sysctls(const mb_graph_t *MB_NONNULL g);
+void mb_thread_set_required_isa(mb_thread_t *MB_NONNULL t, uint64_t required_isa);
+uint64_t mb_sched_cpu_isa_features(uint32_t cpu_id);
 void mb_sched_set_thermal_ceiling(uint32_t cpu_id, uint16_t cap);
 void mb_sched_get_stats(mb_sched_stats_t *MB_NONNULL out);
 void mb_sched_get_cp_time(uint32_t cpu_id, uint64_t out_states[MB_NONNULL static 5]);

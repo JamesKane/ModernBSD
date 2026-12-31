@@ -155,8 +155,11 @@ static inline enum mb_frame_kind mb_frame_kind_of(uint64_t state) {
 void mb_frame_free(mb_paddr_t pa, enum mb_frame_use expected_use);
 void mb_frame_free_order(mb_paddr_t pa, uint32_t order, enum mb_frame_use expected_use);
 [[nodiscard]] bool mb_frame_alloc_lent(uint32_t order, mb_paddr_t *MB_NONNULL out_pa);
+[[nodiscard]] bool mb_frame_alloc_lent_below(uint32_t order, uint64_t max_pa,
+                                             mb_paddr_t *MB_NONNULL out_pa);
 void mb_frame_return_lent(mb_paddr_t pa, uint32_t order, bool isolated);
 uint64_t mb_frame_quarantined_count(void);
+uint64_t mb_frame_free_below_count(uint64_t max_pa);
 mb_frame_t *MB_NULLABLE mb_frame_of(mb_paddr_t pa);
 uint64_t mb_frame_free_count(void);
 

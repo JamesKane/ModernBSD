@@ -350,6 +350,27 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
                                               &va))) {
                     icfg.plic_va = va.raw;
                 }
+            } else if (b->sub_model == MB_INTC_APLIC && r0 != nullptr) {
+                uint64_t map_sz = r0->size > 0x10000ULL ? 0x10000ULL : r0->size;
+                if (map_sz < 0x8000ULL) {
+                    map_sz = 0x8000ULL;
+                }
+                mb_kvaddr_t va = {};
+                if (!mb_is_err(mb_kmap_device((mb_paddr_t){ r0->base }, map_sz, MB_MEM_DEVICE,
+                                              &va))) {
+                    icfg.aplic_va = va.raw;
+                    icfg.has_aia = true;
+                }
+            } else if (b->sub_model == MB_INTC_IMSIC && r0 != nullptr) {
+                uint64_t map_sz = r0->size < 0x1000ULL ? 0x1000ULL : r0->size;
+                if (map_sz > 0x10000ULL) {
+                    map_sz = 0x10000ULL;
+                }
+                mb_kvaddr_t va = {};
+                if (!mb_is_err(mb_kmap_device((mb_paddr_t){ r0->base }, map_sz, MB_MEM_DEVICE,
+                                              &va))) {
+                    icfg.imsic_va = va.raw;
+                }
             } else if (b->sub_model == MB_INTC_GICV3_DIST && r0 != nullptr) {
                 mb_kvaddr_t va = {};
                 if (!mb_is_err(mb_kmap_device((mb_paddr_t){ r0->base }, r0->size, MB_MEM_DEVICE,
@@ -419,6 +440,16 @@ mb_errno_t mb_exec_init(const mb_graph_t *MB_NONNULL g) {
             continue;
         }
         g_cpu_hw_ids[next_cid++] = (uint32_t)g->cpus[i].hw_id;
+    }
+
+    /* 3b. Configure RISC-V common extensions (Zicbom / Sstc) from per-hart FDT descriptors. */
+    if (g->cpu_count > 0U) {
+        uint64_t common_isa = g->cpus[0].isa_features;
+        for (uint16_t i = 1U; i < g->cpu_count; i++) {
+            common_isa &= g->cpus[i].isa_features;
+        }
+        arch_riscv_configure_extensions(common_isa, g->cbo_block_size);
+        tcfg.has_sstc = arch_riscv_has_sstc();
     }
 
     /* 4. Initialize scheduler, CPU 0 boot & idle threads, timers, trap handlers, WITNESS. */

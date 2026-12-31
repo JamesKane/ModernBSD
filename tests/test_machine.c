@@ -5,6 +5,7 @@
  * reserved-memory, corrections, cycle/dangling/overlap detection, fuzz edge cases).
  */
 
+#include <lib/dma_safety.h>
 #include <machine/graph.h>
 #include <mb/log.h>
 #include <stdio.h>
@@ -457,10 +458,227 @@ static void test_cycles_dangling_overlaps_and_corrections(void) {
     free(g);
 }
 
+static void test_fdt_spacemit_k1_and_k3(void) {
+    /* 1. Orange Pi RV2 (SpacemiT K1): 8x X60, PLIC, dma-noncoherent, no IOMMU, EMAC + SDHCI + APMU */
+    {
+        fdt_builder_t fb = {};
+        fb_begin(&fb, "");
+        static const char k1_compat[] = "xunlong,orangepi-rv2\0spacemit,k1";
+        fb_prop(&fb, "compatible", k1_compat, sizeof(k1_compat));
+        fb_prop_u32(&fb, "#address-cells", 2U);
+        fb_prop_u32(&fb, "#size-cells", 2U);
+
+        fb_begin(&fb, "aliases");
+        fb_prop_str(&fb, "serial0", "/soc/serial@d4017000");
+        fb_end(&fb);
+        fb_begin(&fb, "chosen");
+        fb_prop_str(&fb, "stdout-path", "serial0");
+        fb_end(&fb);
+
+        fb_begin(&fb, "cpus");
+        fb_prop_u32(&fb, "#address-cells", 1U);
+        fb_prop_u32(&fb, "#size-cells", 0U);
+        fb_prop_u32(&fb, "timebase-frequency", 24000000U);
+        for (uint32_t i = 0U; i < 8U; i++) {
+            char cname[16];
+            snprintf(cname, sizeof(cname), "cpu@%u", i);
+            fb_begin(&fb, cname);
+            fb_prop_str(&fb, "device_type", "cpu");
+            static const char x60_compat[] = "spacemit,x60\0riscv";
+            fb_prop(&fb, "compatible", x60_compat, sizeof(x60_compat));
+            fb_prop_u32(&fb, "reg", i);
+            fb_prop_str(&fb, "riscv,isa",
+                        "rv64imafdcbv_zicbom_zicond_sstc_svpbmt_svinval_svnapot");
+            fb_prop_u32(&fb, "riscv,cbom-block-size", 64U);
+            fb_end(&fb);
+        }
+        fb_end(&fb);
+
+        fb_begin(&fb, "soc");
+        fb_prop_u32(&fb, "#address-cells", 2U);
+        fb_prop_u32(&fb, "#size-cells", 2U);
+        fb_prop(&fb, "dma-noncoherent", nullptr, 0U);
+
+        fb_begin(&fb, "plic@e0000000");
+        static const char plic_c[] = "spacemit,k1-plic\0sifive,plic-1.0.0";
+        fb_prop(&fb, "compatible", plic_c, sizeof(plic_c));
+        fb_prop(&fb, "interrupt-controller", nullptr, 0U);
+        fb_prop_u32(&fb, "phandle", 20U);
+        uint8_t plic_reg[16] = { 0, 0, 0, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0 };
+        fb_prop(&fb, "reg", plic_reg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "system-controller@d4282800");
+        fb_prop_str(&fb, "compatible", "spacemit,k1-syscon-apmu");
+        uint8_t apmu_reg[16] = { 0, 0, 0, 0, 0xd4, 0x28, 0x28, 0, 0, 0, 0, 0, 0, 0, 0x10, 0 };
+        fb_prop(&fb, "reg", apmu_reg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "serial@d4017000");
+        static const char uart_c[] = "spacemit,k1-uart\0intel,xscale-uart";
+        fb_prop(&fb, "compatible", uart_c, sizeof(uart_c));
+        fb_prop_u32(&fb, "interrupt-parent", 20U);
+        fb_prop_u32(&fb, "interrupts", 42U);
+        uint8_t ureg[16] = { 0, 0, 0, 0, 0xd4, 0x01, 0x70, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+        fb_prop(&fb, "reg", ureg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "ethernet@cac80000");
+        fb_prop_str(&fb, "compatible", "spacemit,k1-emac");
+        fb_prop_u32(&fb, "interrupt-parent", 20U);
+        fb_prop_u32(&fb, "interrupts", 131U);
+        fb_prop_u32(&fb, "resets", 1U);
+        uint8_t ereg[16] = { 0, 0, 0, 0, 0xca, 0xc8, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0 };
+        fb_prop(&fb, "reg", ereg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "sdhci@d4280000");
+        fb_prop_str(&fb, "compatible", "spacemit,k1-sdhci");
+        fb_prop_u32(&fb, "interrupt-parent", 20U);
+        fb_prop_u32(&fb, "interrupts", 99U);
+        fb_prop_u32(&fb, "resets", 2U);
+        uint8_t sreg[16] = { 0, 0, 0, 0, 0xd4, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0 };
+        fb_prop(&fb, "reg", sreg, 16U);
+        fb_end(&fb);
+
+        fb_end(&fb); /* /soc */
+        fb_end(&fb); /* / */
+
+        uint8_t blob[8192];
+        size_t len = fb_finish(&fb, blob, sizeof(blob));
+        mb_graph_t *g = calloc(1U, sizeof(*g));
+        check(g != nullptr, "alloc k1 graph");
+        check(!mb_is_err(mb_graph_from_fdt((mb_span_t){ blob, len }, 0ULL, g)), "k1 fdt parse");
+        check(g->cpu_count == 8U, "k1 8 harts");
+        check(g->bus_dma_noncoherent && g->cbo_block_size == 64U, "k1 dma-noncoherent & cbo=64");
+        check((g->cpus[0].isa_features & (MB_ISA_RV_V | MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC |
+                                          MB_ISA_RV_AI_MATRIX)) ==
+                  (MB_ISA_RV_V | MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC | MB_ISA_RV_AI_MATRIX),
+              "k1 hart 0 ISA features");
+        check((g->cpus[4].isa_features & MB_ISA_RV_AI_MATRIX) == 0ULL,
+              "k1 hart 4 lacks AI matrix");
+        check(mb_graph_find_first(g, MB_BLK_IOMMU, 0U) == nullptr, "k1 must have no IOMMU");
+        const mb_block_t *emac = mb_graph_find_first(g, MB_BLK_NIC, MB_NIC_SPACEMIT_EMAC);
+        check(emac != nullptr && emac->dma_noncoherent && emac->dma_max_addr == 0xffffffffULL &&
+                  emac->has_reset_iso,
+              "k1 emac 32-bit non-coherent DMA + reset iso");
+        const mb_block_t *sdh = mb_graph_find_first(g, MB_BLK_SDHCI, 1U);
+        check(sdh != nullptr && sdh->dma_noncoherent && sdh->dma_max_addr == 0xffffffffULL,
+              "k1 sdhci quirks + 32-bit DMA");
+        check(g->console_block != MB_BLOCK_NONE &&
+                  g->blocks[g->console_block].sub_model == MB_UART_XSCALE_MMIO &&
+                  g->ranges[g->blocks[g->console_block].first_range].reg_shift == 2U,
+              "k1 xscale uart reg_shift=2");
+        free(g);
+    }
+
+    /* 2. Banana Pi BPI-SM10 (SpacemiT K3): 8x asymmetric X100, AIA APLIC+IMSIC, RV-IOMMU, DWMAC */
+    {
+        fdt_builder_t fb = {};
+        fb_begin(&fb, "");
+        static const char k3_compat[] = "bananapi,bpi-sm10\0spacemit,k3";
+        fb_prop(&fb, "compatible", k3_compat, sizeof(k3_compat));
+        fb_prop_u32(&fb, "#address-cells", 2U);
+        fb_prop_u32(&fb, "#size-cells", 2U);
+
+        fb_begin(&fb, "cpus");
+        fb_prop_u32(&fb, "#address-cells", 1U);
+        fb_prop_u32(&fb, "#size-cells", 0U);
+        fb_prop_u32(&fb, "timebase-frequency", 24000000U);
+        for (uint32_t i = 0U; i < 8U; i++) {
+            char cname[16];
+            snprintf(cname, sizeof(cname), "cpu@%u", i);
+            fb_begin(&fb, cname);
+            fb_prop_str(&fb, "device_type", "cpu");
+            static const char x100_c[] = "spacemit,x100\0riscv";
+            fb_prop(&fb, "compatible", x100_c, sizeof(x100_c));
+            fb_prop_u32(&fb, "reg", i);
+            if (i < 4U) {
+                static const char ext_ai[] = "i\0m\0a\0f\0d\0c\0b\0v\0h\0zicbom\0sstc\0xsmt";
+                fb_prop(&fb, "riscv,isa-extensions", ext_ai, sizeof(ext_ai));
+                fb_prop_u32(&fb, "capacity-dmips-mhz", 1024U);
+            } else {
+                static const char ext_gen[] = "i\0m\0a\0f\0d\0c\0b\0v\0h\0zicbom\0sstc";
+                fb_prop(&fb, "riscv,isa-extensions", ext_gen, sizeof(ext_gen));
+                fb_prop_u32(&fb, "capacity-dmips-mhz", 768U);
+            }
+            fb_prop_u32(&fb, "riscv,cbom-block-size", 64U);
+            fb_end(&fb);
+        }
+        fb_end(&fb);
+
+        fb_begin(&fb, "soc");
+        fb_prop_u32(&fb, "#address-cells", 2U);
+        fb_prop_u32(&fb, "#size-cells", 2U);
+        fb_prop(&fb, "dma-noncoherent", nullptr, 0U);
+
+        fb_begin(&fb, "interrupt-controller@e0400000");
+        static const char imsic_c[] = "spacemit,k3-imsics\0riscv,imsics";
+        fb_prop(&fb, "compatible", imsic_c, sizeof(imsic_c));
+        fb_prop(&fb, "interrupt-controller", nullptr, 0U);
+        fb_prop_u32(&fb, "phandle", 30U);
+        uint8_t ireg[16] = { 0, 0, 0, 0, 0xe0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0 };
+        fb_prop(&fb, "reg", ireg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "interrupt-controller@e0804000");
+        static const char aplic_c[] = "spacemit,k3-aplic\0riscv,aplic";
+        fb_prop(&fb, "compatible", aplic_c, sizeof(aplic_c));
+        fb_prop(&fb, "interrupt-controller", nullptr, 0U);
+        fb_prop_u32(&fb, "phandle", 31U);
+        uint8_t areg[16] = { 0, 0, 0, 0, 0xe0, 0x80, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x80, 0 };
+        fb_prop(&fb, "reg", areg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "iommu@e0900000");
+        static const char iommu_c[] = "spacemit,k3-iommu\0riscv,iommu";
+        fb_prop(&fb, "compatible", iommu_c, sizeof(iommu_c));
+        uint8_t mreg[16] = { 0, 0, 0, 0, 0xe0, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0 };
+        fb_prop(&fb, "reg", mreg, 16U);
+        fb_end(&fb);
+
+        fb_begin(&fb, "ethernet@cac80000");
+        static const char dw_c[] = "spacemit,k3-dwmac\0snps,dwmac-5.40a";
+        fb_prop(&fb, "compatible", dw_c, sizeof(dw_c));
+        fb_prop_u32(&fb, "interrupt-parent", 31U);
+        fb_prop_u32(&fb, "interrupts", 131U);
+        fb_prop_u32(&fb, "resets", 1U);
+        uint8_t dreg[16] = { 0, 0, 0, 0, 0xca, 0xc8, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0 };
+        fb_prop(&fb, "reg", dreg, 16U);
+        fb_end(&fb);
+
+        fb_end(&fb); /* /soc */
+        fb_end(&fb); /* / */
+
+        uint8_t blob[8192];
+        size_t len = fb_finish(&fb, blob, sizeof(blob));
+        mb_graph_t *g = calloc(1U, sizeof(*g));
+        check(g != nullptr, "alloc k3 graph");
+        check(!mb_is_err(mb_graph_from_fdt((mb_span_t){ blob, len }, 0ULL, g)), "k3 fdt parse");
+        check(g->cpu_count == 8U, "k3 8 harts");
+        check(g->cpus[0].capacity == 1024U && g->cpus[4].capacity == 768U, "k3 asymmetric cap");
+        check((g->cpus[0].isa_features & (MB_ISA_RV_H | MB_ISA_RV_AI_MATRIX)) ==
+                  (MB_ISA_RV_H | MB_ISA_RV_AI_MATRIX),
+              "k3 hart 0 H+AI");
+        check((g->cpus[4].isa_features & MB_ISA_RV_AI_MATRIX) == 0ULL &&
+                  (g->cpus[4].isa_features & MB_ISA_RV_H) != 0ULL,
+              "k3 hart 4 H without AI");
+        check(mb_graph_find_first(g, MB_BLK_INTC, MB_INTC_APLIC) != nullptr, "k3 APLIC present");
+        check(mb_graph_find_first(g, MB_BLK_INTC, MB_INTC_IMSIC) != nullptr, "k3 IMSIC present");
+        check(mb_graph_find_first(g, MB_BLK_IOMMU, MB_IOMMU_MODEL_RISCV) != nullptr,
+              "k3 riscv,iommu present");
+        const mb_block_t *dw = mb_graph_find_first(g, MB_BLK_NIC, MB_NIC_SNPS_DWMAC);
+        check(dw != nullptr && dw->dma_noncoherent && dw->dma_max_addr == 0xffffffffffULL,
+              "k3 dwmac 40-bit non-coherent DMA");
+        free(g);
+    }
+}
+
 int main(void) {
     test_fdt_riscv_and_reserved();
+    test_fdt_spacemit_k1_and_k3();
     test_acpi_q35_and_efi();
     test_cycles_dangling_overlaps_and_corrections();
-    printf("test_machine: FDT, ACPI, EFI, reserved-memory, cycles, overlaps, corrections OK\n");
+    printf("test_machine: FDT (incl. SpacemiT K1/K3), ACPI, EFI, reserved-memory, cycles, overlaps, corrections OK\n");
     return 0;
 }

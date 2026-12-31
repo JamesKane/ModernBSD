@@ -58,3 +58,4 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | C1 | [`jails`](jails.md) | Accepted & implemented (2026-12-30) |
 | C2 | [`security-controls`](security-controls.md) | Accepted & implemented (2026-12-30) |
 | C3 | [`pf`](pf.md) | Accepted & implemented (2026-12-31) |
+| M9 | [`devices-without-iommu`](devices-without-iommu.md) | Accepted & implemented (2026-12-31) |

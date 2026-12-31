@@ -55,6 +55,19 @@ constexpr mb_reg_rw64_t SMMU_EVENTQ_BASE = { .offset = 0x0a0U };
 constexpr mb_reg_rw32_t SMMU_EVENTQ_PROD = { .offset = 0x100a8U };
 constexpr mb_reg_rw32_t SMMU_EVENTQ_CONS = { .offset = 0x100acU };
 
+/* ---------------- RISC-V IOMMU Registers (v1.0 Spec) ---------------- */
+constexpr mb_reg_ro64_t RVIOMMU_CAP = { .offset = 0x000U };
+constexpr mb_reg_rw32_t RVIOMMU_FCTL = { .offset = 0x008U };
+constexpr mb_reg_rw64_t RVIOMMU_DDTP = { .offset = 0x010U };
+constexpr mb_reg_rw64_t RVIOMMU_CQB = { .offset = 0x018U };
+constexpr mb_reg_rw32_t RVIOMMU_CQH = { .offset = 0x020U };
+constexpr mb_reg_rw32_t RVIOMMU_CQT = { .offset = 0x024U };
+constexpr mb_reg_rw64_t RVIOMMU_FQB = { .offset = 0x028U };
+constexpr mb_reg_rw32_t RVIOMMU_FQH = { .offset = 0x030U };
+constexpr mb_reg_rw32_t RVIOMMU_FQT = { .offset = 0x034U };
+constexpr mb_reg_rw32_t RVIOMMU_CQCSR = { .offset = 0x048U };
+constexpr mb_reg_rw32_t RVIOMMU_FQCSR = { .offset = 0x04cU };
+
 typedef struct {
     bool active;
     uint16_t domain_id;
@@ -91,6 +104,13 @@ typedef struct {
     mb_paddr_t smmu_its_doorbell_pa;
     uint32_t smmu_cmdq_prod;
     uint32_t smmu_oas;
+
+    /* RISC-V IOMMU state */
+    mb_paddr_t rv_ddt_pa;
+    mb_paddr_t rv_cq_pa;
+    mb_paddr_t rv_fq_pa;
+    uint32_t rv_cq_tail;
+    bool rv_sv48;
 
     iommu_domain_t domains[IOMMU_MAX_DOMAINS] MB_GUARDED_BY(lock);
     uint16_t bdf_domain[256] MB_GUARDED_BY(lock); /* bus 0 dev<<3|func -> domain_id */
@@ -186,6 +206,23 @@ static void smmu_submit_cmd(iommu_ctrl_t *MB_NONNULL ic, uint64_t dw0, uint64_t 
     }
 }
 
+static void rviommu_submit_cmd(iommu_ctrl_t *MB_NONNULL ic, uint64_t dw0, uint64_t dw1)
+    MB_NO_THREAD_SAFETY_ANALYSIS {
+    uint64_t *q = (uint64_t *)mb_mem_phys_to_va(ic->rv_cq_pa);
+    uint32_t idx = ic->rv_cq_tail & 255U;
+    q[idx * 2U + 0U] = dw0;
+    q[idx * 2U + 1U] = dw1;
+    atomic_thread_fence(memory_order_seq_cst);
+    ic->rv_cq_tail = (ic->rv_cq_tail + 1U) & 255U;
+    mb_reg_write32(&ic->regs, RVIOMMU_CQT, ic->rv_cq_tail);
+    for (uint32_t i = 0U; i < 100000U; i++) {
+        if ((mb_reg_read32(&ic->regs, RVIOMMU_CQH) & 255U) == ic->rv_cq_tail) {
+            break;
+        }
+        mb_platform_cpu_relax();
+    }
+}
+
 static void iommu_flush_iotlb_locked(iommu_ctrl_t *MB_NONNULL ic, uint16_t dom_id)
     MB_REQUIRES(ic->lock) {
     atomic_thread_fence(memory_order_seq_cst);
@@ -201,6 +238,11 @@ static void iommu_flush_iotlb_locked(iommu_ctrl_t *MB_NONNULL ic, uint16_t dom_i
         /* CMD_TLBI_NH_ALL (0x10) + CMD_SYNC (0x46, CS=SIG_NONE) */
         smmu_submit_cmd(ic, 0x10ULL, 0ULL);
         smmu_submit_cmd(ic, 0x46ULL, 0ULL);
+        break;
+    case MB_IOMMU_BACKEND_RISCV:
+        /* IOTINVAL.VMA (opcode=1, func3=0) + IOFENCE.C (opcode=2, func3=0, PR|PW) */
+        rviommu_submit_cmd(ic, 0x01ULL | ((uint64_t)dom_id << 40), 0ULL);
+        rviommu_submit_cmd(ic, 0x02ULL | (1ULL << 11) | (1ULL << 12), 0ULL);
         break;
     case MB_IOMMU_BACKEND_NONE:
         return;
@@ -219,6 +261,8 @@ static uint64_t make_dir_pte(enum mb_iommu_backend be, mb_paddr_t next_pa) {
         return base | (1ULL << 0) /* PR */ | (1ULL << 61) /* IR */ | (1ULL << 62) /* IW */;
     case MB_IOMMU_BACKEND_SMMUV3:
         return base | 0x3ULL; /* Table descriptor */
+    case MB_IOMMU_BACKEND_RISCV:
+        return ((next_pa.raw >> 12) << 10) | 1ULL; /* Sv39/Sv48 non-leaf: V=1, R=W=X=0 */
     case MB_IOMMU_BACKEND_NONE:
         return 0ULL;
     }
@@ -239,6 +283,10 @@ static uint64_t make_leaf_pte(enum mb_iommu_backend be, mb_paddr_t frame_pa, boo
          * AP[1]=EL0/unpriv DMA(1<<6), AP[2]=RO(2<<6) when !allow_w. */
         return base | 0x3ULL | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) |
                (!allow_w ? (2ULL << 6) : 0ULL);
+    case MB_IOMMU_BACKEND_RISCV:
+        /* RISC-V Sv39/Sv48 leaf PTE: PPN<<10 | V(1) | R(2) | W(4) | A(64) | D(128). */
+        return ((frame_pa.raw >> 12) << 10) | 1ULL | (allow_r ? 2ULL : 0ULL) |
+               (allow_w ? 4ULL : 0ULL) | (1ULL << 6) | (1ULL << 7);
     case MB_IOMMU_BACKEND_NONE:
         return 0ULL;
     }
@@ -268,7 +316,11 @@ static bool iommu_pt_set_4k(enum mb_iommu_backend be, uint32_t levels, mb_paddr_
             tbl[idx] = dpte;
             cur_pa = nxt;
         } else {
-            cur_pa = (mb_paddr_t){ entry & 0x000ffffffffff000ULL };
+            if (be == MB_IOMMU_BACKEND_RISCV) {
+                cur_pa = (mb_paddr_t){ ((entry >> 10) & 0x00000fffffffffffULL) << 12 };
+            } else {
+                cur_pa = (mb_paddr_t){ entry & 0x000ffffffffff000ULL };
+            }
         }
     }
     uint64_t *leaf_tbl = (uint64_t *)mb_mem_phys_to_va(cur_pa);
@@ -419,6 +471,44 @@ static bool iommu_init_smmuv3(iommu_ctrl_t *MB_NONNULL ic) MB_NO_THREAD_SAFETY_A
     return ok;
 }
 
+static bool iommu_init_riscv(iommu_ctrl_t *MB_NONNULL ic) MB_NO_THREAD_SAFETY_ANALYSIS {
+    uint64_t cap = mb_reg_read64(&ic->regs, RVIOMMU_CAP);
+    if (cap == 0ULL || cap == UINT64_MAX) {
+        return false;
+    }
+    ic->rv_sv48 = (cap & (1ULL << 10) /* Sv48 */) != 0ULL;
+    /* 1-level base-format DDT (128 entries x 32B = 4 KiB), 4 KiB CQ (256 entries), 4 KiB FQ. */
+    if (!alloc_zero_page(&ic->rv_ddt_pa) || !alloc_zero_page(&ic->rv_cq_pa) ||
+        !alloc_zero_page(&ic->rv_fq_pa)) {
+        return false;
+    }
+    mb_reg_write32(&ic->regs, RVIOMMU_FCTL, 0U);
+    mb_reg_write64(&ic->regs, RVIOMMU_CQB, ((ic->rv_cq_pa.raw >> 12) << 10) | 7ULL /* 256 */);
+    mb_reg_write32(&ic->regs, RVIOMMU_CQH, 0U);
+    mb_reg_write32(&ic->regs, RVIOMMU_CQT, 0U);
+    mb_reg_write32(&ic->regs, RVIOMMU_CQCSR, 1U /* CQEN */);
+    mb_reg_write64(&ic->regs, RVIOMMU_FQB, ((ic->rv_fq_pa.raw >> 12) << 10) | 6ULL /* 128 */);
+    mb_reg_write32(&ic->regs, RVIOMMU_FQH, 0U);
+    mb_reg_write32(&ic->regs, RVIOMMU_FQT, 0U);
+    mb_reg_write32(&ic->regs, RVIOMMU_FQCSR, 1U /* FQEN */);
+    ic->rv_cq_tail = 0U;
+
+    /* Program DDTP = 1LVL (mode=2) | PPN. */
+    mb_reg_write64(&ic->regs, RVIOMMU_DDTP, ((ic->rv_ddt_pa.raw >> 12) << 10) | 2ULL);
+    for (uint32_t i = 0U; i < 100000U; i++) {
+        if ((mb_reg_read64(&ic->regs, RVIOMMU_DDTP) & (1ULL << 4) /* BUSY */) == 0ULL) {
+            break;
+        }
+        mb_platform_cpu_relax();
+    }
+    /* IODIR.INVAL_DDT (opcode=3, func3=0) + IOFENCE.C */
+    rviommu_submit_cmd(ic, 0x03ULL, 0ULL);
+    rviommu_submit_cmd(ic, 0x02ULL | (1ULL << 11) | (1ULL << 12), 0ULL);
+    mb_logf("  iommu: RISC-V IOMMU enabled (base=0x%llx %s 1-level DDT)\n",
+            (unsigned long long)ic->reg_base, ic->rv_sv48 ? "Sv48" : "Sv39");
+    return true;
+}
+
 /* ---------------- Public L3 IOMMU API ---------------- */
 
 void mb_iommu_init(const mb_graph_t *MB_NONNULL g) {
@@ -468,6 +558,9 @@ void mb_iommu_init(const mb_graph_t *MB_NONNULL g) {
             }
         }
         ok = iommu_init_smmuv3(&g_iommu);
+    } else if (blk->sub_model == MB_IOMMU_MODEL_RISCV) {
+        g_iommu.backend = MB_IOMMU_BACKEND_RISCV;
+        ok = iommu_init_riscv(&g_iommu);
     }
     g_iommu.enabled = ok;
     if (!ok) {
@@ -610,6 +703,19 @@ mb_errno_t mb_iommu_attach_pci(uint8_t bus, uint8_t dev, uint8_t func,
             smmu_submit_cmd(&g_iommu, 0x05ULL | ((uint64_t)sid << 32), 1ULL);
             smmu_submit_cmd(&g_iommu, 0x46ULL, 0ULL);
         }
+    } else if (g_iommu.backend == MB_IOMMU_BACKEND_RISCV) {
+        uint32_t did = ((uint32_t)bus << 8) | devfn;
+        if (did < 128U) {
+            uint64_t *dc = (uint64_t *)mb_mem_phys_to_va(g_iommu.rv_ddt_pa) + (size_t)did * 4U;
+            uint64_t mode = g_iommu.rv_sv48 ? 9ULL : 8ULL; /* Sv48 / Sv39 */
+            dc[0] = 1ULL /* TC.V = 1 */;
+            dc[1] = 0ULL; /* iohgatp = bare */
+            dc[2] = ((uint64_t)dom_id << 12); /* ta: PSCID */
+            dc[3] = (mode << 60) | (pt_root.raw >> 12); /* fsc: S-stage satp */
+            atomic_thread_fence(memory_order_seq_cst);
+            rviommu_submit_cmd(&g_iommu, 0x03ULL | (1ULL << 11) | ((uint64_t)did << 40), 0ULL);
+            rviommu_submit_cmd(&g_iommu, 0x02ULL | (1ULL << 11) | (1ULL << 12), 0ULL);
+        }
     }
 
     if (bus == 0U) {
@@ -648,6 +754,14 @@ void mb_iommu_detach_pci(uint8_t bus, uint8_t dev, uint8_t func) {
             ste[1] = 0ULL;
             smmu_submit_cmd(&g_iommu, 0x03ULL | ((uint64_t)sid << 32), 1ULL);
         }
+    } else if (g_iommu.backend == MB_IOMMU_BACKEND_RISCV) {
+        uint32_t did = ((uint32_t)bus << 8) | devfn;
+        if (did < 128U) {
+            uint64_t *dc = (uint64_t *)mb_mem_phys_to_va(g_iommu.rv_ddt_pa) + (size_t)did * 4U;
+            dc[0] = 0ULL;
+            dc[3] = 0ULL;
+            rviommu_submit_cmd(&g_iommu, 0x03ULL | (1ULL << 11) | ((uint64_t)did << 40), 0ULL);
+        }
     }
     iommu_flush_iotlb_locked(&g_iommu, dom_id);
     if (bus == 0U) {
@@ -676,8 +790,10 @@ mb_errno_t mb_iommu_map_pages(uint16_t domain_id, mb_paddr_t pa, size_t npages, 
     /* Leave one unmapped 4 KiB guard page between DMA mappings! */
     dom->next_iova += bytes + 4096ULL;
 
-    uint32_t levels =
-        (g_iommu.backend == MB_IOMMU_BACKEND_VTD && g_iommu.vtd_agaw == 1U) ? 3U : 4U;
+    uint32_t levels = ((g_iommu.backend == MB_IOMMU_BACKEND_VTD && g_iommu.vtd_agaw == 1U) ||
+                       (g_iommu.backend == MB_IOMMU_BACKEND_RISCV && !g_iommu.rv_sv48))
+                          ? 3U
+                          : 4U;
     for (size_t i = 0U; i < npages; i++) {
         uint64_t pte = make_leaf_pte(g_iommu.backend, (mb_paddr_t){ pa.raw + i * 4096ULL },
                                      allow_read, allow_write);
@@ -706,8 +822,10 @@ void mb_iommu_unmap_pages(uint16_t domain_id, uint64_t iova, size_t npages) {
         return;
     }
     iommu_domain_t *dom = &g_iommu.domains[domain_id];
-    uint32_t levels =
-        (g_iommu.backend == MB_IOMMU_BACKEND_VTD && g_iommu.vtd_agaw == 1U) ? 3U : 4U;
+    uint32_t levels = ((g_iommu.backend == MB_IOMMU_BACKEND_VTD && g_iommu.vtd_agaw == 1U) ||
+                       (g_iommu.backend == MB_IOMMU_BACKEND_RISCV && !g_iommu.rv_sv48))
+                          ? 3U
+                          : 4U;
     for (size_t i = 0U; i < npages; i++) {
         (void)iommu_pt_set_4k(g_iommu.backend, levels, dom->pt_root_pa, iova + i * 4096ULL, 0ULL,
                               false);

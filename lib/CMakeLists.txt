@@ -28,5 +28,6 @@ mb_c_module(lib_core
     src/jail.c
     src/security.c
     src/pf.c
+    src/dma_safety.c
   DEPS foundation
 )

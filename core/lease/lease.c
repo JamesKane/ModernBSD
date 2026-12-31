@@ -104,6 +104,15 @@ void mb_lease_set_state(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_stat
 void mb_lease_set_bus_isolate(mb_lease_t *MB_NONNULL lease, mb_bus_isolate_fn_t MB_NONNULL fn,
                               void *MB_NULLABLE ctx) {
     lease->bus_isolate_fn = fn;
+    lease->bus_isolate_check_fn = nullptr;
+    lease->bus_isolate_ctx = ctx;
+}
+
+void mb_lease_set_bus_isolate_checked(mb_lease_t *MB_NONNULL lease,
+                                      mb_bus_isolate_check_fn_t MB_NONNULL fn,
+                                      void *MB_NULLABLE ctx) {
+    lease->bus_isolate_fn = nullptr;
+    lease->bus_isolate_check_fn = fn;
     lease->bus_isolate_ctx = ctx;
 }
 
@@ -384,10 +393,14 @@ void mb_lease_end(mb_lease_t *MB_NONNULL lease, enum mb_end_cause cause) {
         (void)mb_ledger_remove(&lease->ledger, ilid);
     }
 
-    /* Step 5: Isolate hardware (clear PCI Bus Master Enable / teardown IOMMU). */
-    if (lease->bus_isolate_fn != nullptr) {
+    /* Step 5: Isolate hardware (PCI BME / APMU reset / IOMMU teardown). */
+    if (lease->bus_isolate_check_fn != nullptr) {
+        lease->hw_isolated = lease->bus_isolate_check_fn(lease->bus_isolate_ctx);
+    } else if (lease->bus_isolate_fn != nullptr) {
         lease->bus_isolate_fn(lease->bus_isolate_ctx);
         lease->hw_isolated = true;
+    } else {
+        lease->hw_isolated = false;
     }
 
     /* Step 6: Settle all remaining DMA ledger entries strictly BEFORE Step 7! */

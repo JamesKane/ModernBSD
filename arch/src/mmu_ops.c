@@ -5,6 +5,7 @@
  */
 
 #include <arch/mmu.h>
+#include <stdatomic.h>
 
 mb_mmu_layout_t arch_mmu_active_layout(void) {
 #if defined(__x86_64__)
@@ -146,5 +147,54 @@ void arch_icache_sync(mb_kvaddr_t va, size_t len) {
     register unsigned long a7 __asm__("a7") = 0x52464e43UL;
     /* Sound: SBI remote_fence_i synchronizes instruction caches across all harts. */
     __asm__ volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+#endif
+}
+
+void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t line_size,
+                      bool has_zicbom) {
+    if (len == 0U || cache_op == 0U) {
+        return;
+    }
+    uint64_t step = (line_size >= 64U && line_size <= 4096U) ? (uint64_t)line_size : 64ULL;
+    uint64_t mask = step - 1ULL;
+    uint64_t start = va.raw & ~mask;
+    uint64_t end = va.raw + len;
+    if (end < va.raw) {
+        return;
+    }
+#if defined(__x86_64__)
+    (void)start;
+    (void)end;
+    (void)has_zicbom;
+    atomic_thread_fence(memory_order_seq_cst);
+#elif defined(__aarch64__)
+    (void)has_zicbom;
+    for (uint64_t p = start; p < end; p += step) {
+        if (cache_op == 1U) {
+            /* Sound: clean data cache line to Point of Coherency before TO_DEVICE DMA. */
+            __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+        } else {
+            /* Sound: clean+invalidate data cache line to PoC for FROM_DEVICE/BIDIR DMA. */
+            __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+        }
+    }
+    /* Sound: ensure all data cache maintenance ops complete before device/CPU access. */
+    __asm__ volatile("dsb sy" : : : "memory");
+#elif defined(__riscv)
+    if (has_zicbom) {
+        for (uint64_t p = start; p < end; p += step) {
+            if (cache_op == 1U) {
+                /* Sound: RISC-V Zicbom cbo.clean (0x0f, funct3=2, imm=1) to PoC before DMA. */
+                __asm__ volatile(".insn i 0x0f, 2, x0, 1(%0)" : : "r"(p) : "memory");
+            } else if (cache_op == 2U) {
+                /* Sound: RISC-V Zicbom cbo.inval (0x0f, funct3=2, imm=0) after FROM_DEVICE DMA. */
+                __asm__ volatile(".insn i 0x0f, 2, x0, 0(%0)" : : "r"(p) : "memory");
+            } else {
+                /* Sound: RISC-V Zicbom cbo.flush (0x0f, funct3=2, imm=2) for BIDIR/pre-RX DMA. */
+                __asm__ volatile(".insn i 0x0f, 2, x0, 2(%0)" : : "r"(p) : "memory");
+            }
+        }
+    }
+    atomic_thread_fence(memory_order_seq_cst);
 #endif
 }

@@ -41,6 +41,7 @@ constexpr uint32_t SDHCI_ERREN = 0x36U;
 
 typedef struct {
     uint32_t unit;
+    uint32_t quirks;
     mb_pci_dev_t pci;
     bool is_pci;
     mb_lease_t *MB_NONNULL lease;
@@ -270,7 +271,7 @@ static mb_errno_t sdhci_init_common(sdhci_ctrl_t *MB_NONNULL s, mb_paddr_t base_
         mb_platform_cpu_relax();
     }
     sd_w16(s, SDHCI_CLKCTL, 0x0007U /* SD Clock Enable */);
-    sd_w8(s, SDHCI_TMOUT, 0x0eU);
+    sd_w8(s, SDHCI_TMOUT, (s->quirks & MB_SDHCI_QUIRK_BROKEN_TIMEOUT) != 0U ? 0x0eU : 0x0eU);
     sd_w16(s, SDHCI_INTEN, 0xffffU);
     sd_w16(s, SDHCI_ERREN, 0xffffU);
 
@@ -389,8 +390,8 @@ mb_errno_t mb_sdhci_attach_pci(const mb_pci_dev_t *MB_NONNULL d) {
     return MB_OK;
 }
 
-mb_errno_t mb_sdhci_attach_mmio(mb_paddr_t base_pa, size_t size,
-                                mb_lease_t *MB_NULLABLE parent_lease) {
+mb_errno_t mb_sdhci_attach_mmio_quirks(mb_paddr_t base_pa, size_t size,
+                                       mb_lease_t *MB_NULLABLE parent_lease, uint32_t quirks) {
     if (g_sdhci_count >= SDHCI_MAX_UNITS || base_pa.raw == 0ULL) {
         return MB_ENOENT;
     }
@@ -410,6 +411,7 @@ mb_errno_t mb_sdhci_attach_mmio(mb_paddr_t base_pa, size_t size,
     }
     memset(s, 0, sizeof(*s));
     s->unit = unit;
+    s->quirks = quirks;
     s->is_pci = false;
     s->lease = lease;
     mb_spin_init_rank(&s->io_lock, MB_RANK_SDHCI);
@@ -421,6 +423,11 @@ mb_errno_t mb_sdhci_attach_mmio(mb_paddr_t base_pa, size_t size,
         return err;
     }
     return MB_OK;
+}
+
+mb_errno_t mb_sdhci_attach_mmio(mb_paddr_t base_pa, size_t size,
+                                mb_lease_t *MB_NULLABLE parent_lease) {
+    return mb_sdhci_attach_mmio_quirks(base_pa, size, parent_lease, 0U);
 }
 
 size_t mb_sdhci_count(void) {

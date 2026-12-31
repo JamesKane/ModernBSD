@@ -5,6 +5,7 @@
  * or ACPI OEM ID). Board quirks live exclusively here (docs/lld/machine-graph.md).
  */
 
+#include <lib/dma_safety.h>
 #include <machine/graph.h>
 #include <mb/mem.h>
 
@@ -92,8 +93,108 @@ static void quirk_amd_x870e(mb_graph_t *MB_NONNULL g) {
     }
 }
 
+static void quirk_spacemit_k1_rv2(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Orange Pi RV2 (SpacemiT K1): 8x SpacemiT X60 RV64GCVB + Zicbom + Sstc + Svpbmt
+     * harts in two 4-hart clusters (cluster 0 harts 0..3 carry SpacemiT IME AI-matrix
+     * coprocessor; cluster 1 harts 4..7 are general compute). SoC fabric is
+     * dma-noncoherent with NO hardware IOMMU and 32-bit DMA limits on EMAC/SDHCI.
+     */
+    constexpr uint64_t k1_base_isa = MB_ISA_RV_I | MB_ISA_RV_M | MB_ISA_RV_A | MB_ISA_RV_F |
+                                     MB_ISA_RV_D | MB_ISA_RV_C | MB_ISA_RV_B | MB_ISA_RV_V |
+                                     MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC | MB_ISA_RV_SVPBMT |
+                                     MB_ISA_RV_SVINVAL | MB_ISA_RV_SVNAPOT | MB_ISA_RV_ZICOND;
+    g->bus_dma_noncoherent = true;
+    if (g->cbo_block_size == 0U) {
+        g->cbo_block_size = 64U;
+    }
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = (i < 4U) ? 1024U : 896U;
+        }
+        g->cpus[i].cluster_id = (i < 4U) ? 0U : 1U;
+        if (g->cpus[i].isa_features == 0ULL) {
+            g->cpus[i].isa_features = k1_base_isa | ((i < 4U) ? MB_ISA_RV_AI_MATRIX : 0ULL);
+        } else if (i < 4U) {
+            g->cpus[i].isa_features |= MB_ISA_RV_AI_MATRIX;
+        }
+        if (g->cpus[i].cbo_block_size == 0U) {
+            g->cpus[i].cbo_block_size = 64U;
+        }
+    }
+    for (uint16_t i = 0U; i < g->block_count; i++) {
+        mb_block_t *b = &g->blocks[i];
+        b->dma_noncoherent = true;
+        if (b->kind == MB_BLK_NIC || b->kind == MB_BLK_SDHCI || b->kind == MB_BLK_USB) {
+            if (b->dma_max_addr == 0ULL || b->dma_max_addr > 0xffffffffULL) {
+                b->dma_max_addr = 0xffffffffULL;
+            }
+            b->has_reset_iso = true;
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_CLOCK, 1U) == nullptr) {
+        uint16_t cid = mb_graph_add_block(g, MB_BLK_CLOCK, 1U, "k1-apmu", "spacemit,k1-syscon-apmu");
+        if (cid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, cid,
+                                     (mb_reg_range_t){ .base = 0xd4282800ULL, .size = 0x1000ULL });
+        }
+    }
+}
+
+static void quirk_spacemit_k3_sm10(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Banana Pi BPI-SM10 (SpacemiT K3): 8x SpacemiT X100 asymmetric harts (cluster 0
+     * harts 0..3 perf + AI-matrix + RVV + H + Zicbom + Sstc; cluster 1 harts 4..7
+     * general compute without AI-matrix), AIA (APLIC + IMSIC), dma-noncoherent bus,
+     * Synopsys DWMAC 5.40a Ethernet, and optional RISC-V IOMMU.
+     */
+    constexpr uint64_t k3_base_isa = MB_ISA_RV_I | MB_ISA_RV_M | MB_ISA_RV_A | MB_ISA_RV_F |
+                                     MB_ISA_RV_D | MB_ISA_RV_C | MB_ISA_RV_B | MB_ISA_RV_V |
+                                     MB_ISA_RV_H | MB_ISA_RV_ZICBOM | MB_ISA_RV_SSTC |
+                                     MB_ISA_RV_SVPBMT | MB_ISA_RV_SVINVAL | MB_ISA_RV_ZICOND;
+    g->bus_dma_noncoherent = true;
+    if (g->cbo_block_size == 0U) {
+        g->cbo_block_size = 64U;
+    }
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = (i < 4U) ? 1024U : 768U;
+        }
+        g->cpus[i].cluster_id = (i < 4U) ? 0U : 1U;
+        if (g->cpus[i].isa_features == 0ULL) {
+            g->cpus[i].isa_features = k3_base_isa | ((i < 4U) ? MB_ISA_RV_AI_MATRIX : 0ULL);
+        } else if (i < 4U) {
+            g->cpus[i].isa_features |= MB_ISA_RV_AI_MATRIX;
+        }
+        if (g->cpus[i].cbo_block_size == 0U) {
+            g->cpus[i].cbo_block_size = 64U;
+        }
+    }
+    for (uint16_t i = 0U; i < g->block_count; i++) {
+        mb_block_t *b = &g->blocks[i];
+        b->dma_noncoherent = true;
+        if (b->kind == MB_BLK_NIC || b->kind == MB_BLK_SDHCI || b->kind == MB_BLK_USB) {
+            if (b->dma_max_addr == 0ULL) {
+                b->dma_max_addr = 0xffffffffffULL; /* 40-bit DMA address reach on K3 */
+            }
+            b->has_reset_iso = true;
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_CLOCK, 2U) == nullptr) {
+        uint16_t cid = mb_graph_add_block(g, MB_BLK_CLOCK, 2U, "k3-apmu", "spacemit,k3-syscon-apmu");
+        if (cid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, cid,
+                                     (mb_reg_range_t){ .base = 0xd4282800ULL, .size = 0x1000ULL });
+        }
+    }
+}
+
 static const mb_board_correction_t g_corrections[] = {
     { "riscv-virtio", quirk_qemu_riscv_virt },
+    { "xunlong,orangepi-rv2", quirk_spacemit_k1_rv2 },
+    { "spacemit,k1", quirk_spacemit_k1_rv2 },
+    { "bananapi,bpi-sm10", quirk_spacemit_k3_sm10 },
+    { "spacemit,k3", quirk_spacemit_k3_sm10 },
     { "cix,sky1", quirk_cix_sky1_orangepi6plus },
     { "CIX", quirk_cix_sky1_orangepi6plus },
     { "ALASKA", quirk_amd_x870e },

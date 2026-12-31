@@ -55,18 +55,23 @@ uint16_t mb_sched_update_util(uint16_t prev_util, bool was_running) {
     return (next > MB_SCHED_CAP_MAX) ? MB_SCHED_CAP_MAX : (uint16_t)next;
 }
 
+bool mb_sched_cpu_supports_isa(const mb_sched_cpu_info_t *MB_NONNULL cpu,
+                               uint64_t task_required_isa) {
+    if (!cpu->online) {
+        return false;
+    }
+    return (cpu->isa_features & task_required_isa) == task_required_isa;
+}
+
 static bool cpu_allowed(const mb_sched_cpu_info_t *MB_NONNULL cpu,
                         const mb_sched_task_info_t *MB_NONNULL task) {
-    if (!cpu->online) {
+    if (!mb_sched_cpu_supports_isa(cpu, task->required_isa)) {
         return false;
     }
     if (task->affinity_mask != 0ULL && cpu->cpu_id < 64U) {
         if ((task->affinity_mask & (1ULL << cpu->cpu_id)) == 0ULL) {
             return false;
         }
-    }
-    if ((cpu->isa_features & task->required_isa) != task->required_isa) {
-        return false;
     }
     return true;
 }
