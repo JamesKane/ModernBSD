@@ -956,6 +956,19 @@ bool wait_for_substr(int fd, char *buf, size_t *len, size_t cap, const char *nee
             return true;
         }
         if (strstr(buf, "panic:") != nullptr || strstr(buf, "MB_BOOT_FAIL") != nullptr) {
+            /* Drain a brief burst so the full panic message and backtrace are captured. */
+            for (int d = 0; d < 16; d++) {
+                struct pollfd dpfd = { .fd = fd, .events = POLLIN };
+                if (poll(&dpfd, 1, 200) <= 0 || (dpfd.revents & POLLIN) == 0 || *len + 1 >= cap) {
+                    break;
+                }
+                ssize_t dn = read(fd, buf + *len, cap - 1 - *len);
+                if (dn <= 0) {
+                    break;
+                }
+                *len += (size_t)dn;
+                buf[*len] = '\0';
+            }
             return false;
         }
         struct pollfd pfd = { .fd = fd, .events = POLLIN };

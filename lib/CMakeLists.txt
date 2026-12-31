@@ -16,6 +16,7 @@ mb_c_module(lib_core
     src/nvlist.c
     src/zfs.c
     src/zfs_zstd.c
+    src/zfs_write.c
     src/netparse.c
     src/tcp.c
     src/aml.c

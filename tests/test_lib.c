@@ -3569,6 +3569,214 @@ static void test_z1_zfs_read(void) {
           "MicroZAP lookup");
 }
 
+static void test_z2_zfs_write(void) {
+    /* 1. Write feature eligibility check. */
+    check(mb_zfs_feature_write_supported("org.illumos:lz4_compress", 24U),
+          "Z2 write feature lz4 supported");
+    check(mb_zfs_feature_write_supported("com.delphix:log_spacemap", 24U),
+          "Z2 write feature log_spacemap supported");
+    check(!mb_zfs_feature_write_supported("com.datto:encryption", 20U),
+          "Z2 write rejects unsupported encryption");
+    check(!mb_zfs_feature_write_supported("org.openzfs:fast_dedup", 22U),
+          "Z2 write rejects unsupported fast_dedup");
+
+    /* 2. LZ4 compress + decompress round-trip across >64 KiB repetitive payload. */
+    static uint8_t lz4_src[70000];
+    static uint8_t lz4_cmp[70000];
+    static uint8_t lz4_dec[70000];
+    static uint16_t lz4_ht[MB_ZFS_LZ4_HASH_ENTRIES];
+    for (size_t i = 0U; i < sizeof(lz4_src); i++) {
+        lz4_src[i] = (uint8_t)('A' + ((i / 7U + (i % 13U)) % 26U));
+    }
+    size_t clen = 0U;
+    check(mb_is_ok(mb_zfs_compress_lz4((mb_span_t){ lz4_src, sizeof(lz4_src) },
+                                       (mb_mut_span_t){ lz4_cmp, sizeof(lz4_cmp) }, lz4_ht,
+                                       &clen)) &&
+              clen > 4U && clen < sizeof(lz4_src) / 2U,
+          "Z2 LZ4 compress >64 KiB");
+    memset(lz4_dec, 0, sizeof(lz4_dec));
+    check(mb_is_ok(mb_zfs_decompress_lz4((mb_span_t){ lz4_cmp, clen },
+                                         (mb_mut_span_t){ lz4_dec, sizeof(lz4_dec) })) &&
+              memcmp(lz4_src, lz4_dec, sizeof(lz4_src)) == 0,
+          "Z2 LZ4 compress+decompress exact round-trip");
+
+    /* 3. Extent range tree alloc/free/coalesce/split + histogram. */
+    mb_zfs_extent_t segs[64];
+    mb_zfs_range_tree_t rt = {};
+    mb_zfs_rt_init(&rt, segs, 64U);
+    check(mb_is_ok(mb_zfs_rt_add(&rt, 0ULL, 1024ULL * 4096ULL)) &&
+              rt.total_space == 1024ULL * 4096ULL && rt.count == 1U,
+          "Z2 range tree initial add");
+    uint64_t a0 = 0ULL, a1 = 0ULL, a2 = 0ULL;
+    check(mb_is_ok(mb_zfs_rt_alloc(&rt, 16384ULL, 4096ULL, &a0)) && a0 == 0ULL &&
+              mb_is_ok(mb_zfs_rt_alloc(&rt, 8192ULL, 4096ULL, &a1)) && a1 == 16384ULL &&
+              mb_is_ok(mb_zfs_rt_alloc(&rt, 4096ULL, 4096ULL, &a2)) && a2 == 24576ULL,
+          "Z2 range tree aligned allocs");
+    check(mb_is_ok(mb_zfs_rt_add(&rt, a0, 16384ULL)) && rt.count == 2U,
+          "Z2 range tree free creates split segment");
+    check(mb_is_ok(mb_zfs_rt_add(&rt, a1, 8192ULL)) && rt.count == 2U,
+          "Z2 range tree free coalesces left");
+    check(mb_is_ok(mb_zfs_rt_add(&rt, a2, 4096ULL)) && rt.count == 1U &&
+              rt.total_space == 1024ULL * 4096ULL,
+          "Z2 range tree full coalesce back to 1 segment");
+    uint64_t hist[MB_ZFS_SM_HISTOGRAM_SIZE];
+    mb_zfs_rt_histogram(&rt, 12U, hist);
+    check(hist[10] == 1ULL, "Z2 range tree histogram 2^10 = 1024 blocks");
+
+    /* 4. Space map v1 & v2 encode + replay round-trip. */
+    uint8_t sm_v1[32] = {};
+    uint64_t w_dbg = mb_zfs_sm_encode_debug(0U, 1U, 42ULL);
+    uint64_t w_a = mb_zfs_sm_encode_v1(4ULL, 3ULL, false); /* alloc [16 KiB .. 28 KiB) */
+    uint64_t w_f = mb_zfs_sm_encode_v1(5ULL, 1ULL, true);  /* free [20 KiB .. 24 KiB) */
+    memcpy(sm_v1 + 0U, &w_dbg, 8U);
+    memcpy(sm_v1 + 8U, &w_a, 8U);
+    memcpy(sm_v1 + 16U, &w_f, 8U);
+    check(mb_is_ok(mb_zfs_sm_replay((mb_span_t){ sm_v1, 24U }, 12U, 0ULL, 1024ULL * 4096ULL, 0U,
+                                    false, &rt)) &&
+              rt.total_space == 1022ULL * 4096ULL,
+          "Z2 spacemap v1 replay exact net space");
+
+    uint8_t sm_v2[40] = {};
+    uint64_t v2_0 = 0ULL, v2_1 = 0ULL;
+    mb_zfs_sm_encode_v2(0U, 40ULL, 8ULL, false, &v2_0, &v2_1); /* alloc 4 KiB at 20 KiB (512B units) */
+    memcpy(sm_v2 + 0U, &w_dbg, 8U);
+    memcpy(sm_v2 + 8U, &v2_0, 8U);
+    memcpy(sm_v2 + 16U, &v2_1, 8U);
+    check(mb_is_ok(mb_zfs_sm_replay((mb_span_t){ sm_v2, 24U }, 9U, 0ULL, 1024ULL * 4096ULL, 0U,
+                                    true, &rt)) &&
+              rt.total_space == 1021ULL * 4096ULL,
+          "Z2 spacemap v2 replay exact net space");
+
+    /* 5. blkptr, dnode, and uberblock + ECK encode/decode round-trip. */
+    mb_zfs_blkptr_t bp_in = {};
+    bp_in.dva[0] = (mb_zfs_dva_t){ .vdev = 0U, .asize = 4096U, .offset = 8192ULL, .valid = true };
+    bp_in.lsize = 4096U;
+    bp_in.psize = 4096U;
+    bp_in.comp = MB_ZFS_COMP_OFF;
+    bp_in.cksum_alg = MB_ZFS_CKSUM_FLETCHER_4;
+    bp_in.obj_type = MB_ZFS_DMU_OT_OBJSET;
+    bp_in.birth = 77ULL;
+    bp_in.fill = 42ULL;
+    bp_in.byteorder_le = true;
+    bp_in.cksum = (mb_zfs_cksum_t){ .word = { 1ULL, 2ULL, 3ULL, 4ULL } };
+    uint8_t bp_raw[128];
+    mb_zfs_encode_blkptr(&bp_in, bp_raw);
+    mb_zfs_blkptr_t bp_out = {};
+    check(mb_is_ok(mb_zfs_parse_blkptr((mb_span_t){ bp_raw, sizeof(bp_raw) }, &bp_out)) &&
+              bp_out.dva[0].offset == 8192ULL && bp_out.dva[0].asize == 4096U &&
+              bp_out.lsize == 4096U && bp_out.birth == 77ULL && bp_out.fill == 42ULL &&
+              bp_out.cksum.word[3] == 4ULL,
+          "Z2 blkptr encode/decode round-trip");
+
+    mb_zfs_uberblock_t ub_in = {
+        .magic = MB_ZFS_UBERBLOCK_MAGIC,
+        .version = MB_ZFS_SPA_VERSION_5000,
+        .txg = 77ULL,
+        .guid_sum = 0x123456789abcdef0ULL,
+        .timestamp = 1700000000ULL,
+        .rootbp = bp_in,
+        .software_version = MB_ZFS_SPA_VERSION_5000,
+    };
+    uint8_t ub_slot[4096];
+    check(mb_is_ok(mb_zfs_encode_uberblock(&ub_in, 131072ULL,
+                                           (mb_mut_span_t){ ub_slot, sizeof(ub_slot) })) &&
+              mb_zfs_verify_eck_label((mb_span_t){ ub_slot, sizeof(ub_slot) }, 131072ULL),
+          "Z2 uberblock encode + ECK SHA-256 verification");
+    mb_zfs_uberblock_t ub_out = {};
+    check(mb_is_ok(mb_zfs_parse_uberblock((mb_span_t){ ub_slot, sizeof(ub_slot) }, &ub_out)) &&
+              ub_out.txg == 77ULL && ub_out.rootbp.fill == 42ULL,
+          "Z2 uberblock decode round-trip");
+
+    /* 6. MicroZAP mutation -> FatZAP upgrade -> insert/remove/split round-trip. */
+    uint8_t mz[512];
+    mb_zfs_mzap_init((mb_mut_span_t){ mz, sizeof(mz) }, 0x11223344ULL);
+    for (int i = 0; i < 7; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "file_%02d.txt", i);
+        check(mb_is_ok(mb_zfs_mzap_set((mb_mut_span_t){ mz, sizeof(mz) }, nm, (uint64_t)(100 + i))),
+              "Z2 mzap set");
+    }
+    check(mb_zfs_mzap_set((mb_mut_span_t){ mz, sizeof(mz) }, "overflow.txt", 999ULL).code ==
+              MB_ENOSPC.code,
+          "Z2 mzap full triggers ENOSPC for upgrade");
+
+    static uint8_t fhdr[16384], fleaf0[16384], fleaf1[16384];
+    check(mb_is_ok(mb_zfs_mzap_to_fzap((mb_span_t){ mz, sizeof(mz) },
+                                       (mb_mut_span_t){ fhdr, sizeof(fhdr) },
+                                       (mb_mut_span_t){ fleaf0, sizeof(fleaf0) })),
+          "Z2 MicroZAP -> FatZAP upgrade");
+    uint64_t h3 = mb_zfs_zap_hash(0x11223344ULL, "file_03.txt");
+    uint64_t fv = 0ULL;
+    check(mb_is_ok(mb_zfs_fzap_leaf_lookup((mb_span_t){ fleaf0, sizeof(fleaf0) }, h3, "file_03.txt",
+                                           8U, 1U, &fv, nullptr)) &&
+              fv == 103ULL,
+          "Z2 FatZAP lookup after upgrade");
+    check(mb_is_ok(mb_zfs_fzap_leaf_remove((mb_mut_span_t){ fleaf0, sizeof(fleaf0) }, h3,
+                                           "file_03.txt")) &&
+              mb_zfs_fzap_leaf_lookup((mb_span_t){ fleaf0, sizeof(fleaf0) }, h3, "file_03.txt", 8U,
+                                      1U, &fv, nullptr)
+                      .code == MB_ENOENT.code,
+          "Z2 FatZAP remove");
+    check(mb_is_ok(mb_zfs_fzap_leaf_split((mb_mut_span_t){ fleaf0, sizeof(fleaf0) },
+                                          (mb_mut_span_t){ fleaf1, sizeof(fleaf1) })),
+          "Z2 FatZAP leaf split");
+
+    /* 7. SA packer + extractor exact round-trip. */
+    uint64_t sa_reg[MB_ZFS_SA_COUNT];
+    for (size_t i = 0U; i < MB_ZFS_SA_COUNT; i++) {
+        sa_reg[i] = UINT64_MAX;
+    }
+    sa_reg[MB_ZFS_SA_MODE] = 0ULL | (8ULL << 24);
+    sa_reg[MB_ZFS_SA_SIZE] = 1ULL | (8ULL << 24);
+    sa_reg[MB_ZFS_SA_UID] = 2ULL | (8ULL << 24);
+    sa_reg[MB_ZFS_SA_LINKS] = 3ULL | (8ULL << 24);
+    sa_reg[MB_ZFS_SA_SYMLINK] = 4ULL | (0ULL << 24); /* variable length */
+    uint16_t lay[5] = { 0U, 1U, 2U, 3U, 4U };
+    mb_zfs_stat_t st_in = { .mode = 0120777ULL, .size = 9ULL, .uid = 1000ULL, .links = 1ULL };
+    uint8_t sa_buf[128];
+    uint16_t sa_len = 0U;
+    check(mb_is_ok(mb_zfs_sa_pack(5U, lay, 5U, sa_reg, &st_in, 34ULL, 10ULL, "target.tx", 9U,
+                                  (mb_mut_span_t){ sa_buf, sizeof(sa_buf) }, &sa_len)) &&
+              sa_len > 0U,
+          "Z2 SA pack");
+    uint64_t got_uid = 0ULL;
+    size_t ulen = sizeof(got_uid);
+    char got_sym[32] = {};
+    size_t slen = sizeof(got_sym);
+    check(mb_is_ok(mb_zfs_sa_extract((mb_span_t){ sa_buf, sa_len }, lay, 5U, sa_reg, MB_ZFS_SA_UID,
+                                     &got_uid, &ulen)) &&
+              got_uid == 1000ULL &&
+              mb_is_ok(mb_zfs_sa_extract((mb_span_t){ sa_buf, sa_len }, lay, 5U, sa_reg,
+                                         MB_ZFS_SA_SYMLINK, got_sym, &slen)) &&
+              slen == 9U && memcmp(got_sym, "target.tx", 9U) == 0,
+          "Z2 SA extract round-trip");
+
+    /* 8. Minimal in-pool ZIL chain append + ZILOG2 seal + verify + iterate + tamper detect. */
+    uint8_t zblk[4096];
+    mb_zfs_cksum_t zseed = { .word = { 0xdeadbeefULL, 54ULL, 1ULL, 0ULL } };
+    mb_zfs_zil_chain_init((mb_mut_span_t){ zblk, sizeof(zblk) }, 1ULL);
+    static const uint8_t zpay[17] = "Z2_ZIL_RECORD_OK";
+    check(mb_is_ok(mb_zfs_zil_chain_append((mb_mut_span_t){ zblk, sizeof(zblk) },
+                                           (uint64_t)MB_ZFS_TX_WRITE, 78ULL, 1ULL,
+                                           (mb_span_t){ zpay, 16U })),
+          "Z2 ZIL append record");
+    mb_zfs_zil_chain_seal((mb_mut_span_t){ zblk, sizeof(zblk) }, &zseed);
+    uint64_t zseq = 0ULL;
+    check(mb_zfs_zil_chain_verify((mb_span_t){ zblk, sizeof(zblk) }, &zseed, &zseq, nullptr) &&
+              zseq == 1ULL,
+          "Z2 ZIL ZILOG2 verify passes");
+    size_t zoff = 0U;
+    mb_zfs_zil_rec_t zrec = {};
+    bool zeof = false;
+    check(mb_is_ok(mb_zfs_zil_chain_iter((mb_span_t){ zblk, sizeof(zblk) }, &zoff, &zrec, &zeof)) &&
+              !zeof && zrec.txtype == (uint64_t)MB_ZFS_TX_WRITE && zrec.txg == 78ULL &&
+              zrec.payload_len == 16U && memcmp(zrec.payload, zpay, 16U) == 0,
+          "Z2 ZIL iterate record round-trip");
+    zblk[200] ^= 0x01U;
+    check(!mb_zfs_zil_chain_verify((mb_span_t){ zblk, sizeof(zblk) }, &zseed, nullptr, nullptr),
+          "Z2 ZIL detects 1-bit corruption");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -3600,6 +3808,7 @@ int main(void) {
     test_g6_adreno_and_mdss();
     test_g7_nvidia_nova();
     test_z1_zfs_read();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova, z1_zfs_read passed\n");
+    test_z2_zfs_write();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova, z1_zfs_read, z2_zfs_write passed\n");
     return 0;
 }

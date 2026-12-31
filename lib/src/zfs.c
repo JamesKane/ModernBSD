@@ -643,6 +643,8 @@ bool mb_zfs_verify_bp_cksum(const mb_zfs_blkptr_t *MB_NONNULL bp, mb_span_t phys
     case MB_ZFS_CKSUM_SHA256:
         mb_zfs_sha256_cksum(slice, &actual);
         break;
+    case MB_ZFS_CKSUM_ZILOG2:
+        return mb_zfs_zil_chain_verify(slice, &bp->cksum, nullptr, nullptr);
     case MB_ZFS_CKSUM_SHA512:
         mb_zfs_sha512_256_cksum(slice, &actual);
         break;

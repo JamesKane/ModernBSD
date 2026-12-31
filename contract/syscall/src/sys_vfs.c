@@ -1769,7 +1769,7 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         mb_geom_provider_t *gp = mb_geom_find(from);
         err = (gp != nullptr) ? mb_msdos_mount(gp, cov, fspath, is_ro, &mnt) : MB_ENOENT;
     } else if (strcmp(fstype, "zfs") == 0) {
-        err = mb_zfs_mount_ro(from, cov, fspath, is_ro, &mnt);
+        err = mb_zfs_mount(from, cov, fspath, is_ro, &mnt);
     } else if (strcmp(fstype, "tmpfs") == 0) {
         err = mb_tmpfs_mount(cov, fspath, &mnt);
     } else if (strcmp(fstype, "devfs") == 0) {

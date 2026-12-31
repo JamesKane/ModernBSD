@@ -176,6 +176,7 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/nvlist.c"
   "${PROJECT_SOURCE_DIR}/lib/src/zfs.c"
   "${PROJECT_SOURCE_DIR}/lib/src/zfs_zstd.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/zfs_write.c"
   "${PROJECT_SOURCE_DIR}/lib/src/netparse.c"
   "${PROJECT_SOURCE_DIR}/lib/src/tcp.c"
   "${PROJECT_SOURCE_DIR}/lib/src/aml.c"

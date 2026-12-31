@@ -23,6 +23,7 @@ constexpr uint16_t VIRTQ_DESC_F_WRITE = 2U;
 constexpr uint32_t VIRTIO_BLK_T_IN = 0U;
 constexpr uint32_t VIRTIO_BLK_T_OUT = 1U;
 constexpr uint32_t VIRTIO_BLK_T_FLUSH = 4U;
+constexpr uint32_t VIRTIO_BLK_T_DISCARD = 11U;
 
 constexpr uint8_t VIRTIO_STATUS_ACK = 1U;
 constexpr uint8_t VIRTIO_STATUS_DRIVER = 2U;
@@ -71,9 +72,13 @@ typedef struct {
     uint64_t sector;
     atomic_uint_least8_t status;
     uint8_t pad[15];
+    uint64_t discard_sector;
+    uint32_t discard_num_sectors;
+    uint32_t discard_flags;
+    uint8_t pad2[16];
 } blk_req_meta_t;
 
-static_assert(sizeof(blk_req_meta_t) == 32U);
+static_assert(sizeof(blk_req_meta_t) == 64U);
 
 typedef struct {
     bool in_use;
@@ -98,6 +103,7 @@ typedef struct {
     uint16_t queue_notify_off;
     bool is_msix;
     bool has_flush;
+    bool has_discard;
 
     mb_dma_map_t vq_dma;
     mb_dma_map_t meta_dma;
@@ -225,12 +231,18 @@ static mb_errno_t vblk_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, uin
         return MB_ENXIO;
     }
     if (op == MB_BLK_DISCARD) {
-        return MB_ENOTSUP;
+        if (!v->has_discard) {
+            return MB_ENOTSUP;
+        }
+        if (len == 0U || (byte_off & 511ULL) != 0U || (len & 511U) != 0U ||
+            byte_off + len > dev->media_size) {
+            return MB_EINVAL;
+        }
     }
     if (op == MB_BLK_FLUSH && !v->has_flush) {
         return MB_OK;
     }
-    if (op != MB_BLK_FLUSH) {
+    if (op != MB_BLK_FLUSH && op != MB_BLK_DISCARD) {
         if (buf == nullptr || len == 0U || (byte_off & 511ULL) != 0U || (len & 511U) != 0U ||
             byte_off + len > dev->media_size) {
             return MB_EINVAL;
@@ -243,7 +255,8 @@ static mb_errno_t vblk_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, uin
     }
 
     mb_dma_map_t data_map = {};
-    bool has_data = (op != MB_BLK_FLUSH);
+    bool has_data = (op == MB_BLK_READ || op == MB_BLK_WRITE);
+    bool is_discard = (op == MB_BLK_DISCARD);
     if (has_data) {
         enum mb_dma_dir dir = (op == MB_BLK_WRITE) ? MB_DMA_TO_DEVICE : MB_DMA_FROM_DEVICE;
         mb_errno_t derr = mb_dma_map_buffer(v->lease, &v->view, buf, len, dir, &data_map);
@@ -289,18 +302,26 @@ static mb_errno_t vblk_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, uin
 
     metas[slot].type = (op == MB_BLK_READ)
                            ? VIRTIO_BLK_T_IN
-                           : ((op == MB_BLK_WRITE) ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_FLUSH);
+                           : ((op == MB_BLK_WRITE)
+                                  ? VIRTIO_BLK_T_OUT
+                                  : ((op == MB_BLK_DISCARD) ? VIRTIO_BLK_T_DISCARD
+                                                            : VIRTIO_BLK_T_FLUSH));
     metas[slot].reserved = 0U;
-    metas[slot].sector = (op == MB_BLK_FLUSH) ? 0ULL : (byte_off >> 9);
+    metas[slot].sector = (op == MB_BLK_FLUSH || is_discard) ? 0ULL : (byte_off >> 9);
+    metas[slot].discard_sector = is_discard ? (byte_off >> 9) : 0ULL;
+    metas[slot].discard_num_sectors = is_discard ? (uint32_t)(len >> 9) : 0U;
+    metas[slot].discard_flags = 0U;
     atomic_store_explicit(&metas[slot].status, 0xffU, memory_order_release);
 
     uint64_t hdr_bus = v->meta_dma.bus_addr.raw + (uint64_t)slot * sizeof(blk_req_meta_t);
     uint64_t st_bus = hdr_bus + 16ULL;
+    uint64_t disc_bus = hdr_bus + 32ULL;
 
     atomic_store_explicit(&vq->desc[d0].addr, hdr_bus, memory_order_relaxed);
     atomic_store_explicit(&vq->desc[d0].len, 16U, memory_order_relaxed);
     atomic_store_explicit(&vq->desc[d0].flags, VIRTQ_DESC_F_NEXT, memory_order_relaxed);
-    atomic_store_explicit(&vq->desc[d0].next, has_data ? d1 : d2, memory_order_relaxed);
+    atomic_store_explicit(&vq->desc[d0].next, (has_data || is_discard) ? d1 : d2,
+                          memory_order_relaxed);
 
     if (has_data) {
         atomic_store_explicit(&vq->desc[d1].addr, data_map.bus_addr.raw, memory_order_relaxed);
@@ -309,6 +330,11 @@ static mb_errno_t vblk_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, uin
                               (uint16_t)(VIRTQ_DESC_F_NEXT |
                                          ((op == MB_BLK_READ) ? VIRTQ_DESC_F_WRITE : 0U)),
                               memory_order_relaxed);
+        atomic_store_explicit(&vq->desc[d1].next, d2, memory_order_relaxed);
+    } else if (is_discard) {
+        atomic_store_explicit(&vq->desc[d1].addr, disc_bus, memory_order_relaxed);
+        atomic_store_explicit(&vq->desc[d1].len, 16U, memory_order_relaxed);
+        atomic_store_explicit(&vq->desc[d1].flags, VIRTQ_DESC_F_NEXT, memory_order_relaxed);
         atomic_store_explicit(&vq->desc[d1].next, d2, memory_order_relaxed);
     }
 
@@ -444,7 +470,8 @@ mb_errno_t mb_virtio_blk_attach(const mb_pci_dev_t *MB_NONNULL d) {
     uint32_t f_hi = mb_reg_read32(&v->common_cfg, ((mb_reg_ro32_t){ .offset = 0x04U }));
 
     v->has_flush = (f_lo & (1U << 9)) != 0U;
-    uint32_t drv_lo = v->has_flush ? (1U << 9) : 0U;
+    v->has_discard = (f_lo & (1U << 13)) != 0U;
+    uint32_t drv_lo = (v->has_flush ? (1U << 9) : 0U) | (v->has_discard ? (1U << 13) : 0U);
     uint32_t drv_hi = (f_hi & 3U); /* VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM */
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x08U }), 0U);
     mb_reg_write32(&v->common_cfg, ((mb_reg_rw32_t){ .offset = 0x0cU }), drv_lo);

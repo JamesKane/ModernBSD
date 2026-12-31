@@ -5636,6 +5636,284 @@ static bool run_m59_zfs_mirror_orphan_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 60: Track Z2 ZFS-Lite TXG state machine & deferred extent reclaim
+ *           (extents freed in TXG N must NEVER be reused before TXG N+2
+ *            after post-uberblock MB_BIO_FLUSH barrier completes)
+ * ========================================================================= */
+
+static bool g_m60_bug = false;
+
+typedef struct {
+    uint32_t w_txg_state; /* 0=OPEN, 1=QUIESCING, 2=SYNCING, 3=COMMITTED */
+    uint32_t w_synced_txg;
+    uint32_t w_ub_flushed;
+    uint32_t w_ext_in_prev_ub;
+    uint32_t w_ext_reused;
+    uint32_t w_corrupt;
+} m60_zfs_txg_t;
+
+static void m60_init(chk_engine_t *eng, void *raw) {
+    m60_zfs_txg_t *c = (m60_zfs_txg_t *)raw;
+    c->w_txg_state = chk_word_alloc(eng, 0ULL);
+    c->w_synced_txg = chk_word_alloc(eng, 10ULL);
+    c->w_ub_flushed = chk_word_alloc(eng, 0ULL);
+    c->w_ext_in_prev_ub = chk_word_alloc(eng, 1ULL); /* extent E still referenced by TXG 10 ub */
+    c->w_ext_reused = chk_word_alloc(eng, 0ULL);
+    c->w_corrupt = chk_word_alloc(eng, 0ULL);
+}
+
+static void m60_syncer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m60_zfs_txg_t *c = (m60_zfs_txg_t *)raw;
+    /* Sync TXG 11 which frees extent E (still live in TXG 10's uberblock). */
+    chk_word_store(eng, c->w_txg_state, 1ULL, CHK_MO_SEQ_CST); /* QUIESCING */
+    chk_yield(eng);
+    chk_word_store(eng, c->w_txg_state, 2ULL, CHK_MO_SEQ_CST); /* SYNCING */
+    if (g_m60_bug) {
+        /* Planted bug: prematurely returns extent E to free tree BEFORE uberblock flush! */
+        chk_word_store(eng, c->w_ext_reused, 1ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+    }
+    /* Write new uberblock (TXG 11) + post-commit flush barrier. */
+    chk_word_store(eng, c->w_synced_txg, 11ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_ub_flushed, 1ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_ext_in_prev_ub, 0ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    if (!g_m60_bug) {
+        /* Clean: only after TXG 11 uberblock is flushed may TXG 12 reuse extent E. */
+        chk_word_store(eng, c->w_ext_reused, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, c->w_txg_state, 3ULL, CHK_MO_SEQ_CST); /* COMMITTED */
+}
+
+static void m60_powercut_observer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m60_zfs_txg_t *c = (m60_zfs_txg_t *)raw;
+    chk_yield(eng);
+    /* Simulate instant power-cut: if extent E was overwritten while still live in prev ub -> corrupt! */
+    uint64_t reused = chk_word_load(eng, c->w_ext_reused, CHK_MO_SEQ_CST);
+    uint64_t live_prev = chk_word_load(eng, c->w_ext_in_prev_ub, CHK_MO_SEQ_CST);
+    if (reused == 1ULL && live_prev == 1ULL) {
+        chk_word_store(eng, c->w_corrupt, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m60_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    (void)terminal;
+    m60_zfs_txg_t *c = (m60_zfs_txg_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_corrupt) == 0ULL,
+               "ZFS-Lite TXG reused freed extent before post-uberblock flush barrier");
+}
+
+static bool run_m60_zfs_txg_reclaim_model(bool bug) {
+    g_m60_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "zfs-txg-sync", .fn = m60_syncer, .cpu = 0U, .is_irq = false },
+        { .name = "powercut-obs", .fn = m60_powercut_observer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "z2-zfs-txg-deferred-reclaim",
+        .state_size = sizeof(m60_zfs_txg_t),
+        .init_fn = m60_init,
+        .invariant_fn = m60_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 61: Track Z2 ZFS-Lite ZBC metadata cache vs L3 mb_shrinker_t eviction
+ *           (shrinker must NEVER evict a DIRTY or SYNCING or pinned ZBC entry)
+ * ========================================================================= */
+
+static bool g_m61_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_state; /* 2=CLEAN, 3=DIRTY, 4=SYNCING, 0=EMPTY */
+    uint32_t w_pin;
+    uint32_t w_lost_dirty;
+} m61_zbc_t;
+
+static void m61_init(chk_engine_t *eng, void *raw) {
+    m61_zbc_t *c = (m61_zbc_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_state = chk_word_alloc(eng, 2ULL); /* CLEAN */
+    c->w_pin = chk_word_alloc(eng, 0ULL);
+    c->w_lost_dirty = chk_word_alloc(eng, 0ULL);
+}
+
+static void m61_writer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m61_zbc_t *c = (m61_zbc_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_state, 3ULL, CHK_MO_SEQ_CST); /* DIRTY */
+    chk_word_store(eng, c->w_pin, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+
+    chk_yield(eng);
+
+    /* Syncing dirty block to disk: must still be DIRTY/pinned! */
+    m21_lock(eng, c->w_lock);
+    if (chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_store(eng, c->w_lost_dirty, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, c->w_state, 2ULL, CHK_MO_SEQ_CST); /* CLEAN after sync */
+    chk_word_store(eng, c->w_pin, 0ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m61_shrinker(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m61_zbc_t *c = (m61_zbc_t *)raw;
+    chk_yield(eng);
+    m21_lock(eng, c->w_lock);
+    uint64_t st = chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST);
+    uint64_t pin = chk_word_load(eng, c->w_pin, CHK_MO_SEQ_CST);
+    if (g_m61_bug) {
+        /* Planted bug: ignores DIRTY/pin state and evicts blindly! */
+        chk_word_store(eng, c->w_state, 0ULL, CHK_MO_SEQ_CST);
+    } else if (st == 2ULL && pin == 0ULL) {
+        chk_word_store(eng, c->w_state, 0ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m61_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    (void)terminal;
+    m61_zbc_t *c = (m61_zbc_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_lost_dirty) == 0ULL,
+               "ZBC shrinker evicted DIRTY/pinned metadata block before TXG sync");
+}
+
+static bool run_m61_zfs_zbc_shrink_model(bool bug) {
+    g_m61_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "zbc-writer", .fn = m61_writer, .cpu = 0U, .is_irq = false },
+        { .name = "l3-shrinker", .fn = m61_shrinker, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "z2-zfs-zbc-shrinker-eviction",
+        .state_size = sizeof(m61_zbc_t),
+        .init_fn = m61_init,
+        .invariant_fn = m61_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 62: Track Z2 ZFS-Lite GEOM mirror leg orphan during active TXG sync
+ *           (mb_gate_t drains cleanly, mirror degrades to leg1, TXG commits)
+ * ========================================================================= */
+
+static bool g_m62_bug = false;
+
+typedef struct {
+    uint32_t w_leg0_open;
+    uint32_t w_leg0_active;
+    uint32_t w_leg0_freed;
+    uint32_t w_txg_ok;
+    uint32_t w_uaf;
+} m62_mirror_txg_t;
+
+static void m62_init(chk_engine_t *eng, void *raw) {
+    m62_mirror_txg_t *c = (m62_mirror_txg_t *)raw;
+    c->w_leg0_open = chk_word_alloc(eng, 1ULL);
+    c->w_leg0_active = chk_word_alloc(eng, 0ULL);
+    c->w_leg0_freed = chk_word_alloc(eng, 0ULL);
+    c->w_txg_ok = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m62_txg_writer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m62_mirror_txg_t *c = (m62_mirror_txg_t *)raw;
+    uint64_t ok_legs = 0ULL;
+
+    /* Try writing mirror leg 0 guarded by GEOM mb_gate_t. */
+    if (g_m62_bug) {
+        /* Planted bug: skips mb_gate_enter and writes leg 0 concurrently with orphan! */
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_leg0_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+        ok_legs++;
+    } else if (chk_word_load(eng, c->w_leg0_open, CHK_MO_SEQ_CST) == 1ULL) {
+        chk_word_fetch_add(eng, c->w_leg0_active, 1ULL, CHK_MO_SEQ_CST);
+        if (chk_word_load(eng, c->w_leg0_open, CHK_MO_SEQ_CST) == 1ULL) {
+            chk_yield(eng);
+            if (chk_word_load(eng, c->w_leg0_freed, CHK_MO_SEQ_CST) != 0ULL) {
+                chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+            }
+            ok_legs++;
+        }
+        chk_word_fetch_add(eng, c->w_leg0_active, UINT64_MAX, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+    }
+
+    /* Always write surviving mirror leg 1 -> TXG commits in DEGRADED state! */
+    ok_legs++;
+    if (ok_legs >= 1ULL) {
+        chk_word_store(eng, c->w_txg_ok, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m62_orphan_leg0(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m62_mirror_txg_t *c = (m62_mirror_txg_t *)raw;
+    chk_word_store(eng, c->w_leg0_open, 0ULL, CHK_MO_SEQ_CST);
+    while (chk_word_load(eng, c->w_leg0_active, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_block(eng);
+    }
+    chk_word_store(eng, c->w_leg0_freed, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m62_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    m62_mirror_txg_t *c = (m62_mirror_txg_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "ZFS-Lite TXG writer touched orphaned mirror leg0 after lease end");
+    if (terminal) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_txg_ok) == 1ULL,
+                   "ZFS-Lite mirror TXG failed to commit on surviving leg1");
+    }
+}
+
+static bool run_m62_zfs_mirror_txg_orphan_model(bool bug) {
+    g_m62_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "zfs-txg-write", .fn = m62_txg_writer, .cpu = 0U, .is_irq = false },
+        { .name = "geom-orphan-leg0", .fn = m62_orphan_leg0, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "z2-zfs-mirror-txg-orphan",
+        .state_size = sizeof(m62_mirror_txg_t),
+        .init_fn = m62_init,
+        .invariant_fn = m62_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -5877,6 +6155,18 @@ int main(void) {
     must(run_m59_zfs_mirror_orphan_model(false), "clean ZFS-Lite mirror failover vs GEOM orphan must pass");
     must(!run_m59_zfs_mirror_orphan_model(true), "planted bug: freeing GEOM leg before gate drain must be caught");
 
-    printf("test_models: 59 kernel models passed, 63/63 planted bugs caught by check/\n");
+    /* 60. Track Z2 ZFS-Lite TXG state machine & deferred extent reclaim barrier */
+    must(run_m60_zfs_txg_reclaim_model(false), "clean ZFS-Lite TXG deferred reclaim must pass");
+    must(!run_m60_zfs_txg_reclaim_model(true), "planted bug: premature extent reuse before ub flush must be caught");
+
+    /* 61. Track Z2 ZFS-Lite ZBC metadata cache vs L3 mb_shrinker_t eviction */
+    must(run_m61_zfs_zbc_shrink_model(false), "clean ZBC shrinker dirty-pin protection must pass");
+    must(!run_m61_zfs_zbc_shrink_model(true), "planted bug: evicting DIRTY/pinned ZBC entry must be caught");
+
+    /* 62. Track Z2 ZFS-Lite mirror TXG write vs concurrent GEOM leg orphan */
+    must(run_m62_zfs_mirror_txg_orphan_model(false), "clean ZFS-Lite mirror TXG write vs orphan must pass");
+    must(!run_m62_zfs_mirror_txg_orphan_model(true), "planted bug: writing orphaned leg without gate must be caught");
+
+    printf("test_models: 62 kernel models passed, 66/66 planted bugs caught by check/\n");
     return 0;
 }

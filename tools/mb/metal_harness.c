@@ -4214,6 +4214,7 @@ int cmd_zfstest(int argc, char **argv) {
     if (run_sh("mkdir -p build/host && clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined "
                "-DMB_HOST_TEST=1 -Ifoundation/include -Ifoundation/generated -Ilib/include "
                "tests/fuzz_z1.c lib/src/nvlist.c lib/src/zfs.c lib/src/zfs_zstd.c "
+               "lib/src/zfs_write.c "
                "-o build/host/fuzz_z1 && "
                "./build/host/fuzz_z1 -runs=100000 -max_len=4096 -print_final_stats=1 "
                ">/dev/null 2>&1") != 0) {
@@ -4244,6 +4245,662 @@ int cmd_zfstest(int argc, char **argv) {
             return 1;
         }
         if (zfstest_one_isa(isa, zsingle_img, zmirror0_img, zmirror1_img, sha_path) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- `./mb zfswritetest [isa...]` (Track Z2 ZFS-Lite RW & Durability) ---------------- */
+
+static bool z2_launch_qemu_2blk(mb_isa_t isa, const char *work_dir, const char *disk0,
+                                bool disk0_snapshot, const char *disk1, metal_vm_t *vm) {
+    memset(vm, 0, sizeof(*vm));
+    vm->pid = -1;
+    vm->in_fd = -1;
+    vm->out_fd = -1;
+
+    char code_fd[PATH_MAX], vars_fd[PATH_MAX];
+    if (!prepare_edk2_flash(isa, work_dir, code_fd, sizeof(code_fd), vars_fd, sizeof(vars_fd))) {
+        return false;
+    }
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        return false;
+    }
+
+    const char *qbin = nullptr;
+    const char *qmach = nullptr;
+    switch (isa) {
+    case ISA_AMD64:
+        qbin = "qemu-system-x86_64";
+        qmach = "-machine q35 -accel kvm -accel tcg -cpu max";
+        break;
+    case ISA_ARM64:
+        qbin = "qemu-system-aarch64";
+        qmach = "-machine virt,gic-version=3 -cpu neoverse-n1";
+        break;
+    case ISA_RISCV64:
+        qbin = "qemu-system-riscv64";
+        qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        break;
+    }
+
+    char qlog[PATH_MAX];
+    snprintf(qlog, sizeof(qlog), "%s/qemu_2blk.log", work_dir);
+    char cmd[8192];
+    snprintf(cmd, sizeof(cmd),
+             "exec %s %s -smp 4 -m 2G -display none -monitor none -no-reboot -net none "
+             "-drive if=pflash,format=raw,readonly=on,file='%s' "
+             "-drive if=pflash,format=raw,file='%s' "
+             "-drive if=none,id=d0,format=raw,%sfile='%s' "
+             "-device virtio-blk-pci,drive=d0,bootindex=0 "
+             "-drive if=none,id=d1,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=d1 "
+             "-device virtio-rng-pci -serial stdio 2>'%s'",
+             qbin, qmach, code_fd, vars_fd, disk0_snapshot ? "snapshot=on," : "", disk0, disk1,
+             qlog);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)nullptr);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+
+    vm->pid = pid;
+    vm->in_fd = in_p[1];
+    vm->out_fd = out_p[0];
+    vm->cap = 4U * 1024U * 1024U;
+    vm->log = calloc(1U, vm->cap);
+    vm->len = 0U;
+    return vm->log != nullptr;
+}
+
+static bool z2_extract_block(const char *log, const char *begin_tag, const char *end_tag,
+                             const char *out_path) {
+    const char *b = strstr(log, begin_tag);
+    const char *e = (b != nullptr) ? strstr(b, end_tag) : nullptr;
+    if (b == nullptr || e == nullptr) {
+        return false;
+    }
+    b += strlen(begin_tag);
+    while (*b == '\r' || *b == '\n') {
+        b++;
+    }
+    size_t raw_len = (size_t)(e - b);
+    char *clean = malloc(raw_len + 1U);
+    if (clean == nullptr) {
+        return false;
+    }
+    size_t o = 0U;
+    for (size_t i = 0U; i < raw_len; i++) {
+        if (b[i] != '\r') {
+            clean[o++] = b[i];
+        }
+    }
+    clean[o] = '\0';
+    bool ok = write_file_all(out_path, clean, o);
+    free(clean);
+    return ok;
+}
+
+static bool z2_build_stock_pools(const char *pool_dir, char *zrw_out, char *zmir0_out,
+                                 char *zmir1_out, char *base_sha_out) {
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_oracle(ISA_AMD64, &fb)) {
+        fprintf(stderr, "zfswritetest: stock FreeBSD 16 amd64 oracle unavailable\n");
+        return false;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return false;
+    }
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", pool_dir);
+    run_sh(rm_cmd);
+    if (!mkdir_p(pool_dir)) {
+        return false;
+    }
+
+    snprintf(zrw_out, PATH_MAX, "%s/%s/zrw.img", cwd, pool_dir);
+    snprintf(zmir0_out, PATH_MAX, "%s/%s/zmirrw0.img", cwd, pool_dir);
+    snprintf(zmir1_out, PATH_MAX, "%s/%s/zmirrw1.img", cwd, pool_dir);
+    snprintf(base_sha_out, PATH_MAX, "%s/%s/base.sha256", cwd, pool_dir);
+
+    if (!write_file_all(zrw_out, "", 0U) || truncate(zrw_out, 128 * 1024 * 1024) != 0 ||
+        !write_file_all(zmir0_out, "", 0U) || truncate(zmir0_out, 128 * 1024 * 1024) != 0 ||
+        !write_file_all(zmir1_out, "", 0U) || truncate(zmir1_out, 128 * 1024 * 1024) != 0) {
+        return false;
+    }
+
+    static const char k_runner[] =
+        "#!/rescue/sh\n"
+        "export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/rescue\n"
+        "sysctl -q kern.consmute=1 2>/dev/null || true\n"
+        "/bin/sh /mb/script 2>&1\n"
+        "rc=$?\n"
+        "echo \"===Z2_BUILD_DONE $rc===\"\n"
+        "sysctl -q kern.consmute=0 2>/dev/null || true\n"
+        "exit 0\n";
+    char runner_path[PATH_MAX];
+    snprintf(runner_path, sizeof(runner_path), "%s/runner.sh", pool_dir);
+    if (!write_file_all(runner_path, k_runner, strlen(k_runner))) {
+        return false;
+    }
+
+    char odisk[PATH_MAX];
+    if (!make_oracle_disk(ISA_AMD64, &fb, pool_dir, runner_path, "tests/z2/z2_build_pools.sh",
+                          "init_shell=\"/rescue/sh\"\n", "32m", nullptr, odisk, sizeof(odisk))) {
+        return false;
+    }
+
+    printf("==> zfswritetest: building baseline stock FreeBSD 16 pools (zrw + zmirrw) via QEMU\n");
+    metal_vm_t vm = {};
+    if (!z1_launch_qemu_4blk(ISA_AMD64, pool_dir, odisk, true, zrw_out, zmir0_out, zmir1_out,
+                             &vm)) {
+        return false;
+    }
+    bool ok = wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z2_BUILD_DONE 0===", 0U, 180);
+    bool sha_ok = ok && strstr(vm.log, "Z2_POOLS_BUILT_OK") != nullptr &&
+                  z2_extract_block(vm.log, "===Z2_BASE_SHA_BEGIN===", "===Z2_BASE_SHA_END===",
+                                   base_sha_out);
+    char slog[PATH_MAX];
+    snprintf(slog, sizeof(slog), "%s/build_pools.log", pool_dir);
+    if (!sha_ok) {
+        fprintf(stderr, "zfswritetest: stock pool builder failed (see %s)\n%s\n", slog,
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, slog);
+    return sha_ok;
+}
+
+static bool z2_run_stock_oracle(const char *work_sub, const char *script_path,
+                                const char *extra_manifest, const char *disk1,
+                                const char *disk2_opt, const char *disk3_opt,
+                                const char *expected_marker) {
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_oracle(ISA_AMD64, &fb)) {
+        return false;
+    }
+    if (!mkdir_p(work_sub)) {
+        return false;
+    }
+    static const char k_runner[] =
+        "#!/rescue/sh\n"
+        "export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/rescue\n"
+        "/bin/sh /mb/script 2>&1\n"
+        "rc=$?\n"
+        "echo \"===Z2_STOCK_DONE $rc===\"\n"
+        "echo \"===Z2_STOCK_DONE_END===\"\n"
+        "exit 0\n";
+    char runner_path[PATH_MAX];
+    snprintf(runner_path, sizeof(runner_path), "%s/runner.sh", work_sub);
+    if (!write_file_all(runner_path, k_runner, strlen(k_runner))) {
+        return false;
+    }
+    char odisk[PATH_MAX];
+    if (!make_oracle_disk(ISA_AMD64, &fb, work_sub, runner_path, script_path,
+                          "init_shell=\"/rescue/sh\"\n", "32m", extra_manifest, odisk,
+                          sizeof(odisk))) {
+        return false;
+    }
+
+    metal_vm_t vm = {};
+    bool launched = false;
+    if (disk2_opt != nullptr && disk3_opt != nullptr) {
+        launched = z1_launch_qemu_4blk(ISA_AMD64, work_sub, odisk, true, disk1, disk2_opt,
+                                       disk3_opt, &vm);
+    } else {
+        launched = z2_launch_qemu_2blk(ISA_AMD64, work_sub, odisk, true, disk1, &vm);
+    }
+    if (!launched) {
+        return false;
+    }
+    bool ok =
+        wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z2_STOCK_DONE_END===", 0U, 240);
+    bool matched = ok && strstr(vm.log, "===Z2_STOCK_DONE 0===") != nullptr &&
+                   strstr(vm.log, expected_marker) != nullptr;
+    char slog[PATH_MAX];
+    snprintf(slog, sizeof(slog), "%s/stock_oracle.log", work_sub);
+    if (!matched) {
+        fprintf(stderr, "zfswritetest: stock FreeBSD 16 oracle FAILED (%s, see %s)\n%s\n",
+                script_path, slog, vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, slog);
+    return matched;
+}
+
+static bool z2_copy_file(const char *src, const char *dst) {
+    char cmd[PATH_MAX * 2 + 32];
+    snprintf(cmd, sizeof(cmd), "cp --sparse=auto '%s' '%s'", src, dst);
+    return run_sh(cmd) == 0;
+}
+
+static void z2_sigkill_vm(metal_vm_t *vm, const char *log_path) {
+    if (vm->pid > 0) {
+        kill(vm->pid, SIGKILL);
+        int st = 0;
+        (void)waitpid(vm->pid, &st, 0);
+        vm->pid = -1;
+    }
+    if (vm->in_fd >= 0) {
+        close(vm->in_fd);
+        vm->in_fd = -1;
+    }
+    if (vm->out_fd >= 0) {
+        close(vm->out_fd);
+        vm->out_fd = -1;
+    }
+    if (vm->log != nullptr) {
+        if (log_path != nullptr) {
+            (void)write_file_all(log_path, vm->log, vm->len);
+        }
+        free(vm->log);
+        vm->log = nullptr;
+        vm->len = 0U;
+    }
+}
+
+static int zfswritetest_one_isa(mb_isa_t isa, const char *base_zrw, const char *base_zmir0,
+                                const char *base_zmir1, const char *base_sha) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "zfswritetest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/zfswritetest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    /* Cross-compile z2_rw_check and z2_powercut_writer against stock FreeBSD 16 sysroot. */
+    char bin_rw[PATH_MAX], bin_pc[PATH_MAX];
+    snprintf(bin_rw, sizeof(bin_rw), "%s/%s/z2_rw_check", cwd, work);
+    snprintf(bin_pc, sizeof(bin_pc), "%s/%s/z2_powercut_writer", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/z2/z2_rw_check.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_rw);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "zfswritetest (%s): cross-compile z2_rw_check failed\n", isa_name(isa));
+        return 1;
+    }
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/z2/z2_powercut_writer.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_pc);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "zfswritetest (%s): cross-compile z2_powercut_writer failed\n",
+                isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-z2\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[8192];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/z2_rw_verify.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/z2/z2_rw_verify.sh\n"
+             "./mb/z2_powercut_recover.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/z2/z2_powercut_recover.sh\n"
+             "./mb/z2_unbind_rw.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/z2/z2_unbind_rw.sh\n"
+             "./mb/z2_rw_check type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/z2_powercut_writer type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/base.sha256 type=file uname=root gname=wheel mode=0644 contents=%s\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, cwd, cwd, cwd, bin_rw, bin_pc, base_sha);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:vtbd0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    /* Fresh per-ISA copies of the stock pools so each ISA gets independent end-to-end proof. */
+    char zrw_a[PATH_MAX], zmir0_a[PATH_MAX], zmir1_a[PATH_MAX], mb_sha[PATH_MAX];
+    char zrw_pc[PATH_MAX], zmir0_ub[PATH_MAX], zmir1_ub[PATH_MAX];
+    snprintf(zrw_a, sizeof(zrw_a), "%s/%s/zrw_a.img", cwd, work);
+    snprintf(zmir0_a, sizeof(zmir0_a), "%s/%s/zmir0_a.img", cwd, work);
+    snprintf(zmir1_a, sizeof(zmir1_a), "%s/%s/zmir1_a.img", cwd, work);
+    snprintf(mb_sha, sizeof(mb_sha), "%s/%s/expected_mb.sha256", cwd, work);
+    snprintf(zrw_pc, sizeof(zrw_pc), "%s/%s/zrw_pc.img", cwd, work);
+    snprintf(zmir0_ub, sizeof(zmir0_ub), "%s/%s/zmir0_ub.img", cwd, work);
+    snprintf(zmir1_ub, sizeof(zmir1_ub), "%s/%s/zmir1_ub.img", cwd, work);
+
+    if (!z2_copy_file(base_zrw, zrw_a) || !z2_copy_file(base_zmir0, zmir0_a) ||
+        !z2_copy_file(base_zmir1, zmir1_a) || !z2_copy_file(base_zrw, zrw_pc) ||
+        !z2_copy_file(base_zmir0, zmir0_ub) || !z2_copy_file(base_zmir1, zmir1_ub)) {
+        return 1;
+    }
+
+    /* Corrupt Phase A mirror leg 0 so ModernBSD proves live self-healing read-repair + scrub! */
+    if (!z1_corrupt_mirror_leg(zmir0_a)) {
+        fprintf(stderr, "zfswritetest (%s): failed to corrupt zmir0_a\n", isa_name(isa));
+        return 1;
+    }
+
+    int boot_to = (isa == ISA_AMD64) ? 120 : 240;
+    int run_to = (isa == ISA_AMD64) ? 180 : 360;
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+
+    /* -------- PHASE A: Bidirectional RW Round-Trip (Single + Corrupted 2-Way Mirror) -------- */
+    printf("==> zfswritetest (%s) Phase A: ModernBSD RW POSIX/FatZAP/mmap/ZIL/snap/clone/repair/scrub/TRIM\n",
+           isa_name(isa));
+    {
+        metal_vm_t vm = {};
+        bool ok = false;
+        if (!z1_launch_qemu_4blk(isa, work, root_disk, true, zrw_a, zmir0_a, zmir1_a, &vm)) {
+            return 1;
+        }
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+            fprintf(stderr, "zfswritetest (%s) Phase A: did not reach login:\n", isa_name(isa));
+            goto phase_a_end;
+        }
+        nanosleep(&lset, nullptr);
+        size_t mark = vm.len;
+        write_all_fd(vm.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+            fprintf(stderr, "zfswritetest (%s) Phase A: root login failed\n", isa_name(isa));
+            goto phase_a_end;
+        }
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        const char *cmd = "/mb/z2_rw_verify.sh\n";
+        write_all_fd(vm.in_fd, cmd, strlen(cmd));
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z2_RW_VERIFY_END===", mark,
+                             run_to)) {
+            fprintf(stderr, "zfswritetest (%s) Phase A: z2_rw_verify.sh failed/timed out\n",
+                    isa_name(isa));
+            goto phase_a_end;
+        }
+        if (strstr(vm.log + mark, "Z2_BASELINE_PARITY_OK") == nullptr ||
+            strstr(vm.log + mark, "Z2_RW_CHECK_OK") == nullptr ||
+            strstr(vm.log + mark, "Z2_RW_VERIFY_ALL_OK") == nullptr ||
+            !z2_extract_block(vm.log + mark, "===Z2_MB_SHA_BEGIN===", "===Z2_MB_SHA_END===",
+                              mb_sha)) {
+            fprintf(stderr, "zfswritetest (%s) Phase A: missing pass markers or SHA manifest\n",
+                    isa_name(isa));
+            goto phase_a_end;
+        }
+        (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        write_all_fd(vm.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 60)) {
+            fprintf(stderr, "zfswritetest (%s) Phase A: clean halt failed\n", isa_name(isa));
+            goto phase_a_end;
+        }
+        ok = true;
+    phase_a_end: {
+        char slog[PATH_MAX];
+        snprintf(slog, sizeof(slog), "%s/phase_a_mb.log", work);
+        if (!ok && vm.log != nullptr) {
+            fprintf(stderr, "--- zfswritetest (%s) Phase A log ---\n%s\n", isa_name(isa), vm.log);
+        }
+        stop_metal_vm(&vm, slog);
+        if (!ok) {
+            return 1;
+        }
+    }
+    }
+
+    printf("==> zfswritetest (%s) Phase A Oracle: Stock FreeBSD 16 SHA-256 + zpool scrub -w + zdb -c -b\n",
+           isa_name(isa));
+    {
+        char stock_dir[PATH_MAX], mf[PATH_MAX + 128];
+        snprintf(stock_dir, sizeof(stock_dir), "%s/stock_phase_a", work);
+        snprintf(mf, sizeof(mf),
+                 "./mb/expected_mb.sha256 type=file uname=root gname=wheel mode=0644 contents=%s\n",
+                 mb_sha);
+        if (!z2_run_stock_oracle(stock_dir, "tests/z2/z2_stock_verify.sh", mf, zrw_a, zmir0_a,
+                                 zmir1_a, "Z2_STOCK_VERIFY_ALL_OK")) {
+            return 1;
+        }
+    }
+
+    /* -------- PHASE B: Random QEMU SIGKILL Power-Cut Survival Loop + ZIL Replay -------- */
+    printf("==> zfswritetest (%s) Phase B: 2-round QEMU SIGKILL power-cut + ZIL crash replay + stock zdb\n",
+           isa_name(isa));
+    for (int round = 1; round <= 2; round++) {
+        metal_vm_t vm = {};
+        if (!z2_launch_qemu_2blk(isa, work, root_disk, true, zrw_pc, &vm)) {
+            return 1;
+        }
+        bool ready = false;
+        if (wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+            nanosleep(&lset, nullptr);
+            size_t mark = vm.len;
+            write_all_fd(vm.in_fd, "root\n", 5U);
+            if (wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+                nanosleep(&lset, nullptr);
+                mark = vm.len;
+                char pcmd[256];
+                snprintf(pcmd, sizeof(pcmd),
+                         "mkdir -p /mnt/zrw && mount -t zfs zrw /mnt/zrw && "
+                         "/mb/z2_powercut_writer /mnt/zrw %d\n",
+                         round);
+                write_all_fd(vm.in_fd, pcmd, strlen(pcmd));
+                ready = wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z2_PC_READY===",
+                                        mark, run_to);
+            }
+        }
+        char plog[PATH_MAX];
+        snprintf(plog, sizeof(plog), "%s/phase_b_kill_r%d.log", work, round);
+        if (!ready) {
+            fprintf(stderr, "zfswritetest (%s) Phase B round %d did not reach Z2_PC_READY\n%s\n",
+                    isa_name(isa), round, vm.log != nullptr ? vm.log : "");
+            z2_sigkill_vm(&vm, plog);
+            return 1;
+        }
+        /* Let active uncommitted RW writes & TXG syncs run briefly, then SIGKILL mid-flight! */
+        struct timespec kill_delay = { .tv_sec = 0,
+                                       .tv_nsec = (long)((180 + round * 110) * 1000 * 1000) };
+        nanosleep(&kill_delay, nullptr);
+        z2_sigkill_vm(&vm, plog);
+    }
+
+    /* ModernBSD recovery boot after 2 SIGKILL power-cuts. */
+    {
+        metal_vm_t vm = {};
+        bool ok = false;
+        if (!z2_launch_qemu_2blk(isa, work, root_disk, true, zrw_pc, &vm)) {
+            return 1;
+        }
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+            goto phase_b_end;
+        }
+        nanosleep(&lset, nullptr);
+        size_t mark = vm.len;
+        write_all_fd(vm.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+            goto phase_b_end;
+        }
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        const char *rcmd = "/mb/z2_powercut_recover.sh\n";
+        write_all_fd(vm.in_fd, rcmd, strlen(rcmd));
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z2_PC_RECOVER_END===", mark,
+                             run_to) ||
+            strstr(vm.log + mark, "Z2_PC_RECOVER_OK") == nullptr) {
+            goto phase_b_end;
+        }
+        (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        write_all_fd(vm.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 60)) {
+            goto phase_b_end;
+        }
+        ok = true;
+    phase_b_end: {
+        char slog[PATH_MAX];
+        snprintf(slog, sizeof(slog), "%s/phase_b_recover.log", work);
+        if (!ok && vm.log != nullptr) {
+            fprintf(stderr, "--- zfswritetest (%s) Phase B recovery log ---\n%s\n", isa_name(isa),
+                    vm.log);
+        }
+        stop_metal_vm(&vm, slog);
+        if (!ok) {
+            return 1;
+        }
+    }
+    }
+
+    {
+        char stock_dir[PATH_MAX];
+        snprintf(stock_dir, sizeof(stock_dir), "%s/stock_phase_b", work);
+        if (!z2_run_stock_oracle(stock_dir, "tests/z2/z2_stock_post_pc.sh", nullptr, zrw_pc,
+                                 nullptr, nullptr, "Z2_STOCK_PC_OK")) {
+            return 1;
+        }
+    }
+
+    /* -------- PHASE C: Forced Mirror Leg Unbind Under Active RW Load -------- */
+    printf("==> zfswritetest (%s) Phase C: Forced mirror leg 0 unbind under active RW load + stock scrub\n",
+           isa_name(isa));
+    {
+        metal_vm_t vm = {};
+        bool ok = false;
+        /* Attach dummy zrw_a as d1 (vtbd1) and mirror legs as d2 (vtbd2) + d3 (vtbd3). */
+        if (!z1_launch_qemu_4blk(isa, work, root_disk, true, zrw_pc, zmir0_ub, zmir1_ub, &vm)) {
+            return 1;
+        }
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+            goto phase_c_end;
+        }
+        nanosleep(&lset, nullptr);
+        size_t mark = vm.len;
+        write_all_fd(vm.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+            goto phase_c_end;
+        }
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        const char *ucmd = "/mb/z2_unbind_rw.sh\n";
+        write_all_fd(vm.in_fd, ucmd, strlen(ucmd));
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z2_UNBIND_RW_END===", mark,
+                             run_to) ||
+            strstr(vm.log + mark, "Z2_UNBIND_RW_OK") == nullptr) {
+            goto phase_c_end;
+        }
+        (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        write_all_fd(vm.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 60)) {
+            goto phase_c_end;
+        }
+        ok = true;
+    phase_c_end: {
+        char slog[PATH_MAX];
+        snprintf(slog, sizeof(slog), "%s/phase_c_unbind.log", work);
+        if (!ok && vm.log != nullptr) {
+            fprintf(stderr, "--- zfswritetest (%s) Phase C log ---\n%s\n", isa_name(isa), vm.log);
+        }
+        stop_metal_vm(&vm, slog);
+        if (!ok) {
+            return 1;
+        }
+    }
+    }
+
+    /* Stock FreeBSD 16 verifies surviving mirror leg 1 alone (DEGRADED mirror, 0 scrub errors). */
+    {
+        char stock_dir[PATH_MAX];
+        snprintf(stock_dir, sizeof(stock_dir), "%s/stock_phase_c", work);
+        if (!z2_run_stock_oracle(stock_dir, "tests/z2/z2_stock_post_unbind.sh", nullptr, zmir1_ub,
+                                 nullptr, nullptr, "Z2_STOCK_UNBIND_OK")) {
+            return 1;
+        }
+    }
+
+    printf("zfswritetest (%s): PASSED (bidirectional stock FreeBSD 16 SHA-256 + zpool scrub -w + zdb -c -b, FatZAP/mmap/ZIL/snap/clone/self-heal/TRIM, 2-round SIGKILL power-cut + ZIL replay, forced mirror leg unbind)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_zfswritetest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> zfswritetest: building & running 100,000 libFuzzer inputs on fuzz_z2 (range tree, space map v1/v2, LZ4 compress, ZAP mutators, SA pack, ZILOG2 chain)\n");
+    if (run_sh("mkdir -p build/host && clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined "
+               "-DMB_HOST_TEST=1 -Ifoundation/include -Ifoundation/generated -Ilib/include "
+               "tests/fuzz_z2.c lib/src/nvlist.c lib/src/zfs.c lib/src/zfs_zstd.c "
+               "lib/src/zfs_write.c -o build/host/fuzz_z2 && "
+               "./build/host/fuzz_z2 -runs=100000 -max_len=16384 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_z2 100,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("zfswritetest: fuzz_z2 100,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    char zrw_img[PATH_MAX], zmir0_img[PATH_MAX], zmir1_img[PATH_MAX], base_sha[PATH_MAX];
+    if (!z2_build_stock_pools("build/z2_stock_pools", zrw_img, zmir0_img, zmir1_img, base_sha)) {
+        return 1;
+    }
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (zfswritetest_one_isa((mb_isa_t)i, zrw_img, zmir0_img, zmir1_img, base_sha) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (zfswritetest_one_isa(isa, zrw_img, zmir0_img, zmir1_img, base_sha) != 0) {
             return 1;
         }
     }
