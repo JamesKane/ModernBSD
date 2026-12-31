@@ -235,7 +235,7 @@ struct npu_job_req_u {
 #define DRM_IOC_SYNCOBJ_CREATE _IOWR('d', 0xbf, struct drm_syncobj_create_u)
 #define DRM_IOC_SYNCOBJ_HANDLE_TO_FD _IOWR('d', 0xc1, struct drm_syncobj_handle_u)
 #define DRM_IOC_PANTHOR_VM_CREATE _IOWR('d', 0x41, struct panthor_vm_create_u)
-#define DRM_IOC_PANTHOR_GROUP_SUBMIT _IOWR('d', 0x44, struct panthor_submit_u)
+#define DRM_IOC_PANTHOR_GROUP_SUBMIT _IOWR('d', 0x5f, struct panthor_submit_u)
 #define DRM_IOC_VIRTGPU_GETPARAM _IOWR('d', 0x43, struct virtgpu_getparam_u)
 
 #define DMABUF_IOC_SYNC _IOW('b', 0x00, struct dmabuf_sync_u)

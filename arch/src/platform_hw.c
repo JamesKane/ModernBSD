@@ -450,6 +450,14 @@ int arch_console_getc_nonblock(void) {
     return (int)inb(0x3f8U);
 }
 
+int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
+    (void)fid;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return -1;
+}
+
 /* =========================================================================
  * arm64: GICv3 Distributor/Redistributor/CPU-IF, Generic Timer, PSCI CPU_ON
  * ========================================================================= */
@@ -751,6 +759,30 @@ void arch_timer_ack(void) {
     __asm__ volatile("msr cntv_ctl_el0, %0; isb" : : "r"(ctl) : "memory");
 }
 
+static int64_t arm64_smccc_call(bool use_smc, uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
+    /* Sound: SMCCC ABI pins function ID and arguments to x0..x3. */
+    register uint64_t x0 __asm__("x0") = fid;
+    /* Sound: SMCCC arg 1 in x1. */
+    register uint64_t x1 __asm__("x1") = a1;
+    /* Sound: SMCCC arg 2 in x2. */
+    register uint64_t x2 __asm__("x2") = a2;
+    /* Sound: SMCCC arg 3 in x3. */
+    register uint64_t x3 __asm__("x3") = a3;
+
+    if (use_smc) {
+        /* Sound: EL3 SMC firmware conduit. */
+        __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    } else {
+        /* Sound: EL2 HVC firmware conduit (QEMU virt EL1). */
+        __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    }
+    return (int64_t)x0;
+}
+
+int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
+    return arm64_smccc_call(true, fid, a1, a2, a3);
+}
+
 mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
                               uint64_t kernel_root_pa, mb_ap_entry_fn_t MB_NONNULL entry,
                               uint8_t peer_model) {
@@ -765,23 +797,9 @@ mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_to
     /* Sound: clean mailbox cache line to PoC before starting secondary CPU with MMU off. */
     __asm__ volatile("dc cvac, %0; dsb sy" : : "r"(&g_arm64_mailbox) : "memory");
 
-    /* Sound: PSCI CPU_ON SMC/HVC ABI pins arguments to x0..x3. */
-    register uint64_t x0 __asm__("x0") = 0xc4000003ULL; /* PSCI_CPU_ON_64 */
-    /* Sound: target MPIDR in x1. */
-    register uint64_t x1 __asm__("x1") = hw_id;
-    /* Sound: physical entry point arm64_ap_entry in x2. */
-    register uint64_t x2 __asm__("x2") = img_va_to_pa(arm64_ap_entry);
-    /* Sound: context_id = physical mailbox address in x3. */
-    register uint64_t x3 __asm__("x3") = img_va_to_pa(&g_arm64_mailbox);
-
-    if (peer_model == 2U /* MB_PEER_PSCI_SMC */) {
-        /* Sound: PSCI SMC conduit. */
-        __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
-    } else {
-        /* Sound: PSCI HVC conduit (QEMU virt EL1). */
-        __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
-    }
-    return ((int64_t)x0 == 0) ? MB_OK : MB_EIO;
+    int64_t rc = arm64_smccc_call(peer_model == 2U /* MB_PEER_PSCI_SMC */, 0xc4000003ULL, hw_id,
+                                  img_va_to_pa(arm64_ap_entry), img_va_to_pa(&g_arm64_mailbox));
+    return (rc == 0) ? MB_OK : MB_EIO;
 }
 
 int arch_console_getc_nonblock(void) {
@@ -994,6 +1012,14 @@ int arch_console_getc_nonblock(void) {
         return (int)mb_mmio_read8(raw_va_ptr(g_console_mmio_va + 0U));
     }
     (void)g_console_model;
+    return -1;
+}
+
+int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
+    (void)fid;
+    (void)a1;
+    (void)a2;
+    (void)a3;
     return -1;
 }
 

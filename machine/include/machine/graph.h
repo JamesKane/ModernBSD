@@ -38,6 +38,9 @@ enum mb_block_kind : uint8_t {
     MB_BLK_I2C,
     MB_BLK_GPIO,
     MB_BLK_SDHCI,
+    MB_BLK_GPU,
+    MB_BLK_RESET,
+    MB_BLK_POWER,
 };
 
 enum mb_iommu_model : uint8_t {

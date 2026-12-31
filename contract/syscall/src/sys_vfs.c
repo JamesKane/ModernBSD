@@ -553,8 +553,13 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         }
         mb_errno_t aerr = MB_ENOTTY;
         if (f->kind == MB_FILE_DRM && f->drm_client != nullptr && grp == MB_DRM_IOCTL_BASE) {
-            /* DRM struct versioning: pass full zero-padded kbuf capacity to handler. */
-            aerr = mb_drm_ioctl(f->drm_client, p->fds, nr, kbuf, sizeof(kbuf), ctx);
+            mb_cred_t *cr = mb_proc_get_cred(p);
+            bool is_priv = (cr != nullptr && cr->euid == 0U);
+            if (cr != nullptr) {
+                mb_cred_release(cr);
+            }
+            /* DRM struct versioning: pass full zero-padded kbuf capacity + user_len. */
+            aerr = mb_drm_ioctl(f->drm_client, p->fds, nr, kbuf, sizeof(kbuf), ulen, is_priv, ctx);
         } else if (f->kind == MB_FILE_DMABUF && f->dmabuf != nullptr &&
                    grp == MB_DMABUF_IOCTL_BASE) {
             aerr = mb_dmabuf_ioctl(f->dmabuf, nr, kbuf, sizeof(kbuf));

@@ -24,6 +24,23 @@ static uint32_t g_next_render_minor MB_GUARDED_BY(g_reg_lock) = 128U;
 static atomic_bool g_fwfb_handed_over = false;
 static atomic_bool g_vt_master_active = true;
 static atomic_uint_least32_t g_last_unbind_ledger = 0U;
+static mb_fw_file_read_fn_t MB_NULLABLE g_fw_reader = nullptr;
+
+void mb_accel_set_fw_reader(mb_fw_file_read_fn_t MB_NULLABLE fn) {
+    g_fw_reader = fn;
+}
+
+mb_errno_t mb_accel_read_firmware(const char *MB_NONNULL rel_path,
+                                  uint8_t *MB_NULLABLE *MB_NONNULL out_buf,
+                                  size_t *MB_NONNULL out_len, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
+    if (g_fw_reader == nullptr) {
+        *out_buf = nullptr;
+        *out_len = 0U;
+        return MB_ENOENT;
+    }
+    return g_fw_reader(rel_path, out_buf, out_len, ctx);
+}
 
 mb_errno_t mb_accel_drm_register(mb_drm_dev_t *MB_NONNULL dev) MB_REQUIRES(!&g_reg_lock) {
     mb_spin_lock(&g_reg_lock);

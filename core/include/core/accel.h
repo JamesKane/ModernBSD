@@ -70,6 +70,8 @@ uint64_t mb_fence_get_timestamp_ns(const mb_fence_t *MB_NONNULL f);
 bool mb_fence_is_done(mb_fence_t *MB_NONNULL f);
 [[nodiscard]] mb_errno_t mb_fence_wait(mb_fence_t *MB_NONNULL f, uint64_t timeout_ms,
                                        mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_fence_wait_ns(mb_fence_t *MB_NONNULL f, uint64_t timeout_ns,
+                                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
 void mb_fence_set_io_notify_cb(void (*MB_NULLABLE cb)(void));
 uint32_t mb_fence_active_count(void);
 
@@ -140,6 +142,12 @@ void mb_buffer_record_handoff(mb_buffer_t *MB_NONNULL buf, uint32_t frame_seq, u
 [[nodiscard]] mb_errno_t mb_buffer_engine_write(mb_buffer_t *MB_NONNULL buf, uint64_t offset,
                                                 const void *MB_NONNULL src, size_t len,
                                                 mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_buffer_get_phys_pages(mb_buffer_t *MB_NONNULL buf, uint64_t first_page,
+                                                  size_t page_count, uint64_t *MB_NONNULL out_pas,
+                                                  mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_vm_obj_create_page_data(const void *MB_NONNULL data, size_t len,
+                                                    mb_vm_object_t *MB_NULLABLE *MB_NONNULL out,
+                                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
 uint32_t mb_buffer_active_count(void);
 uint64_t mb_buffer_total_handoffs(void);
 uint64_t mb_buffer_total_cpu_copy_bytes(void);

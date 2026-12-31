@@ -39,12 +39,32 @@ constexpr uint8_t MB_DRM_NR_SYNCOBJ_DESTROY = 0xc0U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_HANDLE_TO_FD = 0xc1U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_FD_TO_HANDLE = 0xc2U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_WAIT = 0xc3U;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_RESET = 0xc4U;
 constexpr uint8_t MB_DRM_NR_SYNCOBJ_SIGNAL = 0xc5U;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_QUERY = 0xc8U;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_TRANSFER = 0xc9U;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_TIMELINE_WAIT = 0xcaU;
+constexpr uint8_t MB_DRM_NR_SYNCOBJ_TIMELINE_SIGNAL = 0xcbU;
 
-/* Driver-specific command base (DRM_COMMAND_BASE = 0x40). */
+/* Driver-specific command range (DRM_COMMAND_BASE = 0x40..0x9f). */
+constexpr uint8_t MB_DRM_COMMAND_BASE = 0x40U;
+constexpr uint8_t MB_DRM_COMMAND_END = 0xa0U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_DEV_QUERY = 0x40U;
 constexpr uint8_t MB_DRM_NR_PANTHOR_VM_CREATE = 0x41U;
-constexpr uint8_t MB_DRM_NR_PANTHOR_BO_CREATE = 0x42U;
-constexpr uint8_t MB_DRM_NR_PANTHOR_GROUP_SUBMIT = 0x44U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_VM_DESTROY = 0x42U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_VM_BIND = 0x43U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_VM_GET_STATE = 0x44U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_BO_CREATE = 0x45U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_BO_MMAP_OFFSET = 0x46U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_GROUP_CREATE = 0x47U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_GROUP_DESTROY = 0x48U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_GROUP_SUBMIT = 0x49U;
+constexpr uint8_t MB_DRM_NR_PANTHOR_GROUP_GET_STATE = 0x4aU;
+constexpr uint8_t MB_DRM_NR_PANTHOR_TILER_HEAP_CREATE = 0x4bU;
+constexpr uint8_t MB_DRM_NR_PANTHOR_TILER_HEAP_DESTROY = 0x4cU;
+constexpr uint8_t MB_DRM_NR_PANTHOR_BO_SET_LABEL = 0x4dU;
+constexpr uint8_t MB_DRM_NR_PANTHOR_SET_USER_MMIO_OFFSET = 0x4eU;
+constexpr uint8_t MB_DRM_NR_MB_COMPOSITE = 0x5fU;
 constexpr uint8_t MB_DRM_NR_VIRTGPU_GETPARAM = 0x43U;
 
 /* dma-buf ('b') & sync_file ('>') ioctl command numbers. */
@@ -66,6 +86,7 @@ constexpr uint8_t MB_NPU_NR_SUBMIT_JOB = 0x02U;
 constexpr uint64_t MB_DRM_CAP_ID_DUMB_BUFFER = 0x01ULL;
 constexpr uint64_t MB_DRM_CAP_ID_PRIME = 0x05ULL;
 constexpr uint64_t MB_DRM_CAP_ID_SYNCOBJ = 0x13ULL;
+constexpr uint64_t MB_DRM_CAP_ID_SYNCOBJ_TIMELINE = 0x14ULL;
 constexpr uint64_t MB_DRM_CAP_ID_ATOMIC = 0x15ULL;
 
 /* ---------------- Kernel-Neutral Ioctl Payload Structs ---------------- */
@@ -168,12 +189,45 @@ typedef struct {
 } mb_drm_syncobj_handle_t;
 
 typedef struct {
-    uint32_t handle;
+    uint64_t handles_ua;
+    int64_t timeout_nsec; /* absolute CLOCK_MONOTONIC deadline */
+    uint32_t count_handles;
     uint32_t flags;
-    int64_t timeout_ns;
     uint32_t first_signaled;
     uint32_t pad;
 } mb_drm_syncobj_wait_t;
+
+typedef struct {
+    uint64_t handles_ua;
+    uint64_t points_ua;
+    int64_t timeout_nsec;
+    uint32_t count_handles;
+    uint32_t flags;
+    uint32_t first_signaled;
+    uint32_t pad;
+} mb_drm_syncobj_timeline_wait_t;
+
+typedef struct {
+    uint64_t handles_ua;
+    uint32_t count_handles;
+    uint32_t pad;
+} mb_drm_syncobj_array_t;
+
+typedef struct {
+    uint64_t handles_ua;
+    uint64_t points_ua;
+    uint32_t count_handles;
+    uint32_t flags;
+} mb_drm_syncobj_timeline_array_t;
+
+typedef struct {
+    uint32_t src_handle;
+    uint32_t dst_handle;
+    uint64_t src_point;
+    uint64_t dst_point;
+    uint32_t flags;
+    uint32_t pad;
+} mb_drm_syncobj_transfer_t;
 
 typedef struct {
     uint32_t flags;
@@ -290,11 +344,14 @@ void mb_accel_service_init(void);
 void mb_drm_client_retain(mb_drm_client_t *MB_NONNULL cl);
 void mb_drm_client_release(mb_drm_client_t *MB_NONNULL cl);
 mb_vm_object_t *MB_NULLABLE mb_drm_client_mmap_vmobj(mb_drm_client_t *MB_NONNULL cl,
-                                                     uint64_t map_offset);
+                                                     uint64_t map_offset, uint64_t map_len,
+                                                     mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
 
 [[nodiscard]] mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL fdt,
                                       uint8_t nr, void *MB_NONNULL data, size_t data_len,
-                                      mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+                                      size_t user_len, bool is_priv, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
 
 [[nodiscard]] mb_errno_t mb_dmabuf_ioctl(mb_buffer_t *MB_NONNULL buf, uint8_t nr,
                                          void *MB_NONNULL data, size_t data_len);

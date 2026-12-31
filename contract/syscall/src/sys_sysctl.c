@@ -526,8 +526,24 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "DRM device 1 driver name" },
     { "hw.dri.1.busid", { CTL_HW, 9284 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "DRM device 1 bus identifier" },
+    { "hw.dri.2.name", { CTL_HW, 9400 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "DRM device 2 driver name" },
+    { "hw.dri.2.busid", { CTL_HW, 9401 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "DRM device 2 bus identifier" },
     { "dev.drm.0.name", { CTL_HW, 9285 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "Primary DRM driver name" },
+    { "dev.panthor.0.%desc", { CTL_HW, 9402 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Arm Mali GPU (CIX Sky1) device description" },
+    { "dev.panthor.0.mcu", { CTL_HW, 9403 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Where the GPU's microcontroller is" },
+    { "dev.panthor.0.power", { CTL_HW, 9404 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "Whether the GPU has power, and how often it was switched off when idle" },
+    { "dev.panthor.0.resets", { CTL_HW, 9405 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
+      "How often the GPU was reset because its firmware hung" },
+    { "dev.panthor.0.test_hang", { CTL_HW, 9406 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
+      "I", "Stop the GPU firmware behind the driver's back (write 1 or 2)" },
+    { "dev.panthor.0.mcu_boot", { CTL_HW, 9407 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR,
+      "I", "Boot the GPU microcontroller (write 1)" },
     { "hw.mb.accel.engines", { CTL_HW, 9286 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "Active heterogeneous compute/display/media engines" },
     { "hw.mb.accel.zero_copy_handoffs", { CTL_HW, 9287 }, 2U, MB_CTLTYPE_U64 | MB_CTLFLAG_RD, "QU",
@@ -3001,6 +3017,60 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         case 9284: { /* hw.dri.1.busid */
             mb_drm_dev_t *d = mb_accel_drm_get(1U);
             return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
+        }
+        case 9400: { /* hw.dri.2.name */
+            mb_drm_dev_t *d = mb_accel_drm_get(2U);
+            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->name : "none");
+        }
+        case 9401: { /* hw.dri.2.busid */
+            mb_drm_dev_t *d = mb_accel_drm_get(2U);
+            return sysctl_out_str(oldp, oldlenp, d != nullptr ? d->busid : "none");
+        }
+        case 9402: /* dev.panthor.0.%desc */
+            return sysctl_out_str(oldp, oldlenp, "Arm Mali GPU (CIX Sky1)");
+        case 9403: { /* dev.panthor.0.mcu */
+            char mbuf[128];
+            mb_panthor_format_mcu(mbuf, sizeof(mbuf));
+            return sysctl_out_str(oldp, oldlenp, mbuf);
+        }
+        case 9404: { /* dev.panthor.0.power */
+            char pbuf[128];
+            mb_panthor_format_power(pbuf, sizeof(pbuf));
+            return sysctl_out_str(oldp, oldlenp, pbuf);
+        }
+        case 9405: { /* dev.panthor.0.resets */
+            char rbuf[32];
+            (void)mb_snprintf(rbuf, sizeof(rbuf), "%llu",
+                              (unsigned long long)mb_panthor_get_resets());
+            return sysctl_out_str(oldp, oldlenp, rbuf);
+        }
+        case 9406: { /* dev.panthor.0.test_hang */
+            if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+                int32_t kind = 0;
+                mb_errno_t cerr = arch_copyin(newp, &kind, sizeof(kind));
+                if (mb_is_err(cerr)) {
+                    return cerr;
+                }
+                mb_errno_t herr = mb_panthor_test_hang(kind, ctx);
+                if (mb_is_err(herr)) {
+                    return herr;
+                }
+            }
+            return sysctl_out_u32(oldp, oldlenp, 0U);
+        }
+        case 9407: { /* dev.panthor.0.mcu_boot */
+            if (newp != 0ULL && newlen >= sizeof(int32_t)) {
+                int32_t val = 0;
+                mb_errno_t cerr = arch_copyin(newp, &val, sizeof(val));
+                if (mb_is_err(cerr)) {
+                    return cerr;
+                }
+                mb_errno_t berr = mb_panthor_request_mcu_boot(val, ctx);
+                if (mb_is_err(berr)) {
+                    return berr;
+                }
+            }
+            return sysctl_out_u32(oldp, oldlenp, 0U);
         }
         case 9286: { /* hw.mb.accel.engines */
             char ebuf[512];

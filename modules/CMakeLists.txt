@@ -31,3 +31,9 @@ mb_c_kmodule(mb_bad_abi
   SOURCES mb_bad_abi/mb_bad_abi.c
   DEPS foundation core
 )
+
+mb_c_kmodule(panthor
+  LAYER 4
+  SOURCES panthor/panthor.c
+  DEPS foundation core drivers
+)

@@ -12,7 +12,7 @@
 #include <mb/types.h>
 #include <stdatomic.h>
 
-constexpr size_t MB_LEASE_MAX_GRANTS = 64U;
+constexpr size_t MB_LEASE_MAX_GRANTS = 256U;
 constexpr uint32_t MB_GRANT_ID_NONE = 0xffffffffU;
 
 enum mb_lease_state : uint8_t {

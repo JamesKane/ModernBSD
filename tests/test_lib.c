@@ -9,6 +9,7 @@
 #include <lib/accel.h>
 #include <lib/input.h>
 #include <lib/kld.h>
+#include <lib/panthor.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
@@ -1568,6 +1569,256 @@ static void test_kld(void) {
           "kld valid_name");
 }
 
+/* ---------------- Track G4: lib/panthor host tests ---------------- */
+
+typedef struct {
+    uint8_t ram[512U * 1024U];
+    size_t next_off;
+} pt_host_ram_t;
+
+static bool pt_host_read_phys(void *MB_NULLABLE ctx, uint64_t pa, void *MB_NONNULL dst, size_t len) {
+    const pt_host_ram_t *r = (const pt_host_ram_t *)ctx;
+    if (r == nullptr || pa < 0x100000ULL) {
+        return false;
+    }
+    uint64_t off = pa - 0x100000ULL;
+    if (off + len > sizeof(r->ram)) {
+        return false;
+    }
+    memcpy(dst, r->ram + off, len);
+    return true;
+}
+
+static bool pt_host_write_phys(void *MB_NULLABLE ctx, uint64_t pa, const void *MB_NONNULL src,
+                               size_t len) {
+    pt_host_ram_t *r = (pt_host_ram_t *)ctx;
+    if (r == nullptr || pa < 0x100000ULL) {
+        return false;
+    }
+    uint64_t off = pa - 0x100000ULL;
+    if (off + len > sizeof(r->ram)) {
+        return false;
+    }
+    memcpy(r->ram + off, src, len);
+    return true;
+}
+
+static bool pt_host_tbl_alloc(void *MB_NULLABLE ctx, uint64_t *MB_NONNULL out_pa) {
+    pt_host_ram_t *r = (pt_host_ram_t *)ctx;
+    if (r == nullptr || r->next_off + 4096U > sizeof(r->ram)) {
+        return false;
+    }
+    memset(r->ram + r->next_off, 0, 4096U);
+    *out_pa = 0x100000ULL + (uint64_t)r->next_off;
+    r->next_off += 4096U;
+    return true;
+}
+
+static uint64_t pt_host_tbl_read(void *MB_NULLABLE ctx, uint64_t table_pa, size_t idx) {
+    uint8_t b[8] = {};
+    if (!pt_host_read_phys(ctx, table_pa + (uint64_t)idx * 8ULL, b, 8U)) {
+        return 0ULL;
+    }
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < 8U; i++) {
+        v |= ((uint64_t)b[i]) << (8U * i);
+    }
+    return v;
+}
+
+static void pt_host_tbl_write(void *MB_NULLABLE ctx, uint64_t table_pa, size_t idx, uint64_t desc) {
+    uint8_t b[8];
+    for (size_t i = 0U; i < 8U; i++) {
+        b[i] = (uint8_t)((desc >> (8U * i)) & 0xffU);
+    }
+    (void)pt_host_write_phys(ctx, table_pa + (uint64_t)idx * 8ULL, b, 8U);
+}
+
+static void pt_host_noop_delay(void *MB_NULLABLE ctx, uint32_t us) {
+    (void)ctx;
+    (void)us;
+}
+
+static uint32_t pt_host_sh_rd32(void *MB_NULLABLE ctx, size_t off) {
+    const uint8_t *p = (const uint8_t *)ctx;
+    return (uint32_t)p[off] | ((uint32_t)p[off + 1U] << 8) | ((uint32_t)p[off + 2U] << 16) |
+           ((uint32_t)p[off + 3U] << 24);
+}
+
+static void pt_host_sh_wr32(void *MB_NULLABLE ctx, size_t off, uint32_t v) {
+    uint8_t *p = (uint8_t *)ctx;
+    p[off] = (uint8_t)(v & 0xffU);
+    p[off + 1U] = (uint8_t)((v >> 8) & 0xffU);
+    p[off + 2U] = (uint8_t)((v >> 16) & 0xffU);
+    p[off + 3U] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static void test_panthor(void) {
+    /* 1. Probe, Sky1 harvesting, coherency, SYSC_ALLOC, S5 reset bit map */
+    pt_host_ram_t *ram = (pt_host_ram_t *)calloc(1U, sizeof(pt_host_ram_t));
+    check(ram != nullptr, "panthor host ram alloc");
+    mb_panthor_sim_t sim;
+    mb_panthor_sim_init(&sim, (mb_panthor_phys_ops_t){
+                                  .ctx = ram,
+                                  .read_phys = pt_host_read_phys,
+                                  .write_phys = pt_host_write_phys,
+                              });
+    mb_panthor_regs_t regs = mb_panthor_sim_regs(&sim);
+    mb_panthor_delay_t dly = { .ctx = nullptr, .delay_us = pt_host_noop_delay };
+
+    mb_panthor_info_t info = {};
+    check(mb_is_ok(mb_panthor_probe(&regs, &info)), "panthor probe Sky1");
+    check(info.gpu_id == 0xc8700008U && strcmp(mb_panthor_product_name(&info), "Mali-G720-Immortalis") == 0,
+          "panthor Mali-G720-Immortalis identity");
+    check(mb_pt_info_va_bits(&info) == 48U && mb_pt_info_pa_bits(&info) == 40U,
+          "panthor 48b VA / 40b PA");
+    check(mb_panthor_sky1_harvested(info.shader_present, 0x0000000fU) == 0x00550555ULL,
+          "panthor Sky1 no fuses harvested");
+    check(mb_panthor_sky1_harvested(info.shader_present, 0x0000001fU) == 0x00550554ULL,
+          "panthor Sky1 core 0 fused off");
+    check(mb_panthor_sky1_coherency(&info) == MB_PT_COHERENCY_SHAREABLE_CACHE,
+          "panthor Sky1 ACE-Lite + shareable cache");
+    uint8_t ids[2] = { 0U, 5U };
+    uint8_t pols[2] = { 0x22U, 0x33U };
+    uint32_t sysc_w[8] = {};
+    check(mb_panthor_sky1_sysc_from_pairs(ids, pols, 2U, sysc_w) && sysc_w[0] == 0x22U &&
+              sysc_w[1] == 0x3300U,
+          "panthor Sky1 sysc_from_pairs");
+    uint32_t roff = 0U, rbit = 0U;
+    check(mb_panthor_sky1_s5_reset_bit(MB_PT_SKY1_RST_GPU, &roff, &rbit) && roff == 0x400U &&
+              rbit == 6U,
+          "panthor Sky1 S5 reset line 9 = 0x400 bit 6");
+    check(mb_panthor_sky1_s5_reset_bit(MB_PT_SKY1_RST_GPU_RCSU, &roff, &rbit) && roff == 0x800U &&
+              rbit == 28U,
+          "panthor Sky1 S5 RCSU reset line 119 = 0x800 bit 28");
+
+    /* 2. Soft reset, SYSC, L2 power up/down, cache flush */
+    mb_panthor_sky1_program_sysc(&regs);
+    check(sim.sysc_pbha3 == MB_PT_SKY1_PBHA_OVERRIDE3 && sim.sysc_alloc[0] == 0x00230000U,
+          "panthor SYSC programmed");
+    check(mb_is_ok(mb_panthor_soft_reset(&regs, &dly)), "panthor soft reset");
+    check(mb_is_ok(mb_panthor_l2_power_up(&regs, &dly, mb_panthor_sky1_coherency(&info))),
+          "panthor L2 power up");
+    check(mb_is_ok(mb_panthor_flush(&regs, &dly, MB_PT_FLUSH_PAGE_TABLES)),
+          "panthor cache flush");
+    check(mb_is_ok(mb_panthor_l2_power_down(&regs, &dly)), "panthor L2 power down");
+    sim.dead = true;
+    check(mb_panthor_soft_reset(&regs, &dly).code == MB_ETIMEDOUT.code, "panthor dead GPU timeout");
+    sim.dead = false;
+
+    /* 3. Firmware path, synth builder & parser */
+    char fwp[64];
+    (void)mb_panthor_fw_path(12U, 8U, fwp, sizeof(fwp));
+    check(strcmp(fwp, "arm/mali/arch12.8/mali_csffw.bin") == 0, "panthor fw path");
+    uint8_t fw_blob[512];
+    size_t fw_len = mb_panthor_fw_build_synth(fw_blob, sizeof(fw_blob));
+    mb_panthor_fw_image_t fw_img = {};
+    check(fw_len > 0U && mb_is_ok(mb_panthor_fw_parse(fw_blob, fw_len, &fw_img)),
+          "panthor synth fw parse");
+    check(fw_img.count == 2U && fw_img.skipped_protected == 1U && fw_img.has_git_sha &&
+              fw_img.sections[fw_img.shared_idx].va_start == MB_PT_FW_SHARED_VA,
+          "panthor synth fw sections + skipped protected + git_sha");
+    fw_blob[0] ^= 0xffU;
+    check(mb_is_err(mb_panthor_fw_parse(fw_blob, fw_len, &fw_img)), "panthor bad magic refused");
+
+    /* 4. 4-level LPAE MMU map/walk/unmap + lockaddr + full simulated MCU boot & job execution */
+    mb_panthor_tables_t tbl = {
+        .ctx = ram,
+        .alloc_table = pt_host_tbl_alloc,
+        .read_desc = pt_host_tbl_read,
+        .write_desc = pt_host_tbl_write,
+    };
+    uint64_t mcu_root = 0ULL;
+    check(pt_host_tbl_alloc(ram, &mcu_root), "panthor alloc mcu root");
+    size_t sh_off = ram->next_off;
+    uint64_t sh_pa = 0x100000ULL + (uint64_t)sh_off;
+    ram->next_off += 0x20000U; /* 128 KiB shared section */
+    check(mb_is_ok(mb_panthor_mmu_map(&tbl, mcu_root, 48U, MB_PT_FW_SHARED_VA, sh_pa, 0x20000ULL,
+                                      (mb_panthor_map_t){ .no_exec = true })),
+          "panthor map MCU shared VA");
+    uint64_t desc = mb_panthor_mmu_walk(&tbl, mcu_root, 48U, MB_PT_FW_SHARED_VA);
+    check((desc & 0x0000fffffffff000ULL) == sh_pa, "panthor LPAE walk matches PA");
+    check(mb_panthor_mmu_lockaddr(0x1000000ULL, 0x1001000ULL) == (0x1000000ULL | 14ULL),
+          "panthor lockaddr min 32 KiB window");
+
+    /* Boot simulated MCU, discover v3.13.0 CSF interface, configure, ping, and halt */
+    check(mb_is_ok(mb_panthor_l2_power_up(&regs, &dly, mb_panthor_sky1_coherency(&info))),
+          "panthor L2 up for sim");
+    check(mb_is_ok(mb_panthor_mmu_enable(&regs, &dly, 0U, mcu_root, mb_panthor_mmu_memattr(false),
+                                         mb_panthor_mmu_transcfg(48U, false))),
+          "panthor enable AS0");
+    mb_pt_write32(&regs, MB_PT_REG_MCU_CONTROL, MB_PT_MCU_CTRL_AUTO);
+    check((mb_pt_read32(&regs, MB_PT_REG_JOB_INT + MB_PT_INT_RAWSTAT) & MB_PT_JOB_INT_GLOBAL) != 0U,
+          "panthor sim MCU boot signal");
+
+    mb_panthor_shared_t sh = {
+        .ctx = ram->ram + sh_off,
+        .len = 0x20000U,
+        .read32 = pt_host_sh_rd32,
+        .write32 = pt_host_sh_wr32,
+    };
+    mb_panthor_csf_iface_t iface = {};
+    check(mb_is_ok(mb_panthor_csf_discover(&sh, &iface)) && iface.version.major == 3U &&
+              iface.version.minor == 13U && iface.groups == 8U && iface.streams == 8U &&
+              mb_pt_csf_work_regs(&iface) == 128U,
+          "panthor CSF v3.13.0 discover");
+    mb_panthor_csf_configure(&sh, &iface, info.shader_present, 900000000ULL);
+    mb_pt_write32(&regs, MB_PT_DOORBELL_BASE, 1U);
+    check(mb_panthor_csf_acked(&sh, &iface, MB_PT_GLB_CONFIG_BITS), "panthor CSF config ack");
+    mb_panthor_csf_ping(&sh, &iface);
+    mb_pt_write32(&regs, MB_PT_DOORBELL_BASE, 1U);
+    check(mb_panthor_csf_acked(&sh, &iface, MB_PT_GLB_REQ_PING), "panthor CSF ping ack");
+    mb_panthor_csf_request_halt(&sh, &iface);
+    mb_pt_write32(&regs, MB_PT_DOORBELL_BASE, 1U);
+    check(mb_panthor_csf_halted(&sh, &iface, mb_pt_read32(&regs, MB_PT_REG_MCU_STATUS)),
+          "panthor CSF halt ack");
+
+    /* 5. Ring instruction builder */
+    uint64_t job_w[MB_PT_RING_JOB_WORDS] = {};
+    mb_panthor_ring_build_job(128U, 8U, 0x1000000ULL, 24U, 0x2000000ULL, 1U, job_w);
+    check((job_w[0] >> 56) == 0x02ULL && (job_w[5] >> 56) == 0x20ULL &&
+              (job_w[9] >> 56) == 0x33ULL && (job_w[10] >> 56) == 0x2fULL,
+          "panthor ring 16-word job encoding");
+
+    /* 6. Turn scheduler (fairness + 100 ms starvation boost + realtime immunity + AS limit) */
+    mb_panthor_plan_entry_t ents[9] = {};
+    for (size_t i = 0U; i < 8U; i++) {
+        ents[i] = (mb_panthor_plan_entry_t){
+            .user = 1U, .has_csg = true, .csg = (uint8_t)(15U - i), .space_vm = (uint32_t)(i + 1U),
+            .busy = true, .ran = MB_PT_STARVED_NS,
+        };
+    }
+    ents[8] = (mb_panthor_plan_entry_t){
+        .user = 0U, .has_csg = false, .space_vm = 99U, .busy = true, .ran = 0ULL,
+    };
+    mb_panthor_plan_out_t pl = {};
+    mb_panthor_plan(ents, 9U, (mb_panthor_plan_room_t){ .slots = 8U, .spaces = 7U }, MB_PT_STARVED_NS,
+                    true, true, &pl);
+    check(pl.ahead && pl.count == 7U && pl.order[0] == 8U,
+          "panthor plan boosts starved low-priority group & respects 7 AS limit");
+
+    /* 7. Watchdog & 4-at-once held_back */
+    mb_panthor_rank_t rks[6] = {
+        { 1U, 7U }, { 1U, 6U }, { 1U, 5U }, { 1U, 4U }, { 1U, 3U }, { 0U, 2U },
+    };
+    check(!mb_panthor_held_back(rks[0], rks, 6U) && !mb_panthor_held_back(rks[3], rks, 6U) &&
+              mb_panthor_held_back(rks[4], rks, 6U) && mb_panthor_held_back(rks[5], rks, 6U),
+          "panthor 4-at-once held_back");
+    mb_panthor_watch_t w = {};
+    check(mb_panthor_watch_look(&w, 0U, 0U, true, 100ULL, nullptr) == MB_PANTHOR_LOOK_IDLE,
+          "panthor watch idle");
+    check(mb_panthor_watch_look(&w, 0U, 1U, true, 100ULL, nullptr) == MB_PANTHOR_LOOK_UNTIL,
+          "panthor watch running");
+    check(mb_panthor_watch_look(&w, 0U, 1U, false, 100ULL + 10ULL * MB_PT_LIMIT_NS, nullptr) ==
+              MB_PANTHOR_LOOK_UNTIL,
+          "panthor watch held_back time does not count");
+    check(mb_panthor_watch_look(&w, 0U, 1U, true, 100ULL + 11ULL * MB_PT_LIMIT_NS, nullptr) ==
+              MB_PANTHOR_LOOK_OVERDUE,
+          "panthor watch overdue after 5s runnable");
+
+    free(ram);
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -1587,6 +1838,7 @@ int main(void) {
     test_input();
     test_sound();
     test_kld();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld passed\n");
+    test_panthor();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor passed\n");
     return 0;
 }

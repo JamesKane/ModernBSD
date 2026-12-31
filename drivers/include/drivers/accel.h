@@ -35,6 +35,27 @@ constexpr uint32_t MB_DRM_CAP_VIRGL_VENUS = 1U << 5;
 
 typedef struct mb_drm_dev mb_drm_dev_t;
 
+/* Per-client DRM ioctl callback context passed from L5 services/accel to L4 drivers. */
+typedef struct {
+    void *MB_NONNULL opaque;
+    uint64_t file_id;
+    bool may_prioritize;
+    mb_errno_t (*MB_NONNULL copy_in)(void *MB_NONNULL opaque, void *MB_NONNULL dst,
+                                     uint64_t user_addr, size_t len);
+    mb_errno_t (*MB_NONNULL copy_out)(void *MB_NONNULL opaque, const void *MB_NONNULL src,
+                                      uint64_t user_addr, size_t len);
+    mb_errno_t (*MB_NONNULL new_gem)(void *MB_NONNULL opaque, uint64_t size,
+                                     uint32_t *MB_NONNULL out_handle,
+                                     mb_buffer_t *MB_NULLABLE *MB_NONNULL out_buf);
+    mb_buffer_t *MB_NULLABLE (*MB_NONNULL get_gem)(void *MB_NONNULL opaque, uint32_t handle,
+                                                   uint64_t *MB_NULLABLE out_mmap_off);
+    mb_errno_t (*MB_NONNULL wait_syncobj)(void *MB_NONNULL opaque, uint32_t handle, bool timeline,
+                                          uint64_t point, uint64_t timeout_ns,
+                                          mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NONNULL signal_syncobj)(void *MB_NONNULL opaque, uint32_t handle, bool timeline,
+                                            uint64_t point, mb_fence_t *MB_NONNULL fence);
+} mb_drm_ioctl_ctx_t;
+
 typedef struct {
     mb_errno_t (*MB_NULLABLE atomic_commit)(mb_drm_dev_t *MB_NONNULL dev,
                                             const mb_kms_atomic_req_t *MB_NONNULL req,
@@ -50,6 +71,15 @@ typedef struct {
                                          uint32_t *MB_NULLABLE out_qos_tier,
                                          uint32_t *MB_NULLABLE out_freq_khz,
                                          mb_sleepable_t *MB_NONNULL ctx);
+    mb_errno_t (*MB_NULLABLE driver_ioctl)(mb_drm_dev_t *MB_NONNULL dev,
+                                           const mb_drm_ioctl_ctx_t *MB_NONNULL icx, uint8_t nr,
+                                           void *MB_NONNULL arg, size_t arg_len,
+                                           mb_sleepable_t *MB_NONNULL ctx);
+    void (*MB_NULLABLE file_closed)(mb_drm_dev_t *MB_NONNULL dev, uint64_t file_id);
+    mb_errno_t (*MB_NULLABLE mmap_special)(mb_drm_dev_t *MB_NONNULL dev, uint64_t file_id,
+                                           uint64_t offset, uint64_t len,
+                                           mb_vm_object_t *MB_NULLABLE *MB_NONNULL out_obj,
+                                           mb_sleepable_t *MB_NONNULL ctx);
 } mb_drm_ops_t;
 
 struct mb_drm_dev {
@@ -61,6 +91,9 @@ struct mb_drm_dev {
     enum mb_drm_dev_kind kind;
     uint32_t caps;
     uint16_t island_id;
+    int32_t version_major;
+    int32_t version_minor;
+    int32_t version_patchlevel;
     char name[24];   /* Linux/Mesa DRM driver name: simpledrm, virtio_gpu, sky1_dpu, panthor */
     char desc[48];
     char busid[32];
@@ -176,6 +209,17 @@ void mb_accel_set_vt_master(bool active);
 [[nodiscard]] mb_errno_t mb_accel_force_unbind(const char *MB_NONNULL engine_name,
                                                uint32_t *MB_NONNULL out_ledger_rem);
 
+/* Firmware reader bridge registered by L5 services/accel (zero upward deps). */
+typedef mb_errno_t (*mb_fw_file_read_fn_t)(const char *MB_NONNULL rel_path,
+                                           uint8_t *MB_NULLABLE *MB_NONNULL out_buf,
+                                           size_t *MB_NONNULL out_len,
+                                           mb_sleepable_t *MB_NONNULL ctx);
+void mb_accel_set_fw_reader(mb_fw_file_read_fn_t MB_NULLABLE fn);
+[[nodiscard]] mb_errno_t mb_accel_read_firmware(const char *MB_NONNULL rel_path,
+                                                uint8_t *MB_NULLABLE *MB_NONNULL out_buf,
+                                                size_t *MB_NONNULL out_len,
+                                                mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+
 /* Driver entry points. */
 void mb_fwfb_init(bool has_gop, uint64_t fb_pa, uint64_t fb_size, uint32_t w, uint32_t h,
                   uint32_t stride);
@@ -184,7 +228,15 @@ void mb_fwfb_retire(void);
 void mb_sky1_display_init(const mb_graph_t *MB_NONNULL g);
 [[nodiscard]] mb_errno_t mb_sky1_display_unbind(uint32_t *MB_NONNULL out_ledger_rem);
 void mb_panthor_init(const mb_graph_t *MB_NONNULL g);
+[[nodiscard]] mb_errno_t mb_panthor_rebind(mb_lease_t *MB_NULLABLE parent_lease);
 [[nodiscard]] mb_errno_t mb_panthor_unbind(uint32_t *MB_NONNULL out_ledger_rem);
+void mb_panthor_format_mcu(char *MB_NONNULL buf, size_t cap);
+void mb_panthor_format_power(char *MB_NONNULL buf, size_t cap);
+uint64_t mb_panthor_get_resets(void);
+[[nodiscard]] mb_errno_t mb_panthor_test_hang(int32_t kind, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_panthor_request_mcu_boot(int32_t val, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
 void mb_sky1_media_init(const mb_graph_t *MB_NONNULL g);
 [[nodiscard]] mb_errno_t mb_sky1_vpu_unbind(uint32_t *MB_NONNULL out_ledger_rem);
 [[nodiscard]] mb_errno_t mb_sky1_npu_unbind(uint32_t *MB_NONNULL out_ledger_rem);

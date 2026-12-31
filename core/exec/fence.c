@@ -217,14 +217,14 @@ bool mb_fence_is_done(mb_fence_t *MB_NONNULL f) {
     return mb_fence_get_state(f) != MB_FENCE_PENDING;
 }
 
-mb_errno_t mb_fence_wait(mb_fence_t *MB_NONNULL f, uint64_t timeout_ms,
-                         mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+mb_errno_t mb_fence_wait_ns(mb_fence_t *MB_NONNULL f, uint64_t timeout_ns,
+                            mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     if (f->merge_a != nullptr && f->merge_b != nullptr) {
-        mb_errno_t ea = mb_fence_wait(f->merge_a, timeout_ms, ctx);
+        mb_errno_t ea = mb_fence_wait_ns(f->merge_a, timeout_ns, ctx);
         if (mb_is_err(ea)) {
             return ea;
         }
-        return mb_fence_wait(f->merge_b, timeout_ms, ctx);
+        return mb_fence_wait_ns(f->merge_b, timeout_ns, ctx);
     }
     enum mb_fence_state st = mb_fence_core_state(&f->core);
     if (st == MB_FENCE_SIGNALLED) {
@@ -234,11 +234,18 @@ mb_errno_t mb_fence_wait(mb_fence_t *MB_NONNULL f, uint64_t timeout_ms,
         mb_errno_t fe = mb_fence_core_error(&f->core);
         return mb_is_err(fe) ? fe : MB_EIO;
     }
-    if (timeout_ms == 0ULL) {
+    if (timeout_ns == 0ULL) {
         return MB_ETIMEDOUT;
     }
     uint64_t freq = arch_ticks_freq();
-    uint64_t delta = (freq > 0ULL) ? (timeout_ms * freq) / 1000ULL : timeout_ms * 1000ULL;
+    uint64_t delta = 0ULL;
+    if (freq > 0ULL) {
+        uint64_t sec = timeout_ns / 1000000000ULL;
+        uint64_t rem = timeout_ns % 1000000000ULL;
+        delta = sec * freq + (rem * freq) / 1000000000ULL;
+    } else {
+        delta = timeout_ns / 1000ULL;
+    }
     if (delta == 0ULL) {
         delta = 1ULL;
     }
@@ -259,6 +266,15 @@ mb_errno_t mb_fence_wait(mb_fence_t *MB_NONNULL f, uint64_t timeout_ms,
         return mb_is_err(fe) ? fe : MB_EIO;
     }
     return MB_OK;
+}
+
+mb_errno_t mb_fence_wait(mb_fence_t *MB_NONNULL f, uint64_t timeout_ms,
+                         mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    uint64_t ns = 0ULL;
+    if (ckd_mul(&ns, timeout_ms, 1000000ULL)) {
+        ns = UINT64_MAX / 2ULL;
+    }
+    return mb_fence_wait_ns(f, ns, ctx);
 }
 
 /* ---------------- Wound/Wait Multi-Buffer Lock ---------------- */

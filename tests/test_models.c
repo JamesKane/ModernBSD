@@ -3402,6 +3402,177 @@ static bool run_m32_kld_fs_unload_model(bool bug_no_revoke) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 33: Track G4 Panthor MMU fault slot disable BEFORE core_lock
+ * ========================================================================= */
+
+static bool g_m33_bug = false;
+
+typedef struct {
+    uint32_t w_core_lock;
+    uint32_t w_as_faulting;
+    uint32_t w_req_done;
+    uint32_t w_irq_done;
+} m33_fault_t;
+
+static void m33_init(chk_engine_t *eng, void *raw) {
+    m33_fault_t *c = (m33_fault_t *)raw;
+    c->w_core_lock = chk_word_alloc(eng, 0ULL);
+    c->w_as_faulting = chk_word_alloc(eng, 1ULL);
+    c->w_req_done = chk_word_alloc(eng, 0ULL);
+    c->w_irq_done = chk_word_alloc(eng, 0ULL);
+}
+
+static void m33_submitter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m33_fault_t *c = (m33_fault_t *)raw;
+    m21_lock(eng, c->w_core_lock);
+    while (chk_word_load(eng, c->w_as_faulting, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_block(eng);
+    }
+    m21_unlock(eng, c->w_core_lock);
+    chk_word_store(eng, c->w_req_done, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m33_mmu_irq(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m33_fault_t *c = (m33_fault_t *)raw;
+    if (!g_m33_bug) {
+        chk_word_store(eng, c->w_as_faulting, 0ULL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+    }
+    m21_lock(eng, c->w_core_lock);
+    if (g_m33_bug) {
+        chk_word_store(eng, c->w_as_faulting, 0ULL, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+    }
+    m21_unlock(eng, c->w_core_lock);
+    chk_word_store(eng, c->w_irq_done, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m33_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    m33_fault_t *c = (m33_fault_t *)raw;
+    if (terminal) {
+        CHK_ASSERT(eng,
+                   chk_word_peek(eng, c->w_req_done) == 1ULL &&
+                       chk_word_peek(eng, c->w_irq_done) == 1ULL,
+                   "panthor MMU fault actors deadlocked before completing");
+    }
+}
+
+static bool run_m33_panthor_fault_model(bool bug) {
+    g_m33_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "core-wait-fw", .fn = m33_submitter, .cpu = 0U, .is_irq = false },
+        { .name = "mmu-irq-thread", .fn = m33_mmu_irq, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "panthor-fault-lock-order",
+        .state_size = sizeof(m33_fault_t),
+        .init_fn = m33_init,
+        .invariant_fn = m33_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 34: Track G4 Panthor Hang Recovery (reset before failing/freeing BO)
+ * ========================================================================= */
+
+static bool g_m34_bug = false;
+
+typedef struct {
+    uint32_t w_gpu_running;
+    uint32_t w_dma_active;
+    uint32_t w_job_failed;
+    uint32_t w_bo_freed;
+    uint32_t w_dma_uaf;
+} m34_hang_t;
+
+static void m34_init(chk_engine_t *eng, void *raw) {
+    m34_hang_t *c = (m34_hang_t *)raw;
+    c->w_gpu_running = chk_word_alloc(eng, 1ULL);
+    c->w_dma_active = chk_word_alloc(eng, 0ULL);
+    c->w_job_failed = chk_word_alloc(eng, 0ULL);
+    c->w_bo_freed = chk_word_alloc(eng, 0ULL);
+    c->w_dma_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m34_gpu_dma(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m34_hang_t *c = (m34_hang_t *)raw;
+    chk_word_fetch_add(eng, c->w_dma_active, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, c->w_gpu_running, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_bo_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_dma_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+    chk_word_fetch_add(eng, c->w_dma_active, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+}
+
+static void m34_recover(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m34_hang_t *c = (m34_hang_t *)raw;
+    if (g_m34_bug) {
+        chk_word_store(eng, c->w_job_failed, 1ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_gpu_running, 0ULL, CHK_MO_SEQ_CST);
+    } else {
+        chk_word_store(eng, c->w_gpu_running, 0ULL, CHK_MO_SEQ_CST);
+        while (chk_word_load(eng, c->w_dma_active, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+        chk_word_store(eng, c->w_job_failed, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m34_waiter_free(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m34_hang_t *c = (m34_hang_t *)raw;
+    if (chk_word_load(eng, c->w_job_failed, CHK_MO_ACQUIRE) != 0ULL) {
+        chk_word_store(eng, c->w_bo_freed, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m34_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    (void)terminal;
+    m34_hang_t *c = (m34_hang_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_dma_uaf) == 0ULL,
+               "GPU DMA wrote to job buffer freed before soft_reset completed");
+}
+
+static bool run_m34_panthor_hang_model(bool bug) {
+    g_m34_bug = bug;
+    chk_actor_spec_t actors[3] = {
+        { .name = "gpu-dma", .fn = m34_gpu_dma, .cpu = 0U, .is_irq = false },
+        { .name = "hang-recover", .fn = m34_recover, .cpu = 1U, .is_irq = false },
+        { .name = "waiter-free", .fn = m34_waiter_free, .cpu = 2U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "panthor-hang-recovery",
+        .state_size = sizeof(m34_hang_t),
+        .init_fn = m34_init,
+        .invariant_fn = m34_inv,
+        .actors = actors,
+        .actor_count = 3U,
+        .max_preemptions = 3U,
+        .max_steps = 80U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -3535,6 +3706,14 @@ int main(void) {
     must(run_m32_kld_fs_unload_model(false), "clean kld fs forced unload must pass");
     must(!run_m32_kld_fs_unload_model(true), "planted bug: fs text free without vop revocation must be caught");
 
-    printf("test_models: 32 kernel models passed, 36/36 planted bugs caught by check/\n");
+    /* 33. Track G4 Panthor MMU fault slot disable BEFORE core_lock vs firmware wait */
+    must(run_m33_panthor_fault_model(false), "clean panthor MMU fault lock order must pass");
+    must(!run_m33_panthor_fault_model(true), "planted bug: taking core_lock before disabling faulting AS deadlocks");
+
+    /* 34. Track G4 Panthor hang recovery GPU reset before job completion/free */
+    must(run_m34_panthor_hang_model(false), "clean panthor hang recovery reset-before-free must pass");
+    must(!run_m34_panthor_hang_model(true), "planted bug: freeing GPU job buffer before reset UAF must be caught");
+
+    printf("test_models: 34 kernel models passed, 38/38 planted bugs caught by check/\n");
     return 0;
 }

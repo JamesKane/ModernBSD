@@ -208,6 +208,8 @@ bool mb_wait_wake_one(mb_wait_list_t *MB_NONNULL wl);
 void mb_wait_wake_all(mb_wait_list_t *MB_NONNULL wl);
 void mb_sleep_ticks(uint64_t delta_ticks, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
 void mb_sleep_ms(uint64_t ms, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+uint64_t mb_now_ns(void);
+void mb_delay_us(uint32_t us);
 
 /* Internal scheduler/timer hooks across core/exec files. */
 void mb_sched_init_cpu(uint32_t cpu_id, mb_thread_t *MB_NONNULL idle_th);

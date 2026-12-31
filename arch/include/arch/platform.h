@@ -76,7 +76,7 @@ void arch_cpu_ap_init(uint32_t cpu_id, uint32_t hw_id, uint64_t estack_top);
                                             uint64_t kernel_root_pa,
                                             mb_ap_entry_fn_t MB_NONNULL entry, uint8_t peer_model);
 
-/* Synchronization / idle / console input helpers. */
+/* Synchronization / idle / console input / firmware conduit helpers. */
 void arch_irq_enable(void);
 void arch_irq_disable(void);
 bool arch_irq_is_enabled(void);
@@ -84,5 +84,6 @@ void arch_idle_wait(void);
 void arch_fence_after_seq_cst(void);
 void arch_console_set_mmio(uint64_t va, uint8_t uart_model);
 int arch_console_getc_nonblock(void);
+int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
 
 #endif /* MB_ARCH_PLATFORM_H */

@@ -34,7 +34,7 @@ typedef void (*mb_pub_revoke_fn_t)(void *MB_NULLABLE pub_ctx);
 
 constexpr size_t MB_LEASE_MAX_REGS = 8U;
 constexpr size_t MB_LEASE_MAX_IRQS = 8U;
-constexpr size_t MB_LEASE_MAX_DMAS = 64U;
+constexpr size_t MB_LEASE_MAX_DMAS = 256U;
 constexpr size_t MB_LEASE_MAX_CHILDREN = 16U;
 constexpr size_t MB_LEASE_MAX_PUBS = 8U;
 

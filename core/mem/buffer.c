@@ -151,6 +151,50 @@ mb_errno_t mb_buffer_engine_write(mb_buffer_t *MB_NONNULL buf, uint64_t offset,
     return mb_vm_obj_write(buf->vmobj, offset, src, len, ctx);
 }
 
+mb_errno_t mb_buffer_get_phys_pages(mb_buffer_t *MB_NONNULL buf, uint64_t first_page,
+                                    size_t page_count, uint64_t *MB_NONNULL out_pas,
+                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    uint64_t total_pages = buf->size >> 12;
+    uint64_t end_page = 0ULL;
+    if (ckd_add(&end_page, first_page, (uint64_t)page_count) || end_page > total_pages) {
+        return MB_EINVAL;
+    }
+    for (size_t i = 0U; i < page_count; i++) {
+        mb_paddr_t pa = {};
+        bool writable = false;
+        mb_errno_t err =
+            mb_vm_obj_get_page(buf->vmobj, first_page + (uint64_t)i, true, true, &pa, &writable,
+                               ctx);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        out_pas[i] = pa.raw;
+    }
+    return MB_OK;
+}
+
+mb_errno_t mb_vm_obj_create_page_data(const void *MB_NONNULL data, size_t len,
+                                      mb_vm_object_t *MB_NULLABLE *MB_NONNULL out,
+                                      mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    if (len > 4096U) {
+        return MB_EINVAL;
+    }
+    mb_vm_object_t *vmo = nullptr;
+    mb_errno_t err = mb_vm_obj_create(1ULL, MB_VMOBJ_ANON, &vmo);
+    if (mb_is_err(err) || vmo == nullptr) {
+        return mb_is_err(err) ? err : MB_ENOMEM;
+    }
+    if (len > 0U) {
+        err = mb_vm_obj_write(vmo, 0ULL, data, len, ctx);
+        if (mb_is_err(err)) {
+            mb_vm_obj_release(vmo);
+            return err;
+        }
+    }
+    *out = vmo;
+    return MB_OK;
+}
+
 uint32_t mb_buffer_active_count(void) {
     return atomic_load_explicit(&g_active_buffers, memory_order_acquire);
 }

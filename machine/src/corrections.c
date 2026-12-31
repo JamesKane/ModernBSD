@@ -60,6 +60,24 @@ static void quirk_cix_sky1_orangepi6plus(mb_graph_t *MB_NONNULL g) {
     if (mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_SCMI) == nullptr) {
         (void)mb_graph_add_block(g, MB_BLK_PEER, MB_PEER_SCMI, "sky1-scmi", "arm,scmi");
     }
+    if (mb_graph_find_first(g, MB_BLK_RESET, 0U) == nullptr) {
+        uint16_t rid = mb_graph_add_block(g, MB_BLK_RESET, 0U, "sky1-s5-reset", "CIXHA020");
+        if (rid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, rid, (mb_reg_range_t){ .base = 0x16000000ULL, .size = 0x1000ULL });
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_GPU, 0U) == nullptr) {
+        uint16_t gid = mb_graph_add_block(g, MB_BLK_GPU, 0U, "sky1-mali-g720", "CIXH5000");
+        if (gid != MB_BLOCK_NONE) {
+            /* Range 0 = RCSU (64 KiB shared), Range 1 = GPU (4.5 MiB), GSIVs 0x10D..0x10F. */
+            (void)mb_graph_add_range(g, gid, (mb_reg_range_t){ .base = 0x15000000ULL, .size = 0x10000ULL });
+            (void)mb_graph_add_range(g, gid, (mb_reg_range_t){ .base = 0x15010000ULL, .size = 0x480000ULL });
+            g->blocks[gid].irq_nums[0] = 0x10dU;
+            g->blocks[gid].irq_nums[1] = 0x10eU;
+            g->blocks[gid].irq_nums[2] = 0x10fU;
+            g->blocks[gid].irq_count = 3U;
+        }
+    }
 }
 
 static void quirk_amd_x870e(mb_graph_t *MB_NONNULL g) {

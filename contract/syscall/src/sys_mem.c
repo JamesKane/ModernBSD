@@ -96,9 +96,9 @@ bool mb_sys_dispatch_mem(mb_proc_t *MB_NONNULL p, uint32_t num,
                 obj = mb_buffer_get_vmobj(f->dmabuf);
                 mb_file_release(f);
             } else if (f->kind == MB_FILE_DRM && f->drm_client != nullptr) {
-                obj = mb_drm_client_mmap_vmobj(f->drm_client, offset);
+                obj = mb_drm_client_mmap_vmobj(f->drm_client, offset, len, ctx);
                 mb_file_release(f);
-                offset = 0ULL; /* DRM dumb/GEM mmap offset identifies the BO */
+                offset = 0ULL; /* DRM dumb/GEM/MMIO mmap offset identifies the BO or special page */
             } else if (f->vnode != nullptr && f->vnode->ops->get_vmobj != nullptr) {
                 obj = f->vnode->ops->get_vmobj(f->vnode);
                 mb_file_release(f);

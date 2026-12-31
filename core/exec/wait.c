@@ -257,3 +257,27 @@ void mb_sleep_ms(uint64_t ms, mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     }
     mb_sleep_ticks(ticks, ctx);
 }
+
+uint64_t mb_now_ns(void) {
+    uint64_t f = arch_ticks_freq();
+    uint64_t t = arch_ticks_now();
+    if (f == 0ULL) {
+        return t * 1000ULL;
+    }
+    return (t / f) * 1000000000ULL + ((t % f) * 1000000000ULL) / f;
+}
+
+void mb_delay_us(uint32_t us) {
+    if (us == 0U) {
+        return;
+    }
+    uint64_t f = arch_ticks_freq();
+    uint64_t delta = (f > 0ULL) ? ((uint64_t)us * f) / 1000000ULL : (uint64_t)us;
+    if (delta == 0ULL) {
+        delta = 1ULL;
+    }
+    uint64_t t0 = arch_ticks_now();
+    while ((arch_ticks_now() - t0) < delta) {
+        mb_platform_cpu_relax();
+    }
+}

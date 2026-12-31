@@ -461,6 +461,9 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
                      compat_contains(n->method_raw, n->method_len, "smc"))
                         ? MB_PEER_PSCI_SMC
                         : MB_PEER_PSCI_HVC;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "arm,mali-valhall-csf") ||
+               compat_contains(n->compat_raw, n->compat_len, "arm,mali-tyr")) {
+        kind = MB_BLK_GPU;
     } else if (compat_contains(n->compat_raw, n->compat_len, "pci-host-ecam-generic")) {
         kind = MB_BLK_PCI_HOST;
     } else if (n->is_intc) {
