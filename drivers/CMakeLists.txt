@@ -10,12 +10,17 @@ mb_c_module(drivers
     src/virtio_rng.c
     src/virtio_net.c
     src/nvme.c
+    src/ahci.c
     src/e1000.c
     src/rge.c
+    src/bge.c
     src/xhci.c
     src/sdhci.c
     src/platform_bus.c
     src/spacemit.c
+    src/qcom.c
+    src/jh7110.c
+    src/asmc.c
     src/accel_core.c
     src/fwfb.c
     src/virtio_gpu.c

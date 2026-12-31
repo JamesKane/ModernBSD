@@ -10,6 +10,8 @@
 #include <core/mem.h>
 #include <lib/accel.h>
 #include <lib/dma_safety.h>
+#include <lib/m10_boards.h>
+#include <lib/qcom.h>
 #include <lib/epoch.h>
 #include <lib/lease.h>
 #include <lib/power.h>
@@ -4793,6 +4795,258 @@ static bool run_m49_asym_hart_steal_isa_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 50 (M10 Dragon Q8B): RPMh Active TCS VRM 16-Byte Collision Guard
+ * =========================================================================
+ * Actor 0 votes VRM voltage (+0x0 = 0x40010) on TCS 0 while Actor 1 votes
+ * VRM enable (+0x4 = 0x40014) on the SAME PMIC regulator across TCS 1.
+ * Planted bug checks exact address equality instead of VRM 16-byte group
+ * masking (mb_qcom_rpmh_addr_conflicts), allowing simultaneous hardware
+ * votes to collide on one VRM regulator!
+ */
+static bool g_m50_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_tcs0_addr;
+    uint32_t w_tcs1_addr;
+    uint32_t w_collision;
+} m50_rpmh_t;
+
+static void m50_init(chk_engine_t *eng, void *raw) {
+    m50_rpmh_t *c = (m50_rpmh_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_tcs0_addr = chk_word_alloc(eng, 0ULL);
+    c->w_tcs1_addr = chk_word_alloc(eng, 0ULL);
+    c->w_collision = chk_word_alloc(eng, 0ULL);
+}
+
+static void m50_voter0(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m50_rpmh_t *c = (m50_rpmh_t *)raw;
+    const uint32_t addr = 0x40010U;
+    m21_lock(eng, c->w_lock);
+    uint32_t peer = (uint32_t)chk_word_load(eng, c->w_tcs1_addr, CHK_MO_SEQ_CST);
+    bool conflict = (peer != 0U) && (g_m50_bug ? (peer == addr)
+                                               : mb_qcom_rpmh_addr_conflicts(peer, addr));
+    if (!conflict) {
+        chk_word_store(eng, c->w_tcs0_addr, addr, CHK_MO_SEQ_CST);
+        if (peer != 0U && mb_qcom_rpmh_addr_conflicts(peer, addr)) {
+            chk_word_store(eng, c->w_collision, 1ULL, CHK_MO_SEQ_CST);
+        }
+        m21_unlock(eng, c->w_lock);
+        chk_yield(eng);
+        m21_lock(eng, c->w_lock);
+        chk_word_store(eng, c->w_tcs0_addr, 0ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m50_voter1(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m50_rpmh_t *c = (m50_rpmh_t *)raw;
+    const uint32_t addr = 0x40014U; /* Same VRM regulator (+4 enable) */
+    m21_lock(eng, c->w_lock);
+    uint32_t peer = (uint32_t)chk_word_load(eng, c->w_tcs0_addr, CHK_MO_SEQ_CST);
+    bool conflict = (peer != 0U) && (g_m50_bug ? (peer == addr)
+                                               : mb_qcom_rpmh_addr_conflicts(peer, addr));
+    if (!conflict) {
+        chk_word_store(eng, c->w_tcs1_addr, addr, CHK_MO_SEQ_CST);
+        if (peer != 0U && mb_qcom_rpmh_addr_conflicts(peer, addr)) {
+            chk_word_store(eng, c->w_collision, 1ULL, CHK_MO_SEQ_CST);
+        }
+        m21_unlock(eng, c->w_lock);
+        chk_yield(eng);
+        m21_lock(eng, c->w_lock);
+        chk_word_store(eng, c->w_tcs1_addr, 0ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m50_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m50_rpmh_t *c = (m50_rpmh_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_collision) == 0ULL,
+               "concurrent RPMh TCS votes collided on same VRM regulator");
+}
+
+static bool run_m50_qcom_rpmh_vrm_model(bool bug) {
+    g_m50_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "vrm-volt-vote", .fn = m50_voter0, .cpu = 0U, .is_irq = false },
+        { .name = "vrm-en-vote", .fn = m50_voter1, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m10-qcom-rpmh-vrm-collision",
+        .state_size = sizeof(m50_rpmh_t),
+        .init_fn = m50_init,
+        .invariant_fn = m50_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 51 (M10 Mac Pro 6,1): Shared Heatsink Dual-D700 plimit vs Boost
+ * =========================================================================
+ * Actor 0 (thermal core) sees GPU0 hit 90 C on the shared heatsink and
+ * latches plimit=1 on BOTH FirePro D700s (dropping GPU1 to 300 MHz).
+ * Concurrently, Actor 1 (GPU1 DPM) boosts GPU1 to 850 MHz. Planted bug
+ * checks stale pre-lock plimit, boosting GPU1 while shared heatsink is HOT!
+ */
+static bool g_m51_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_plimit;
+    uint32_t w_gpu1_mhz;
+    uint32_t w_viol;
+} m51_macpro_t;
+
+static void m51_init(chk_engine_t *eng, void *raw) {
+    m51_macpro_t *c = (m51_macpro_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_plimit = chk_word_alloc(eng, 0ULL);
+    c->w_gpu1_mhz = chk_word_alloc(eng, 500ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m51_thermal_hot(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m51_macpro_t *c = (m51_macpro_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_plimit, 1ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_gpu1_mhz, 300ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m51_gpu1_boost(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m51_macpro_t *c = (m51_macpro_t *)raw;
+    uint64_t pre = chk_word_load(eng, c->w_plimit, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_lock);
+    bool allow = g_m51_bug ? (pre == 0ULL) : (chk_word_load(eng, c->w_plimit, CHK_MO_SEQ_CST) == 0ULL);
+    if (allow) {
+        chk_word_store(eng, c->w_gpu1_mhz, 850ULL, CHK_MO_SEQ_CST);
+    }
+    if (chk_word_load(eng, c->w_plimit, CHK_MO_SEQ_CST) != 0ULL &&
+        chk_word_load(eng, c->w_gpu1_mhz, CHK_MO_SEQ_CST) > 300ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m51_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m51_macpro_t *c = (m51_macpro_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "GPU1 boosted above 300 MHz while Mac Pro 6,1 shared heatsink plimit active");
+}
+
+static bool run_m51_macpro61_dual_gpu_model(bool bug) {
+    g_m51_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "macpro-thermal", .fn = m51_thermal_hot, .cpu = 0U, .is_irq = false },
+        { .name = "d700-gpu1-dpm", .fn = m51_gpu1_boost, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m10-macpro61-dual-gpu-plimit",
+        .state_size = sizeof(m51_macpro_t),
+        .init_fn = m51_init,
+        .invariant_fn = m51_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 52 (M10 VisionFive 2 JH7110): DVFS 1500 MHz Voltage-Before-Freq Order
+ * =========================================================================
+ * Actor 0 ramps U74 cores from 750 MHz (800 mV) to 1500 MHz (requires 1040 mV
+ * on AXP15060 DCDC2); Actor 1 concurrently observes (freq, mv). Planted bug
+ * programs cpu_core divider to 1500 MHz BEFORE raising DCDC2 to 1040 mV!
+ */
+static bool g_m52_bug = false;
+
+typedef struct {
+    uint32_t w_dcdc2_mv;
+    uint32_t w_cpu_mhz;
+    uint32_t w_undervolt;
+} m52_vf2_t;
+
+static void m52_init(chk_engine_t *eng, void *raw) {
+    m52_vf2_t *c = (m52_vf2_t *)raw;
+    c->w_dcdc2_mv = chk_word_alloc(eng, 800ULL);
+    c->w_cpu_mhz = chk_word_alloc(eng, 750ULL);
+    c->w_undervolt = chk_word_alloc(eng, 0ULL);
+}
+
+static void m52_ramp_up(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m52_vf2_t *c = (m52_vf2_t *)raw;
+    if (g_m52_bug) {
+        chk_word_store(eng, c->w_cpu_mhz, 1500ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_dcdc2_mv, 1040ULL, CHK_MO_SEQ_CST);
+    } else {
+        chk_word_store(eng, c->w_dcdc2_mv, 1040ULL, CHK_MO_SEQ_CST);
+        chk_yield(eng);
+        chk_word_store(eng, c->w_cpu_mhz, 1500ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m52_observer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m52_vf2_t *c = (m52_vf2_t *)raw;
+    uint64_t mhz = chk_word_load(eng, c->w_cpu_mhz, CHK_MO_SEQ_CST);
+    uint64_t mv = chk_word_load(eng, c->w_dcdc2_mv, CHK_MO_SEQ_CST);
+    if (mhz > 750ULL && mv < 1040ULL) {
+        chk_word_store(eng, c->w_undervolt, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m52_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m52_vf2_t *c = (m52_vf2_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_undervolt) == 0ULL,
+               "JH7110 U74 ran at 1500 MHz before AXP15060 DCDC2 reached 1040 mV");
+}
+
+static bool run_m52_jh7110_dvfs_volt_order_model(bool bug) {
+    g_m52_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "jh7110-dvfs-ramp", .fn = m52_ramp_up, .cpu = 0U, .is_irq = false },
+        { .name = "u74-voltage-obs", .fn = m52_observer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m10-jh7110-dvfs-voltage-order",
+        .state_size = sizeof(m52_vf2_t),
+        .init_fn = m52_init,
+        .invariant_fn = m52_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -4994,6 +5248,18 @@ int main(void) {
     must(run_m49_asym_hart_steal_isa_model(false), "clean asymmetric hart steal ISA guard must pass");
     must(!run_m49_asym_hart_steal_isa_model(true), "planted bug: stealing AI task onto non-AI hart must be caught");
 
-    printf("test_models: 49 kernel models passed, 53/53 planted bugs caught by check/\n");
+    /* 50. M10 Dragon Q8B RPMh active TCS VRM 16-byte resource-group collision guard */
+    must(run_m50_qcom_rpmh_vrm_model(false), "clean RPMh VRM 16-byte collision guard must pass");
+    must(!run_m50_qcom_rpmh_vrm_model(true), "planted bug: exact-addr VRM check allowing collision must be caught");
+
+    /* 51. M10 Mac Pro 6,1 shared heatsink dual-D700 plimit vs concurrent boost */
+    must(run_m51_macpro61_dual_gpu_model(false), "clean MacPro6,1 shared heatsink dual-D700 plimit must pass");
+    must(!run_m51_macpro61_dual_gpu_model(true), "planted bug: stale plimit letting GPU1 boost while hot must be caught");
+
+    /* 52. M10 VisionFive 2 JH7110 1500 MHz voltage-before-frequency ordering */
+    must(run_m52_jh7110_dvfs_volt_order_model(false), "clean JH7110 voltage-before-frequency ramp must pass");
+    must(!run_m52_jh7110_dvfs_volt_order_model(true), "planted bug: 1500 MHz before 1.04 V DCDC2 must be caught");
+
+    printf("test_models: 52 kernel models passed, 56/56 planted bugs caught by check/\n");
     return 0;
 }

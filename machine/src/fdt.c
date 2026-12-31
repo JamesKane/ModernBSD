@@ -401,8 +401,8 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
     if (parent >= 0 && scopes[parent].is_cpus &&
         ((n->devtype_raw != nullptr && compat_contains(n->devtype_raw, n->devtype_len, "cpu")) ||
          strncmp(n->name, "cpu@", 4U) == 0)) {
-        if (n->disabled) {
-            return;
+        if (n->disabled || compat_contains(n->compat_raw, n->compat_len, "sifive,s7")) {
+            return; /* Skip disabled CPUs and StarFive JH7110 S7 no-MMU monitor hart 0 */
         }
         uint64_t hw_id = 0ULL;
         if (n->reg_raw != nullptr && fdt_read_cells(n->reg_raw, n->reg_len, ac, &hw_id)) {
@@ -479,11 +479,16 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
         if (eff_reg_shift == 0U) {
             eff_reg_shift = 2U;
         }
+    } else if (compat_contains(n->compat_raw, n->compat_len, "qcom,geni-debug-uart") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,geni-uart")) {
+        kind = MB_BLK_UART;
+        sub_model = MB_UART_QCOM_GENI;
     } else if (compat_contains(n->compat_raw, n->compat_len, "ns16550a") ||
                compat_contains(n->compat_raw, n->compat_len, "ns16550")) {
         kind = MB_BLK_UART;
         sub_model = MB_UART_16550_MMIO;
-    } else if (compat_contains(n->compat_raw, n->compat_len, "arm,smmu-v3")) {
+    } else if (compat_contains(n->compat_raw, n->compat_len, "arm,smmu-v3") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,sc8280xp-smmu-500")) {
         kind = MB_BLK_IOMMU;
         sub_model = MB_IOMMU_MODEL_SMMUV3;
     } else if (compat_contains(n->compat_raw, n->compat_len, "riscv,iommu") ||
@@ -494,16 +499,37 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
                compat_contains(n->compat_raw, n->compat_len, "arm,scmi-shmem")) {
         kind = MB_BLK_PEER;
         sub_model = MB_PEER_SCMI;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "qcom,rpmh-rsc") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,cmd-db") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,smem") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,tcsr-mutex")) {
+        kind = MB_BLK_PEER;
+        sub_model = MB_PEER_QCOM_RPMH;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-pmu")) {
+        kind = MB_BLK_PEER;
+        sub_model = MB_PEER_JH7110_PMU;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "sifive,fu740-c000-ccache") ||
+               compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-ccache")) {
+        kind = MB_BLK_CACHE;
+        sub_model = 1U;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "qcom,sc8280xp-tsens") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,tsens-v2") ||
+               compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-temp")) {
+        kind = MB_BLK_SENSOR;
+        sub_model = compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-temp") ? 2U : 1U;
     } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-i2c") ||
                compat_contains(n->compat_raw, n->compat_len, "cix,sky1-i2c") ||
                compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-i2c") ||
-               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-i2c")) {
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-i2c") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,geni-i2c")) {
         kind = MB_BLK_I2C;
     } else if (compat_contains(n->compat_raw, n->compat_len, "snps,dw-apb-gpio") ||
                compat_contains(n->compat_raw, n->compat_len, "arm,pl061") ||
                compat_contains(n->compat_raw, n->compat_len, "cix,sky1-gpio") ||
                compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-gpio") ||
-               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-gpio")) {
+               compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-gpio") ||
+               compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-sys-pinctrl") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,sc8280xp-tlmm")) {
         kind = MB_BLK_GPIO;
     } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-sdhci") ||
                compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-sdhci")) {
@@ -511,7 +537,9 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
         sub_model = 1U; /* SpacemiT SDHCI quirks (preset/timeout) */
     } else if (compat_contains(n->compat_raw, n->compat_len, "generic-sdhci") ||
                compat_contains(n->compat_raw, n->compat_len, "arasan,sdhci") ||
-               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-sdhci")) {
+               compat_contains(n->compat_raw, n->compat_len, "cix,sky1-sdhci") ||
+               compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-mmc") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,sdhci-msm-v5")) {
         kind = MB_BLK_SDHCI;
     } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-emac")) {
         kind = MB_BLK_NIC;
@@ -520,12 +548,22 @@ static void commit_fdt_node(mb_graph_t *MB_NONNULL g, const fdt_scope_t *MB_NONN
                compat_contains(n->compat_raw, n->compat_len, "snps,dwmac-5.40a")) {
         kind = MB_BLK_NIC;
         sub_model = MB_NIC_SNPS_DWMAC;
+    } else if (compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-dwmac")) {
+        kind = MB_BLK_NIC;
+        sub_model = MB_NIC_JH7110_DWMAC;
     } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-syscon-apmu")) {
         kind = MB_BLK_CLOCK;
         sub_model = 1U; /* SpacemiT K1 APMU clock/reset controller */
     } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-syscon-apmu")) {
         kind = MB_BLK_CLOCK;
         sub_model = 2U; /* SpacemiT K3 APMU clock/reset controller */
+    } else if (compat_contains(n->compat_raw, n->compat_len, "starfive,jh7110-syscrg")) {
+        kind = MB_BLK_CLOCK;
+        sub_model = 3U; /* StarFive JH7110 SYSCRG */
+    } else if (compat_contains(n->compat_raw, n->compat_len, "qcom,sc8280xp-cpufreq-epss") ||
+               compat_contains(n->compat_raw, n->compat_len, "qcom,cpufreq-epss")) {
+        kind = MB_BLK_POWER;
+        sub_model = 1U; /* Qualcomm SC8280XP EPSS DVFS */
     } else if (compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-syscon-apbc") ||
                compat_contains(n->compat_raw, n->compat_len, "spacemit,k3-syscon-apbc") ||
                compat_contains(n->compat_raw, n->compat_len, "spacemit,k1-syscon-mpmu") ||

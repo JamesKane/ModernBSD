@@ -25,6 +25,8 @@ static atomic_bool g_worker_started = false;
 /* Registered L4 firmware peer (SCMI v2.0 on Sky1, or built-in software peer in QEMU). */
 static const mb_power_peer_ops_t *MB_NULLABLE g_peer_ops = nullptr;
 static void *MB_NULLABLE g_peer_ctx = nullptr;
+static mb_power_shutdown_hook_t g_shutdown_hooks[4];
+static uint32_t g_shutdown_hook_count = 0U;
 
 /* Software SCMI-equivalent peer state when running on QEMU without a physical SCP. */
 static atomic_uint_least32_t g_sw_domain_mask = 0U;
@@ -152,6 +154,12 @@ void mb_power_register_peer(const mb_power_peer_ops_t *MB_NONNULL ops, void *MB_
     g_peer_ops = ops;
     g_peer_ctx = ctx;
     mb_logf("  power: registered firmware peer '%s'\n", ops->name);
+}
+
+void mb_power_register_shutdown_hook(mb_power_shutdown_hook_t MB_NONNULL fn) {
+    if (g_shutdown_hook_count < MB_ARRAY_LEN(g_shutdown_hooks)) {
+        g_shutdown_hooks[g_shutdown_hook_count++] = fn;
+    }
 }
 
 /* Step execution hooks invoked by lib/power (runs under g_power_lock in short non-blocking peer ops,
@@ -490,6 +498,11 @@ mb_errno_t mb_power_island_reset_failed(uint16_t island_id) MB_REQUIRES(!&g_powe
 }
 
 uint32_t mb_power_system_shutdown(void) MB_REQUIRES(!&g_power_lock) {
+    for (uint32_t i = 0U; i < g_shutdown_hook_count; i++) {
+        if (g_shutdown_hooks[i] != nullptr) {
+            g_shutdown_hooks[i]();
+        }
+    }
     if (!g_power_inited) {
         return 0U;
     }

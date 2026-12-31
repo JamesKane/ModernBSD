@@ -150,8 +150,17 @@ void arch_icache_sync(mb_kvaddr_t va, size_t len) {
 #endif
 }
 
-void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t line_size,
-                      bool has_zicbom) {
+[[maybe_unused]] static mb_ext_dcache_flush_fn_t g_ext_dcache_fn = nullptr;
+[[maybe_unused]] static void *MB_NULLABLE g_ext_dcache_ctx = nullptr;
+
+void arch_register_ext_dcache_flush(mb_ext_dcache_flush_fn_t MB_NULLABLE fn,
+                                    void *MB_NULLABLE ctx) {
+    g_ext_dcache_fn = fn;
+    g_ext_dcache_ctx = ctx;
+}
+
+void arch_dcache_sync_pa(mb_kvaddr_t va, mb_paddr_t pa, size_t len, uint8_t cache_op,
+                         uint32_t line_size, bool has_zicbom) {
     if (len == 0U || cache_op == 0U) {
         return;
     }
@@ -163,11 +172,13 @@ void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t lin
         return;
     }
 #if defined(__x86_64__)
+    (void)pa;
     (void)start;
     (void)end;
     (void)has_zicbom;
     atomic_thread_fence(memory_order_seq_cst);
 #elif defined(__aarch64__)
+    (void)pa;
     (void)has_zicbom;
     for (uint64_t p = start; p < end; p += step) {
         if (cache_op == 1U) {
@@ -182,6 +193,7 @@ void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t lin
     __asm__ volatile("dsb sy" : : : "memory");
 #elif defined(__riscv)
     if (has_zicbom) {
+        (void)pa;
         for (uint64_t p = start; p < end; p += step) {
             if (cache_op == 1U) {
                 /* Sound: RISC-V Zicbom cbo.clean (0x0f, funct3=2, imm=1) to PoC before DMA. */
@@ -194,7 +206,14 @@ void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t lin
                 __asm__ volatile(".insn i 0x0f, 2, x0, 2(%0)" : : "r"(p) : "memory");
             }
         }
+    } else if (g_ext_dcache_fn != nullptr && pa.raw != 0ULL) {
+        g_ext_dcache_fn(pa, len, cache_op, g_ext_dcache_ctx);
     }
     atomic_thread_fence(memory_order_seq_cst);
 #endif
+}
+
+void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t line_size,
+                      bool has_zicbom) {
+    arch_dcache_sync_pa(va, (mb_paddr_t){ 0ULL }, len, cache_op, line_size, has_zicbom);
 }

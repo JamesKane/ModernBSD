@@ -117,7 +117,9 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
     const char *iommu_dev = "";
     bool add_virtio_gpu = (iommu_mode == 3);
     bool add_track_h = (iommu_mode == 4);
-    int eff_iommu = (add_virtio_gpu || add_track_h) ? 0 : iommu_mode;
+    bool add_m10 = (iommu_mode == 6);
+    bool add_z690_usb_root = (iommu_mode == 7);
+    int eff_iommu = (add_virtio_gpu || add_track_h || add_m10 || add_z690_usb_root) ? 0 : iommu_mode;
     switch (isa) {
     case ISA_AMD64:
         qbin = "qemu-system-x86_64";
@@ -167,7 +169,17 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
                                "-device usb-tablet,bus=xhci0.0 "
                                "-device usb-audio,bus=xhci0.0,audiodev=snd0 ");
     }
-    if (nvme2_disk != nullptr) {
+    if (add_m10 && nvme2_disk != nullptr) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -device ich9-ahci,id=ahci0 "
+                               "-drive if=none,id=sata0,format=raw,file='%s' "
+                               "-device ide-hd,drive=sata0,bus=ahci0.0 ",
+                               nvme2_disk);
+        if (isa == ISA_AMD64) {
+            ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                                   " -device isa-applesmc ");
+        }
+    } else if (nvme2_disk != nullptr) {
         ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
                                " -drive if=none,id=nv2,format=raw,file='%s' "
                                "-device nvme,serial=mb1,id=nvme1 "
@@ -179,8 +191,8 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
                                " -device qemu-xhci,id=xhci0 "
                                "-device usb-kbd,bus=xhci0.0 "
                                "-drive if=none,id=usbd,format=raw,file='%s' "
-                               "-device usb-storage,drive=usbd,bus=xhci0.0 ",
-                               usb_disk);
+                               "-device usb-storage,drive=usbd,bus=xhci0.0%s ",
+                               usb_disk, add_z690_usb_root ? ",bootindex=0" : "");
     }
     if (sd_disk != nullptr) {
         ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
@@ -216,10 +228,11 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
              "-drive if=pflash,format=raw,file='%s' "
              "-drive if=none,id=disk,format=raw,file='%s' "
              "-device nvme,serial=mb0,id=nvme0 "
-             "-device nvme-ns,drive=disk,bus=nvme0,bootindex=0 "
+             "-device nvme-ns,drive=disk,bus=nvme0%s "
              "-device virtio-rng-pci "
              "%s -serial stdio 2>'%s'",
-             qbin, qmach, iommu_dev, code_fd, vars_fd, root_disk, extra_devs, qlog_path);
+             qbin, qmach, iommu_dev, code_fd, vars_fd, root_disk,
+             add_z690_usb_root ? "" : ",bootindex=0", extra_devs, qlog_path);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -2784,6 +2797,240 @@ int cmd_rvmetaltest(int argc, char **argv) {
     return 0;
 }
 
+/* ---------------- `./mb m10test [isa...]` (M10 Remaining Boards Suite) ---------------- */
+
+static int m10test_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/m10test", isa_name(isa));
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rcconf[] =
+        "hostname=\"modernbsd-m10\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "sshd_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\n"
+        "cron_enable=\"NO\"\n"
+        "syslogd_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\n"
+        "savecore_enable=\"NO\"\n"
+        "dumpdev=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rcconf, strlen(k_rcconf))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb type=dir uname=root gname=wheel mode=0755\n"
+             "./mb/m10_boards_test.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/m10/m10_boards_test.sh\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:nda0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    char sata_img[PATH_MAX], usb_img[PATH_MAX];
+    snprintf(sata_img, sizeof(sata_img), "%s/%s/sata_ada0.img", cwd, work);
+    snprintf(usb_img, sizeof(usb_img), "%s/%s/usb_da0.img", cwd, work);
+    char dd_cmd[PATH_MAX * 2];
+    snprintf(dd_cmd, sizeof(dd_cmd),
+             "dd if=/dev/zero of=%s bs=1M count=8 status=none && "
+             "dd if=/dev/zero of=%s bs=1M count=8 status=none",
+             sata_img, usb_img);
+    if (run_sh(dd_cmd) != 0) {
+        return 1;
+    }
+
+    printf("==> m10test (%s): booting ModernBSD for M10 Remaining Boards suite (AHCI ada0 + USB da0 + QCom + JH7110 + MacPro6,1/ASMC)\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, root_disk, sata_img, usb_img, nullptr, nullptr, nullptr, 6,
+                         &vm)) {
+        goto cleanup;
+    }
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "m10test (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "m10test (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/m10_boards_test.sh; printf 'M10_BOARDS_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M10_BOARDS_DONE", mark, 120) ||
+        strstr(vm.log + mark, "=== M10_BOARDS_INSPECT_OK ===") == nullptr) {
+        fprintf(stderr, "m10test (%s): m10_boards_test.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30)) {
+        fprintf(stderr, "m10test (%s): clean halt -p FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- m10test %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (!ok) {
+        return 1;
+    }
+
+    /* Pass 2 on amd64: Z690 shared-host USB-only boot proof (root on ufs:da0p2, untouched NVMe). */
+    if (isa == ISA_AMD64) {
+        char work_usb[PATH_MAX];
+        snprintf(work_usb, sizeof(work_usb), "build/%s/m10test-usb", isa_name(isa));
+        if (!mkdir_p(work_usb)) {
+            return 1;
+        }
+        char usb_root[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, work_usb, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:da0p2\"\n", "64m", mb_mf, usb_root,
+                              sizeof(usb_root))) {
+            return 1;
+        }
+        char host_nvme[PATH_MAX];
+        snprintf(host_nvme, sizeof(host_nvme), "%s/%s/untouched_host_nvme.img", cwd, work_usb);
+        snprintf(dd_cmd, sizeof(dd_cmd), "dd if=/dev/zero of=%s bs=1M count=8 status=none",
+                 host_nvme);
+        if (run_sh(dd_cmd) != 0) {
+            return 1;
+        }
+        printf("==> m10test (amd64 Z690 USB-only Pass 2): booting root directly from USB da0p2 with untouched host NVMe\n");
+        metal_vm_t vm2 = {};
+        bool ok2 = false;
+        if (!launch_metal_vm(isa, work_usb, host_nvme, nullptr, usb_root, nullptr, nullptr, nullptr,
+                             7, &vm2)) {
+            goto cleanup2;
+        }
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "login:", 0U, boot_to)) {
+            fprintf(stderr, "m10test (amd64 Z690 USB): did not reach login:\n");
+            goto cleanup2;
+        }
+        nanosleep(&lset, nullptr);
+        size_t m2 = vm2.len;
+        write_all_fd(vm2.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "# ", m2, 45)) {
+            fprintf(stderr, "m10test (amd64 Z690 USB): login shell failed\n");
+            goto cleanup2;
+        }
+        nanosleep(&lset, nullptr);
+        m2 = vm2.len;
+        const char *ucmd = "mount && gpart show && printf 'Z690_USB_%s\\n' OK\n";
+        write_all_fd(vm2.in_fd, ucmd, strlen(ucmd));
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "Z690_USB_OK", m2, 45) ||
+            strstr(vm2.log + m2, "da0") == nullptr) {
+            fprintf(stderr, "m10test (amd64 Z690 USB): root mount check FAILED\n");
+            goto cleanup2;
+        }
+        (void)wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "# ", vm2.len, 10);
+        nanosleep(&lset, nullptr);
+        m2 = vm2.len;
+        write_all_fd(vm2.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm2.out_fd, vm2.log, &vm2.len, vm2.cap, "MB_BOOT_OK", m2, 30)) {
+            fprintf(stderr, "m10test (amd64 Z690 USB): clean halt -p FAILED\n");
+            goto cleanup2;
+        }
+        ok2 = true;
+    cleanup2:
+        char lp2[PATH_MAX];
+        snprintf(lp2, sizeof(lp2), "%s/serial-usb.log", work_usb);
+        if (!ok2) {
+            fprintf(stderr, "--- m10test amd64 Z690 USB serial log ---\n%s\n",
+                    vm2.log != nullptr ? vm2.log : "");
+        }
+        stop_metal_vm(&vm2, lp2);
+        if (!ok2) {
+            return 1;
+        }
+        printf("m10test (amd64 Z690 USB-only): PASSED (booted ufs:da0p2 cleanly with untouched host NVMe)\n");
+    }
+
+    printf("m10test (%s): PASSED (AHCI ada0 R/W+unbind, USB da0 R/W, Dragon Q8B QCom, VisionFive 2 JH7110, MacPro6,1 ASMC thermal core, clean halt)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_m10test(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    printf("==> m10test: building & running 50,000 libFuzzer inputs on fuzz_m10 (QCom CmdDB/SMEM/GLINK/EPSS/TSENS + ASMC/MacPro6,1 + JH7110 + AHCI)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include -Imachine/include "
+               "tests/fuzz_m10.c lib/src/qcom.c lib/src/m10_boards.c lib/src/dma_safety.c "
+               "lib/src/aml.c machine/src/fdt.c machine/src/corrections.c machine/src/resolve.c "
+               "foundation/src/log.c -o build/host/fuzz_m10 && "
+               "./build/host/fuzz_m10 -runs=50000 -max_len=512 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_m10 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("m10test: fuzz_m10 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (m10test_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (m10test_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---------------- `./mb metalimg [isa...]` (Flashable UEFI Metal Images) ---------------- */
 
 static int metalimg_one_isa(mb_isa_t isa) {
@@ -2846,7 +3093,49 @@ static int metalimg_one_isa(mb_isa_t isa) {
     printf("  Flash to USB/NVMe/SD: dd if=%s of=/dev/sdX bs=4M status=progress conv=fsync\n",
            final_img);
 
-    if (isa == ISA_RISCV64) {
+    if (isa == ISA_AMD64) {
+        char usb_raw[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:da0p2\"\n", "128m", mf, usb_raw,
+                              sizeof(usb_raw))) {
+            return 1;
+        }
+        char usb_final[PATH_MAX];
+        snprintf(usb_final, sizeof(usb_final), "%s/modernbsd-amd64-usb-metal.img", work);
+        if (rename(usb_raw, usb_final) != 0 && !copy_file(usb_raw, usb_final, 0644)) {
+            return 1;
+        }
+        printf("metalimg (amd64): created USB-only UEFI GPT image %s (Z690 shared host / Mac Pro 6,1)\n",
+               usb_final);
+
+        char sata_raw[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:ada0p2\"\n", "128m", mf, sata_raw,
+                              sizeof(sata_raw))) {
+            return 1;
+        }
+        char sata_final[PATH_MAX];
+        snprintf(sata_final, sizeof(sata_final), "%s/modernbsd-amd64-sata-metal.img", work);
+        if (rename(sata_raw, sata_final) != 0 && !copy_file(sata_raw, sata_final, 0644)) {
+            return 1;
+        }
+        printf("metalimg (amd64): created AHCI SATA UEFI GPT image %s (Dell OptiPlex 3060)\n",
+               sata_final);
+    } else if (isa == ISA_ARM64) {
+        char usb_raw[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:da0p2\"\n", "128m", mf, usb_raw,
+                              sizeof(usb_raw))) {
+            return 1;
+        }
+        char usb_final[PATH_MAX];
+        snprintf(usb_final, sizeof(usb_final), "%s/modernbsd-arm64-usb-metal.img", work);
+        if (rename(usb_raw, usb_final) != 0 && !copy_file(usb_raw, usb_final, 0644)) {
+            return 1;
+        }
+        printf("metalimg (arm64): created USB UEFI GPT image %s (Radxa Dragon Q8B / Orange Pi 6 Plus)\n",
+               usb_final);
+    } else if (isa == ISA_RISCV64) {
         char sd_raw[PATH_MAX];
         if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
                               "vfs.root.mountfrom=\"ufs:mmcsd0p2\"\n", "128m", mf, sd_raw,
@@ -2860,7 +3149,7 @@ static int metalimg_one_isa(mb_isa_t isa) {
                 return 1;
             }
         }
-        printf("metalimg (riscv64): created microSD/eMMC UEFI GPT image %s (Orange Pi RV2 / BPI-SM10)\n",
+        printf("metalimg (riscv64): created microSD/eMMC UEFI GPT image %s (Orange Pi RV2 / BPI-SM10 / VisionFive 2)\n",
                sd_final);
     }
     return 0;

@@ -131,6 +131,7 @@ static uint16_t find_by_phandle(const mb_graph_t *MB_NONNULL g, uint32_t phandle
 static uint8_t block_tier(enum mb_block_kind kind) {
     switch (kind) {
     case MB_BLK_CLOCK:
+    case MB_BLK_CACHE:
         return 0U;
     case MB_BLK_PEER:
         return 1U;
@@ -156,6 +157,7 @@ static uint8_t block_tier(enum mb_block_kind kind) {
     case MB_BLK_GPU:
     case MB_BLK_NIC:
     case MB_BLK_USB:
+    case MB_BLK_SENSOR:
         return 7U;
     case MB_BLK_UNKNOWN:
         return 8U;

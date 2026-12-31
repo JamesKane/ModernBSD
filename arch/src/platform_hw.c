@@ -458,6 +458,47 @@ int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
     return -1;
 }
 
+void arch_smc_call6(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5,
+                    uint64_t x6, mb_smc_res_t *MB_NONNULL out) {
+    (void)x0;
+    (void)x1;
+    (void)x2;
+    (void)x3;
+    (void)x4;
+    (void)x5;
+    (void)x6;
+    *out = (mb_smc_res_t){ .x0 = (uint64_t)-4LL };
+}
+
+uint8_t arch_ioport_in8(uint16_t port) {
+    return inb(port);
+}
+
+void arch_ioport_out8(uint16_t port, uint8_t val) {
+    outb(port, val);
+}
+
+uint8_t arch_x86_cpuid_hybrid_type(void) {
+    uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    /* Sound: CPUID leaf 0 queries maximum standard leaf number. */
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if (eax < 0x1aU) {
+        return 0U;
+    }
+    eax = 7U;
+    ecx = 0U;
+    /* Sound: CPUID leaf 7 EDX bit 15 indicates Intel hybrid P/E architecture. */
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if ((edx & (1U << 15)) == 0U) {
+        return 0U;
+    }
+    eax = 0x1aU;
+    ecx = 0U;
+    /* Sound: CPUID leaf 0x1A EAX[31:24] reports native core type (0x40=Core, 0x20=Atom). */
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    return (uint8_t)(eax >> 24);
+}
+
 void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes) {
     (void)common_isa;
     (void)cbo_line_bytes;
@@ -798,6 +839,44 @@ static int64_t arm64_smccc_call(bool use_smc, uint64_t fid, uint64_t a1, uint64_
 
 int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
     return arm64_smccc_call(true, fid, a1, a2, a3);
+}
+
+void arch_smc_call6(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+                    uint64_t a6, mb_smc_res_t *MB_NONNULL out) {
+    /* Sound: SMCCC64 ABI pins arguments/results to x0..x6 for Qualcomm SCM calls. */
+    register uint64_t x0 __asm__("x0") = a0;
+    /* Sound: SMCCC64 arg 1 / result 1 in x1. */
+    register uint64_t x1 __asm__("x1") = a1;
+    /* Sound: SMCCC64 arg 2 / result 2 in x2. */
+    register uint64_t x2 __asm__("x2") = a2;
+    /* Sound: SMCCC64 arg 3 / result 3 in x3. */
+    register uint64_t x3 __asm__("x3") = a3;
+    /* Sound: SMCCC64 arg 4 in x4. */
+    register uint64_t x4 __asm__("x4") = a4;
+    /* Sound: SMCCC64 arg 5 in x5. */
+    register uint64_t x5 __asm__("x5") = a5;
+    /* Sound: SMCCC64 session token in x6. */
+    register uint64_t x6 __asm__("x6") = a6;
+    /* Sound: EL3 SMC conduit for Qualcomm TrustZone SCM. */
+    __asm__ volatile("smc #0"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x6)
+                     : "r"(x4), "r"(x5)
+                     : "memory");
+    *out = (mb_smc_res_t){ .x0 = x0, .x1 = x1, .x2 = x2, .x3 = x3, .x6 = x6 };
+}
+
+uint8_t arch_ioport_in8(uint16_t port) {
+    (void)port;
+    return 0xffU;
+}
+
+void arch_ioport_out8(uint16_t port, uint8_t val) {
+    (void)port;
+    (void)val;
+}
+
+uint8_t arch_x86_cpuid_hybrid_type(void) {
+    return 0U;
 }
 
 mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
@@ -1144,6 +1223,32 @@ int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
     (void)a2;
     (void)a3;
     return -1;
+}
+
+void arch_smc_call6(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5,
+                    uint64_t x6, mb_smc_res_t *MB_NONNULL out) {
+    (void)x0;
+    (void)x1;
+    (void)x2;
+    (void)x3;
+    (void)x4;
+    (void)x5;
+    (void)x6;
+    *out = (mb_smc_res_t){ .x0 = (uint64_t)-4LL };
+}
+
+uint8_t arch_ioport_in8(uint16_t port) {
+    (void)port;
+    return 0xffU;
+}
+
+void arch_ioport_out8(uint16_t port, uint8_t val) {
+    (void)port;
+    (void)val;
+}
+
+uint8_t arch_x86_cpuid_hybrid_type(void) {
+    return 0U;
 }
 
 #endif

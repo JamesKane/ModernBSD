@@ -11,6 +11,7 @@
 #include <core/iommu.h>
 #include <core/lease.h>
 #include <drivers/accel.h>
+#include <drivers/ahci.h>
 #include <drivers/block.h>
 #include <drivers/input.h>
 #include <drivers/net.h>
@@ -19,6 +20,7 @@
 #include <drivers/sdhci.h>
 #include <drivers/sound.h>
 #include <drivers/usb.h>
+#include <lib/m10_boards.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <mb/mmio.h>
@@ -347,6 +349,12 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
                 if (mb_is_ok(mb_nvme_attach(pd))) {
                     set_drv_name(pd, "nvme", u);
                 }
+            } else if (mb_ahci_is_supported_pci(vid, did, pd->class_code, pd->subclass, pd->progif,
+                                                nullptr)) {
+                uint32_t u = (uint32_t)mb_ahci_count();
+                if (mb_is_ok(mb_ahci_attach(pd))) {
+                    set_drv_name(pd, "ahci", u);
+                }
             } else if (is_intel_nic(vid, did)) {
                 if (mb_is_ok(mb_e1000_attach(pd))) {
                     const char *dn = (did == 0x10c9U || did == 0x1533U)
@@ -357,9 +365,14 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
                                                 : "em");
                     set_drv_name(pd, dn, 0U);
                 }
-            } else if (vid == 0x10ecU && (did == 0x8125U || did == 0x8126U)) {
+            } else if (vid == 0x10ecU && (did == 0x8125U || did == 0x8126U || did == 0x8168U)) {
                 if (mb_is_ok(mb_rge_attach(pd))) {
-                    set_drv_name(pd, "rge", 0U);
+                    set_drv_name(pd, (did == 0x8168U) ? "re" : "rge", 0U);
+                }
+            } else if ((vid == 0x14e4U && (did == 0x1682U || did == 0x16b4U || did == 0x165fU)) ||
+                       (vid == 0x1179U && (did == 0x021fU || did == 0x0220U))) {
+                if (mb_is_ok(mb_bge_attach(pd))) {
+                    set_drv_name(pd, (vid == 0x1179U) ? "tc" : "bge", 0U);
                 }
             } else if (pd->class_code == 0x0cU && pd->subclass == 0x03U && pd->progif == 0x30U) {
                 if (mb_is_ok(mb_xhci_attach(pd))) {

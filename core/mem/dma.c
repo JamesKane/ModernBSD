@@ -109,8 +109,8 @@ void mb_dma_sync_stage(const mb_dma_map_t *MB_NONNULL map, enum mb_dma_dir dir, 
     enum mb_cache_op op = mb_dma_plan_sync(&pol, (uint8_t)dir, is_pre_dma);
     if (op != MB_CACHE_OP_NONE) {
         size_t sync_len = (map->aligned_len >= map->len) ? map->aligned_len : map->len;
-        arch_dcache_sync((mb_kvaddr_t){ (uint64_t)(uintptr_t)map->cpu_va }, sync_len, (uint8_t)op,
-                         pol.cache_line_bytes, arch_riscv_has_zicbom());
+        arch_dcache_sync_pa((mb_kvaddr_t){ (uint64_t)(uintptr_t)map->cpu_va }, map->phys_addr,
+                            sync_len, (uint8_t)op, pol.cache_line_bytes, arch_riscv_has_zicbom());
         mb_spin_lock(&g_dma.lock);
         mb_dma_quarantine_record_cache_op(&g_dma.qstate);
         mb_spin_unlock(&g_dma.lock);

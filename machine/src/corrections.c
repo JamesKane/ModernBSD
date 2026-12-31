@@ -189,15 +189,184 @@ static void quirk_spacemit_k3_sm10(mb_graph_t *MB_NONNULL g) {
     }
 }
 
+static void quirk_dell_optiplex_3060(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Dell OptiPlex 3060 Micro (Core i3-8100T Coffee Lake-S, 8 GiB RAM,
+     * Intel UHD 630 8086:3e91, SATA in RAID mode 8086:282a / 8086:a352).
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = 1024U;
+        }
+    }
+}
+
+static void quirk_intel_z690_build(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Z690 build server (Core i7-12700KF Alder Lake hybrid: 8x Golden Cove P-cores
+     * [16 HT threads] cap=1024 + 4x Gracemont E-cores cap=560, VT-d, I225-V igc,
+     * RX 6700 XT Navi 22; shared host booted from USB da0 only).
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            bool is_ecore = (g->cpu_count > 16U) ? (i >= 16U) : (g->cpu_count >= 12U && i >= 8U);
+            g->cpus[i].capacity = is_ecore ? 560U : 1024U;
+            g->cpus[i].cluster_id = is_ecore ? 1U : 0U;
+        }
+    }
+}
+
+static void quirk_qcom_dragon_q8b(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Radxa Dragon Q8B (Qualcomm SC8280XP, soc_id=449): 4x Kryo Silver (cap=680)
+     * + 4x Kryo Gold (cap=1024). WoA ACPI hides power/thermal behind _SB.PEP0
+     * (QCOM0617), so inject SC8280XP RPMh RSC DRV2, Command DB, SMEM, TCSR, EPSS0/1,
+     * and TSENS0-3 blocks declaratively (docs/lld/qualcomm-services.md).
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            bool is_gold = (i >= 4U);
+            g->cpus[i].capacity = is_gold ? 1024U : 680U;
+            g->cpus[i].cluster_id = is_gold ? 1U : 0U;
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_QCOM_RPMH) == nullptr) {
+        uint16_t pid = mb_graph_add_block(g, MB_BLK_PEER, MB_PEER_QCOM_RPMH, "qcom-rpmh-rsc",
+                                          "qcom,rpmh-rsc");
+        if (pid != MB_BLOCK_NONE) {
+            /* Range 0: Apps RSC DRV2, Range 1: Command DB, Range 2: SMEM, Range 3: TCSR mutex. */
+            (void)mb_graph_add_range(g, pid,
+                                     (mb_reg_range_t){ .base = 0x18220000ULL, .size = 0x10000ULL });
+            (void)mb_graph_add_range(g, pid,
+                                     (mb_reg_range_t){ .base = 0x80860000ULL, .size = 0x20000ULL });
+            (void)mb_graph_add_range(g, pid,
+                                     (mb_reg_range_t){ .base = 0x80900000ULL, .size = 0x200000ULL });
+            (void)mb_graph_add_range(g, pid,
+                                     (mb_reg_range_t){ .base = 0x01f40000ULL, .size = 0x20000ULL });
+            g->blocks[pid].irq_nums[0] = 37U; /* GIC SPI 5 (GSIV 37) */
+            g->blocks[pid].irq_count = 1U;
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_POWER, 1U) == nullptr) {
+        uint16_t eid = mb_graph_add_block(g, MB_BLK_POWER, 1U, "qcom-epss", "qcom,sc8280xp-epss");
+        if (eid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, eid,
+                                     (mb_reg_range_t){ .base = 0x18591000ULL, .size = 0x1000ULL });
+            (void)mb_graph_add_range(g, eid,
+                                     (mb_reg_range_t){ .base = 0x18592000ULL, .size = 0x1000ULL });
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_SENSOR, 1U) == nullptr) {
+        uint16_t sid =
+            mb_graph_add_block(g, MB_BLK_SENSOR, 1U, "qcom-tsens", "qcom,sc8280xp-tsens");
+        if (sid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){ .base = 0x0c263000ULL, .size = 0x200ULL });
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){ .base = 0x0c265000ULL, .size = 0x200ULL });
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){ .base = 0x0c251000ULL, .size = 0x200ULL });
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){ .base = 0x0c252000ULL, .size = 0x200ULL });
+        }
+    }
+}
+
+static void quirk_starfive_visionfive2(mb_graph_t *MB_NONNULL g) {
+    /*
+     * StarFive VisionFive 2 (JH7110): 4x SiFive U74 application harts (1..4; S7
+     * hart 0 skipped), RV64IMAFDC + Zba + Zbb, NO IOMMU, NO Zicbom, NO Svpbmt,
+     * 4 MHz timebase. Ordinary DMA masters (Ethernet, SD/eMMC, PCIe) are coherent;
+     * GPU/display use SiFive L2 Composable Cache (0x02010000) or +0x4_0000_0000 alias.
+     */
+    constexpr uint64_t u74_isa = MB_ISA_RV_I | MB_ISA_RV_M | MB_ISA_RV_A | MB_ISA_RV_F |
+                                 MB_ISA_RV_D | MB_ISA_RV_C | MB_ISA_RV_B;
+    g->bus_dma_noncoherent = false;
+    g->cbo_block_size = 64U;
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = 1024U;
+        }
+        /* Strictly clear Zicbom & Svpbmt on U74 (neither exists on JH7110). */
+        g->cpus[i].isa_features =
+            (g->cpus[i].isa_features == 0ULL)
+                ? u74_isa
+                : (g->cpus[i].isa_features & ~(MB_ISA_RV_ZICBOM | MB_ISA_RV_SVPBMT));
+        g->cpus[i].cbo_block_size = 64U;
+    }
+    if (mb_graph_find_first(g, MB_BLK_CACHE, 1U) == nullptr) {
+        uint16_t cid = mb_graph_add_block(g, MB_BLK_CACHE, 1U, "sifive-ccache",
+                                          "sifive,fu740-c000-ccache");
+        if (cid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, cid,
+                                     (mb_reg_range_t){ .base = 0x02010000ULL, .size = 0x4000ULL });
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_JH7110_PMU) == nullptr) {
+        uint16_t pid = mb_graph_add_block(g, MB_BLK_PEER, MB_PEER_JH7110_PMU, "jh7110-pmu",
+                                          "starfive,jh7110-pmu");
+        if (pid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, pid,
+                                     (mb_reg_range_t){ .base = 0x17030000ULL, .size = 0x1000ULL });
+            g->blocks[pid].irq_nums[0] = 111U;
+            g->blocks[pid].irq_count = 1U;
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_SENSOR, 2U) == nullptr) {
+        uint16_t sid =
+            mb_graph_add_block(g, MB_BLK_SENSOR, 2U, "jh7110-temp", "starfive,jh7110-temp");
+        if (sid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){ .base = 0x120e0000ULL, .size = 0x1000ULL });
+        }
+    }
+}
+
+static void quirk_apple_macpro61(mb_graph_t *MB_NONNULL g) {
+    /*
+     * Mac Pro (Late 2013, MacPro6,1): Intel Xeon E5 v2 (Ivy Bridge-EP) + 2x AMD
+     * FirePro D700 sharing ONE heatsink and ONE Apple SMC (APP0001, I/O 0x300-0x31f)
+     * fan. Inject Apple SMC peer block so thermal core unifies CPU + GPU0 + GPU1 + fan.
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = 1024U;
+        }
+    }
+    if (mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_APPLE_SMC) == nullptr) {
+        uint16_t sid =
+            mb_graph_add_block(g, MB_BLK_PEER, MB_PEER_APPLE_SMC, "apple-smc", "APP0001");
+        if (sid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){
+                                         .base = 0x300ULL,
+                                         .size = 0x20ULL,
+                                         .is_io_port = true,
+                                     });
+        }
+    }
+}
+
 static const mb_board_correction_t g_corrections[] = {
     { "riscv-virtio", quirk_qemu_riscv_virt },
     { "xunlong,orangepi-rv2", quirk_spacemit_k1_rv2 },
     { "spacemit,k1", quirk_spacemit_k1_rv2 },
     { "bananapi,bpi-sm10", quirk_spacemit_k3_sm10 },
     { "spacemit,k3", quirk_spacemit_k3_sm10 },
+    { "starfive,visionfive-2", quirk_starfive_visionfive2 },
+    { "starfive,jh7110", quirk_starfive_visionfive2 },
+    { "radxa,dragon-q8b", quirk_qcom_dragon_q8b },
+    { "qcom,sc8280xp", quirk_qcom_dragon_q8b },
+    { "QCOM", quirk_qcom_dragon_q8b },
     { "cix,sky1", quirk_cix_sky1_orangepi6plus },
     { "CIX", quirk_cix_sky1_orangepi6plus },
     { "ALASKA", quirk_amd_x870e },
+    { "DELL", quirk_dell_optiplex_3060 },
+    { "Dell", quirk_dell_optiplex_3060 },
+    { "Z690", quirk_intel_z690_build },
+    { "ALDERLAKE", quirk_intel_z690_build },
+    { "APPLE", quirk_apple_macpro61 },
+    { "MacPro6,1", quirk_apple_macpro61 },
     { "modernbsd,quirk-test", quirk_test_force_uart_shift },
 };
 

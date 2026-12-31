@@ -29,5 +29,7 @@ mb_c_module(lib_core
     src/security.c
     src/pf.c
     src/dma_safety.c
+    src/qcom.c
+    src/m10_boards.c
   DEPS foundation
 )

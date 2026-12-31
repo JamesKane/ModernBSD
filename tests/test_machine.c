@@ -674,11 +674,110 @@ static void test_fdt_spacemit_k1_and_k3(void) {
     }
 }
 
+static void test_m10_remaining_boards_graphs(void) {
+    /* 1. VisionFive 2 (JH7110): skips S7 hart 0, keeps 4x U74 harts 1..4, injects CCache+PMU. */
+    {
+        fdt_builder_t fb = {};
+        fb_begin(&fb, "");
+        static const char vf2_c[] = "starfive,visionfive-2-v1.3b\0starfive,jh7110";
+        fb_prop(&fb, "compatible", vf2_c, sizeof(vf2_c));
+        fb_prop_u32(&fb, "#address-cells", 2U);
+        fb_prop_u32(&fb, "#size-cells", 2U);
+
+        fb_begin(&fb, "cpus");
+        fb_prop_u32(&fb, "#address-cells", 1U);
+        fb_prop_u32(&fb, "#size-cells", 0U);
+        fb_prop_u32(&fb, "timebase-frequency", 4000000U);
+
+        /* Hart 0: SiFive S7 monitor core (MUST be skipped even if status isn't disabled!) */
+        fb_begin(&fb, "cpu@0");
+        fb_prop_str(&fb, "device_type", "cpu");
+        static const char s7_c[] = "sifive,s7\0riscv";
+        fb_prop(&fb, "compatible", s7_c, sizeof(s7_c));
+        fb_prop_u32(&fb, "reg", 0U);
+        fb_end(&fb);
+
+        for (uint32_t h = 1U; h <= 4U; h++) {
+            char cname[16];
+            snprintf(cname, sizeof(cname), "cpu@%u", h);
+            fb_begin(&fb, cname);
+            fb_prop_str(&fb, "device_type", "cpu");
+            static const char u74_c[] = "sifive,u74-mc\0riscv";
+            fb_prop(&fb, "compatible", u74_c, sizeof(u74_c));
+            fb_prop_u32(&fb, "reg", h);
+            fb_prop_str(&fb, "riscv,isa", "rv64imafdc_zba_zbb");
+            fb_end(&fb);
+        }
+        fb_end(&fb);
+        fb_end(&fb);
+
+        uint8_t blob[4096];
+        size_t len = fb_finish(&fb, blob, sizeof(blob));
+        mb_graph_t *g = calloc(1U, sizeof(*g));
+        check(g != nullptr, "alloc vf2 graph");
+        check(!mb_is_err(mb_graph_from_fdt((mb_span_t){ blob, len }, 1ULL, g)), "vf2 fdt parse");
+        check(g->cpu_count == 4U && g->cpus[0].hw_id == 1ULL && g->cpus[3].hw_id == 4ULL,
+              "vf2 skips S7 hart 0 and maps 4x U74 harts 1..4");
+        check((g->cpus[0].isa_features & (MB_ISA_RV_ZICBOM | MB_ISA_RV_SVPBMT)) == 0ULL,
+              "vf2 U74 has neither Zicbom nor Svpbmt");
+        check(mb_graph_find_first(g, MB_BLK_CACHE, 1U) != nullptr, "vf2 SiFive CCache injected");
+        check(mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_JH7110_PMU) != nullptr,
+              "vf2 JH7110 PMU injected");
+        free(g);
+    }
+
+    /* 2. Radxa Dragon Q8B (SC8280XP), Mac Pro 6,1, Z690 Hybrid, OptiPlex 3060 corrections. */
+    {
+        mb_graph_t *g = calloc(1U, sizeof(*g));
+        check(g != nullptr, "alloc m10 graph");
+
+        /* Dragon Q8B */
+        mb_graph_init(g);
+        memcpy(g->machine_id, "QCOM-SC8280XP", 14U);
+        for (uint32_t i = 0U; i < 8U; i++) {
+            (void)mb_graph_add_cpu(g, (mb_cpu_desc_t){ .hw_id = i * 0x100ULL, .can_start = true });
+        }
+        mb_graph_apply_corrections(g);
+        mb_graph_resolve(g);
+        check(g->cpus[0].capacity == 680U && g->cpus[4].capacity == 1024U,
+              "Dragon Q8B 4x Silver + 4x Gold");
+        check(mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_QCOM_RPMH) != nullptr &&
+                  mb_graph_find_first(g, MB_BLK_POWER, 1U) != nullptr &&
+                  mb_graph_find_first(g, MB_BLK_SENSOR, 1U) != nullptr,
+              "Dragon Q8B RPMh + EPSS + TSENS injected");
+
+        /* Mac Pro 6,1 */
+        mb_graph_init(g);
+        memcpy(g->machine_id, "MacPro6,1", 10U);
+        for (uint32_t i = 0U; i < 4U; i++) {
+            (void)mb_graph_add_cpu(g, (mb_cpu_desc_t){ .hw_id = i, .can_start = true });
+        }
+        mb_graph_apply_corrections(g);
+        mb_graph_resolve(g);
+        check(mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_APPLE_SMC) != nullptr,
+              "MacPro6,1 Apple SMC peer injected");
+
+        /* Z690 build server (Core i7-12700KF: 8P/16HT + 4E = 20 threads) */
+        mb_graph_init(g);
+        memcpy(g->machine_id, "Z690-BUILD", 11U);
+        for (uint32_t i = 0U; i < 20U; i++) {
+            (void)mb_graph_add_cpu(g, (mb_cpu_desc_t){ .hw_id = i, .can_start = true });
+        }
+        mb_graph_apply_corrections(g);
+        mb_graph_resolve(g);
+        check(g->cpus[0].capacity == 1024U && g->cpus[15].capacity == 1024U &&
+                  g->cpus[16].capacity == 560U && g->cpus[19].capacity == 560U,
+              "Z690 hybrid 16 P-threads + 4 E-cores");
+        free(g);
+    }
+}
+
 int main(void) {
     test_fdt_riscv_and_reserved();
     test_fdt_spacemit_k1_and_k3();
+    test_m10_remaining_boards_graphs();
     test_acpi_q35_and_efi();
     test_cycles_dangling_overlaps_and_corrections();
-    printf("test_machine: FDT (incl. SpacemiT K1/K3), ACPI, EFI, reserved-memory, cycles, overlaps, corrections OK\n");
+    printf("test_machine: FDT (incl. SpacemiT K1/K3, VisionFive 2), ACPI (incl. Dragon Q8B, MacPro6,1, Z690), EFI, reserved-memory, cycles, overlaps, corrections OK\n");
     return 0;
 }

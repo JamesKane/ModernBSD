@@ -68,6 +68,8 @@ typedef struct {
 void mb_power_init(const mb_graph_t *MB_NONNULL g);
 void mb_power_start_worker(void);
 void mb_power_register_peer(const mb_power_peer_ops_t *MB_NONNULL ops, void *MB_NULLABLE ctx);
+typedef void (*mb_power_shutdown_hook_t)(void);
+void mb_power_register_shutdown_hook(mb_power_shutdown_hook_t MB_NONNULL fn);
 
 /* Power islands API. */
 uint16_t mb_power_island_find(const char *MB_NONNULL name);

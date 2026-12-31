@@ -88,7 +88,21 @@ void arch_idle_wait(void);
 void arch_fence_after_seq_cst(void);
 void arch_console_set_mmio(uint64_t va, uint8_t uart_model);
 int arch_console_getc_nonblock(void);
+typedef struct {
+    uint64_t x0;
+    uint64_t x1;
+    uint64_t x2;
+    uint64_t x3;
+    uint64_t x6;
+} mb_smc_res_t;
+
 int64_t arch_smc_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
+void arch_smc_call6(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5,
+                    uint64_t x6, mb_smc_res_t *MB_NONNULL out);
+uint8_t arch_ioport_in8(uint16_t port);
+void arch_ioport_out8(uint16_t port, uint8_t val);
+/* Returns 0x40 (P-core), 0x20 (E-core) on x86 hybrid CPUs, or 0 otherwise. */
+uint8_t arch_x86_cpuid_hybrid_type(void);
 void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes);
 bool arch_riscv_has_zicbom(void);
 bool arch_riscv_has_sstc(void);

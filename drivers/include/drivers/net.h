@@ -43,6 +43,7 @@ struct mb_nic_dev {
 [[nodiscard]] mb_errno_t mb_virtio_net_attach(const mb_pci_dev_t *MB_NONNULL d);
 [[nodiscard]] mb_errno_t mb_e1000_attach(const mb_pci_dev_t *MB_NONNULL d);
 [[nodiscard]] mb_errno_t mb_rge_attach(const mb_pci_dev_t *MB_NONNULL d);
+[[nodiscard]] mb_errno_t mb_bge_attach(const mb_pci_dev_t *MB_NONNULL d);
 
 /* Multi-NIC registry used by L4 drivers and L5 netstack. */
 void mb_nic_register(mb_nic_dev_t *MB_NONNULL nic);

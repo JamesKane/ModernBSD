@@ -15,6 +15,8 @@
 #include <lib/jail.h>
 #include <lib/pf.h>
 #include <lib/dma_safety.h>
+#include <lib/qcom.h>
+#include <lib/m10_boards.h>
 #include <lib/security.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
@@ -2817,6 +2819,167 @@ static void test_dma_safety_and_riscv(void) {
           "APLIC sourcecfg encode");
 }
 
+static void test_m10_boards_and_qcom(void) {
+    /* 1. Qualcomm SC8280XP Command DB + ARC vlvl->hlvl + RPMh VRM collision guard */
+    uint8_t db_buf[2048];
+    size_t db_len = 0U;
+    check(mb_is_ok(mb_qcom_cmd_db_build_sc8280xp(db_buf, sizeof(db_buf), &db_len)),
+          "build sc8280xp cmd-db");
+    mb_span_t db = { db_buf, db_len };
+    check(mb_is_ok(mb_qcom_cmd_db_validate(db)), "validate sc8280xp cmd-db");
+
+    mb_qcom_cmd_db_entry_t cx = {}, gfx = {}, sh0 = {};
+    check(mb_is_ok(mb_qcom_cmd_db_lookup(db, "cx.lvl", &cx)) && cx.addr == 0x30000U &&
+              cx.slave_id == MB_QCOM_SLV_ARC,
+          "cmd-db lookup cx.lvl");
+    check(mb_is_ok(mb_qcom_cmd_db_lookup(db, "gfx.lvl", &gfx)) && gfx.addr == 0x30050U,
+          "cmd-db lookup gfx.lvl");
+    check(mb_is_ok(mb_qcom_cmd_db_lookup(db, "SH0", &sh0)) && sh0.addr == 0x50004U &&
+              sh0.slave_id == MB_QCOM_SLV_BCM,
+          "cmd-db lookup SH0");
+    uint32_t hlvl = 99U;
+    check(mb_is_ok(mb_qcom_arc_vlvl_to_hlvl(&cx, 0U, &hlvl)) && hlvl == 0U, "ARC off -> hlvl 0");
+    check(mb_is_ok(mb_qcom_arc_vlvl_to_hlvl(&cx, 48U, &hlvl)) && hlvl == 2U,
+          "cx.lvl skips retention=16 -> hlvl 2 (64)");
+    check(mb_is_ok(mb_qcom_arc_vlvl_to_hlvl(&gfx, 64U, &hlvl)) && hlvl == 1U,
+          "gfx.lvl has no retention -> hlvl 1 (64)");
+
+    /* RPMh active TCS + VRM 16-byte resource group collision guard */
+    check(mb_qcom_rpmh_addr_conflicts(0x40010U, 0x40014U), "VRM +0 and +4 conflict");
+    check(!mb_qcom_rpmh_addr_conflicts(0x40010U, 0x40020U), "distinct VRM regs do not conflict");
+    mb_qcom_rpmh_ctrl_t rc = {};
+    mb_qcom_rpmh_init(&rc);
+    mb_qcom_rpmh_cmd_t vc0 = { .addr = 0x40010U, .data = 1000U, .is_write = true, .resp_req = true };
+    mb_qcom_rpmh_cmd_t vc1 = { .addr = 0x40014U, .data = 1U, .is_write = true, .resp_req = true };
+    uint8_t t0 = 0U, t1 = 0U;
+    check(mb_is_ok(mb_qcom_rpmh_begin(&rc, &vc0, 1U, &t0)), "rpmh begin t0");
+    check(mb_qcom_rpmh_begin(&rc, &vc1, 1U, &t1).code == MB_EBUSY.code && rc.conflicts_blocked == 1U,
+          "rpmh blocks colliding VRM vote");
+    check(mb_is_ok(mb_qcom_rpmh_complete(&rc, t0, false)), "rpmh complete t0");
+    check(mb_is_ok(mb_qcom_rpmh_begin(&rc, &vc1, 1U, &t1)) &&
+              mb_is_ok(mb_qcom_rpmh_complete(&rc, t1, false)),
+          "rpmh allows after completion");
+
+    /* 2. SCM SMC64, PAS lifecycle, SMEM v12 ($TOC/$PRT/socinfo), GLINK ring, EPSS & TSENS v2 */
+    check(mb_qcom_scm_fnid(false, MB_QCOM_SCM_SVC_PIL, MB_QCOM_SCM_PIL_INIT_IMAGE) == 0x42000201U,
+          "SCM PIL_INIT_IMAGE FNID");
+    uint8_t types[2] = { MB_QCOM_SCM_VAL, MB_QCOM_SCM_RW };
+    check(mb_qcom_scm_arginfo(2U, types) == 0x82U, "SCM arginfo (VAL, RW)");
+    check(mb_qcom_scm_status_to_errno(-12).code == MB_EBUSY.code &&
+              mb_qcom_scm_status_to_errno(1).code == MB_EAGAIN.code,
+          "SCM status decode");
+
+    uint8_t *smem = calloc(1U, 0x10000U);
+    check(smem != nullptr, "alloc smem");
+    check(mb_is_ok(mb_qcom_smem_init_synthetic(smem, 0x10000U)), "init smem v12");
+    mb_qcom_smem_info_t sinfo = {};
+    check(mb_is_ok(mb_qcom_smem_validate((mb_span_t){ smem, 0x10000U }, &sinfo)) &&
+              sinfo.version == 12U && sinfo.num_partitions == 2U,
+          "validate smem v12");
+    mb_span_t soc_span = {};
+    mb_qcom_socinfo_t soc = {};
+    check(mb_is_ok(mb_qcom_smem_find_item((mb_span_t){ smem, 0x10000U }, MB_QCOM_SMEM_HOST_GLOBAL,
+                                          MB_QCOM_SMEM_ITEM_SOCINFO, &soc_span)) &&
+              mb_is_ok(mb_qcom_smem_parse_socinfo(soc_span, &soc)) &&
+              soc.id == MB_QCOM_SOC_SC8280XP,
+          "smem item 137 socinfo=449");
+    uint32_t gl_off = 0U;
+    check(mb_is_ok(mb_qcom_smem_alloc_uncached(smem, 0x10000U, MB_QCOM_SMEM_HOST_ADSP,
+                                               MB_QCOM_SMEM_ITEM_GLINK_FIFO, 16U, &gl_off)) &&
+              gl_off > 0x7000U,
+          "smem uncached alloc in APPS<->ADSP partition");
+    free(smem);
+
+    uint32_t s_fw[40], s_vw[40], g_fw[40], g_vw[40];
+    mb_qcom_epss_build_sc8280xp(false, s_fw, s_vw);
+    mb_qcom_epss_build_sc8280xp(true, g_fw, g_vw);
+    mb_qcom_epss_lut_t slut = {}, glut = {};
+    mb_qcom_epss_parse_lut(s_fw, s_vw, 40U, &slut);
+    mb_qcom_epss_parse_lut(g_fw, g_vw, 40U, &glut);
+    check(slut.count == 21U && slut.opps[0].freq_khz == 300000U &&
+              slut.opps[20].freq_khz == 2438400U,
+          "EPSS0 Silver 21 OPPs incl SRC=0 300MHz");
+    check(glut.count == 21U && glut.opps[0].freq_khz == 825600U &&
+              glut.opps[20].freq_khz == 2995200U,
+          "EPSS1 Gold 21 OPPs");
+
+    int32_t tmc = 0;
+    check(mb_is_ok(mb_qcom_tsens_decode(0x00600133U, &tmc)) && tmc == 30700,
+          "TSENS v2 0x00600133 -> 30.7 C");
+    check(mb_qcom_tsens_decode(0x00000133U, &tmc).code == MB_EAGAIN.code,
+          "TSENS v2 invalid bit21=0 rejected");
+    check(mb_is_ok(mb_qcom_tsens_decode(0x00200fceU, &tmc)) && tmc == -5000,
+          "TSENS v2 negative 12-bit signed temp (-5.0 C)");
+
+    /* 3. Apple SMC & Mac Pro 6,1 Unified Thermal Core (1x CPU + 2x D700 + 1x SMC fan) */
+    uint8_t sp_hot[2] = { 0x55U, 0x80U }; /* 85.5 C */
+    uint8_t sp_absent[2] = { 0x81U, 0x00U };
+    uint8_t sp_zero[2] = { 0x00U, 0x00U };
+    check(mb_is_ok(mb_asmc_decode_sp78(sp_hot, &tmc)) && tmc == 85500, "ASMC sp78 85.5 C");
+    check(mb_is_err(mb_asmc_decode_sp78(sp_absent, &tmc)), "ASMC -127 C absent rejected");
+    check(mb_is_err(mb_asmc_decode_sp78(sp_zero, &tmc)), "ASMC 0 C suspect rejected");
+    uint8_t fpe[2] = {};
+    mb_asmc_encode_fpe2(1450U, fpe);
+    check(mb_asmc_decode_fpe2(fpe) == 1450U, "ASMC fpe2 round-trip");
+
+    mb_asmc_state_t smc = {};
+    mb_asmc_state_init(&smc, 790U, 1900U);
+    uint16_t applied = 0U;
+    check(mb_asmc_set_fan_manual(&smc, 0U, true, -1, &applied).code == MB_ERANGE.code,
+          "ASMC rejects negative RPM");
+    check(mb_asmc_set_fan_manual(&smc, 0U, true, 20000, &applied).code == MB_ERANGE.code,
+          "ASMC rejects >=16384 RPM wrap");
+    check(mb_is_ok(mb_asmc_set_fan_manual(&smc, 0U, true, 200, &applied)) && applied == 790U,
+          "ASMC clamps to F0Mn");
+    check(mb_is_ok(mb_asmc_set_fan_manual(&smc, 0U, true, 4000, &applied)) && applied == 1900U,
+          "ASMC clamps to F0Mx");
+    mb_asmc_restore_auto(&smc);
+    check(smc.auto_restored && smc.manual_mask == 0U, "ASMC auto restore");
+
+    mb_macpro61_core_t mp = {};
+    mb_macpro61_core_init(&mp);
+    mp.cpu_temp_mc = 84000;
+    mp.gpu0_temp_mc = 89000;
+    mp.gpu1_temp_mc = 85000;
+    mp.cpu_demand_pct = 100U;
+    mp.gpu0_demand_pct = 100U;
+    mp.gpu1_demand_pct = 100U;
+    mb_macpro61_core_step(&mp);
+    check((mp.cpu_budget_mw + mp.gpu0_budget_mw + mp.gpu1_budget_mw) <= mp.group_budget_mw &&
+              mp.gpu0_plimit && mp.gpu1_plimit && mp.fan_target_rpm == mp.fan_max_rpm,
+          "MacPro6,1 shared heatsink clamps BOTH D700s + max fan");
+
+    /* 4. VisionFive 2 (JH7110): uncached alias, PMU domain 0/1 refusal, 1500 MHz voltage guard */
+    uint64_t alias = 0ULL;
+    check(mb_is_ok(mb_jh7110_uncached_alias(0x080000000ULL, &alias)) && alias == 0x480000000ULL,
+          "JH7110 uncached DRAM alias +0x4_0000_0000");
+    check(mb_is_err(mb_jh7110_uncached_alias(0x300000000ULL, &alias)),
+          "JH7110 rejects folded address above 8 GiB");
+    mb_jh7110_pmu_seq_t pseq = {};
+    check(mb_jh7110_pmu_plan(MB_JH7110_PMU_SYSTOP, false, 0x03U, &pseq).code == MB_EPERM.code &&
+              mb_jh7110_pmu_plan(MB_JH7110_PMU_CPU, false, 0x03U, &pseq).code == MB_EPERM.code,
+          "JH7110 PMU refuses turning off domains 0 & 1");
+    check(mb_is_ok(mb_jh7110_pmu_plan(MB_JH7110_PMU_VOUT, true, 0x03U, &pseq)) && !pseq.noop &&
+              pseq.sw_reg_off == 0x0cU && pseq.enc_seq[1] == 0x05U && pseq.enc_seq[2] == 0x50U,
+          "JH7110 PMU VOUT power-on sequence");
+    mb_jh7110_dvfs_plan_t dplan = {};
+    check(mb_is_ok(mb_jh7110_dvfs_select(500000U, 1500000U, false, 800U, 1500000U, &dplan)) &&
+              dplan.blocked_1500mhz && dplan.granted_khz == 750000U,
+          "JH7110 blocks 1500 MHz without 1.04 V PMIC");
+    check(mb_is_ok(mb_jh7110_dvfs_select(750000U, 1500000U, true, 1040U, 1500000U, &dplan)) &&
+              !dplan.blocked_1500mhz && dplan.granted_khz == 1500000U && dplan.voltage_first,
+          "JH7110 allows 1500 MHz with confirmed 1.04 V PMIC");
+
+    /* 5. OptiPlex 3060 Intel SATA-in-RAID & Z690 hybrid capacity */
+    bool raid = false;
+    check(mb_ahci_is_supported_pci(0x8086U, 0x282aU, 0x01U, 0x04U, 0x00U, &raid) && raid,
+          "OptiPlex 3060 Intel SATA-in-RAID mode matched");
+    check(mb_ahci_is_supported_pci(0x8086U, 0x2922U, 0x01U, 0x06U, 0x01U, &raid) && !raid,
+          "Standard ICH9 AHCI matched");
+    check(mb_x86_hybrid_capacity(0x40U) == 1024U && mb_x86_hybrid_capacity(0x20U) == 560U,
+          "Z690 Alder Lake hybrid P/E capacity");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -2843,6 +3006,7 @@ int main(void) {
     test_security();
     test_pf_viface();
     test_dma_safety_and_riscv();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv passed\n");
+    test_m10_boards_and_qcom();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom passed\n");
     return 0;
 }

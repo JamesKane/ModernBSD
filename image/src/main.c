@@ -762,6 +762,9 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     if (mb_geom_find("nda0") != nullptr) {
         mb_devctl_notify("+nda0 at nvme0 on pci0\n");
     }
+    if (mb_geom_find("ada0") != nullptr) {
+        mb_devctl_notify("+ada0 at ahci0 on pci0\n");
+    }
     if (mb_geom_find("da0") != nullptr) {
         mb_devctl_notify("+da0 at xhci0 on pci0\n");
     }

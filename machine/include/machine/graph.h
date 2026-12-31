@@ -43,6 +43,8 @@ enum mb_block_kind : uint8_t {
     MB_BLK_POWER,
     MB_BLK_NIC,
     MB_BLK_USB,
+    MB_BLK_CACHE,
+    MB_BLK_SENSOR,
 };
 
 enum mb_iommu_model : uint8_t {
@@ -74,12 +76,14 @@ enum mb_uart_model : uint8_t {
     MB_UART_SBI,
     MB_UART_DW_APB,
     MB_UART_XSCALE_MMIO,
+    MB_UART_QCOM_GENI,
 };
 
 enum mb_nic_model : uint8_t {
     MB_NIC_NONE = 0,
     MB_NIC_SPACEMIT_EMAC = 1,
     MB_NIC_SNPS_DWMAC = 2,
+    MB_NIC_JH7110_DWMAC = 3,
 };
 
 enum mb_timer_model : uint8_t {
@@ -98,6 +102,9 @@ enum mb_peer_model : uint8_t {
     MB_PEER_PSCI_HVC,
     MB_PEER_SBI,
     MB_PEER_SCMI,
+    MB_PEER_QCOM_RPMH,
+    MB_PEER_JH7110_PMU,
+    MB_PEER_APPLE_SMC,
 };
 
 enum mb_block_state : uint8_t {

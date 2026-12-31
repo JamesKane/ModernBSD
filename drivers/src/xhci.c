@@ -110,6 +110,7 @@ typedef struct {
     mb_dma_map_t cbw_dma;
     mb_dma_map_t csw_dma;
     mb_spinlock_t io_lock;
+    mb_sleeplock_t msd_lock;
     mb_block_dev_t bdev;
 } xhci_msd_t;
 
@@ -800,9 +801,9 @@ static mb_errno_t xhci_msd_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op,
 
     if (op == MB_BLK_FLUSH) {
         uint8_t cdb[16] = { 0x35U }; /* SYNCHRONIZE CACHE(10) */
-        mb_spin_lock(&m->io_lock);
-        mb_spin_unlock(&m->io_lock);
+        mb_sleeplock_lock(&m->msd_lock, ctx);
         mb_errno_t ferr = xhci_msd_scsi_sleep(m, cdb, 10U, false, 0ULL, 0U, ctx);
+        mb_sleeplock_unlock(&m->msd_lock);
         mb_lease_leave(hc->lease);
         return mb_is_ok(ferr) ? MB_OK : MB_OK;
     }
@@ -814,8 +815,11 @@ static mb_errno_t xhci_msd_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op,
         return MB_EINVAL;
     }
 
+    /* USB Mass Storage BOT (CBW->DATA->CSW) must be strictly serialized per LUN. */
+    mb_sleeplock_lock(&m->msd_lock, ctx);
     uint8_t *ptr = (uint8_t *)buf;
     size_t done = 0U;
+    mb_errno_t res = MB_OK;
     while (done < len) {
         size_t chunk = len - done;
         if (chunk > 32768U) {
@@ -825,8 +829,8 @@ static mb_errno_t xhci_msd_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op,
         enum mb_dma_dir dir = (op == MB_BLK_WRITE) ? MB_DMA_TO_DEVICE : MB_DMA_FROM_DEVICE;
         mb_errno_t derr = mb_dma_map_buffer(hc->lease, &hc->view, ptr + done, chunk, dir, &dmap);
         if (mb_is_err(derr)) {
-            mb_lease_leave(hc->lease);
-            return derr;
+            res = derr;
+            break;
         }
 
         uint32_t lba = (uint32_t)((byte_off + done) / (uint64_t)m->sector_size);
@@ -846,14 +850,15 @@ static mb_errno_t xhci_msd_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op,
                             !atomic_load_explicit(&hc->stopped, memory_order_acquire) ||
                                 hc->lease->hw_isolated);
         if (mb_is_err(serr)) {
-            mb_lease_leave(hc->lease);
-            return serr;
+            res = serr;
+            break;
         }
         done += chunk;
     }
 
+    mb_sleeplock_unlock(&m->msd_lock);
     mb_lease_leave(hc->lease);
-    return MB_OK;
+    return res;
 }
 
 static const mb_block_ops_t g_xhci_msd_ops = {
@@ -1286,6 +1291,7 @@ static void xhci_setup_slot_device(xhci_ctrl_t *MB_NONNULL hc, uint8_t port_num,
         hc->msd.ep_out_dci = out_dci;
         hc->msd.hc = hc;
         mb_spin_init_rank(&hc->msd.io_lock, MB_RANK_XHCI);
+        mb_sleeplock_init(&hc->msd.msd_lock, "xhci-msd", 2U);
 
         /* SCSI INQUIRY + READ CAPACITY(10) using hc->ctrl_buf_dma. */
         uint8_t inq_cdb[16] = { 0x12U, 0U, 0U, 0U, 36U };

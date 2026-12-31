@@ -339,7 +339,8 @@ mb_errno_t mb_rge_attach(const mb_pci_dev_t *MB_NONNULL d) {
     }
 
     char ifname[16];
-    mb_snprintf(ifname, sizeof(ifname), "rge%u", (unsigned int)(g_rge_unit++));
+    bool is_re = (d->device_id == 0x8168U);
+    mb_snprintf(ifname, sizeof(ifname), "%s%u", is_re ? "re" : "rge", (unsigned int)(g_rge_unit++));
 
     mb_lease_t *lease = nullptr;
     mb_errno_t err = mb_lease_create(ifname, d->bus_lease, &g_rge_lease_ops, &lease);
@@ -354,8 +355,10 @@ mb_errno_t mb_rge_attach(const mb_pci_dev_t *MB_NONNULL d) {
     memset(r, 0, sizeof(*r));
     memcpy(r->nic.name, ifname, sizeof(r->nic.name));
     mb_snprintf(r->nic.desc, sizeof(r->nic.desc),
-                (d->device_id == 0x8126U) ? "Realtek RTL8126 5GbE PCIe Controller"
-                                          : "Realtek RTL8125 2.5GbE PCIe Controller");
+                (d->device_id == 0x8126U)
+                    ? "Realtek RTL8126 5GbE PCIe Controller"
+                    : (is_re ? "Realtek RTL8111/8168 GbE PCIe Controller"
+                             : "Realtek RTL8125 2.5GbE PCIe Controller"));
     r->nic.lease = lease;
     r->nic.ops = &g_rge_nic_ops;
     r->nic.priv = r;

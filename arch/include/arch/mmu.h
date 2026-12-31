@@ -62,8 +62,15 @@ void arch_tlb_invl_local(mb_kvaddr_t va, size_t pages);
 void arch_tlb_invl_all_local(void);
 void arch_tlb_invl_remote(mb_kvaddr_t va, size_t pages, const mb_cpu_set_t *MB_NONNULL cpus);
 void arch_icache_sync(mb_kvaddr_t va, size_t len);
+typedef void (*mb_ext_dcache_flush_fn_t)(mb_paddr_t pa, size_t len, uint8_t cache_op,
+                                         void *MB_NULLABLE ctx);
+
 /* Data-cache coherence sync for non-coherent DMA (cache_op: 0=none, 1=clean, 2=inval, 3=flush). */
 void arch_dcache_sync(mb_kvaddr_t va, size_t len, uint8_t cache_op, uint32_t line_size,
                       bool has_zicbom);
+void arch_dcache_sync_pa(mb_kvaddr_t va, mb_paddr_t pa, size_t len, uint8_t cache_op,
+                         uint32_t line_size, bool has_zicbom);
+void arch_register_ext_dcache_flush(mb_ext_dcache_flush_fn_t MB_NULLABLE fn,
+                                    void *MB_NULLABLE ctx);
 
 #endif /* MB_ARCH_MMU_H */
