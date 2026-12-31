@@ -114,7 +114,7 @@ FreeBSD already has drivers for parts of these boards (`sys/riscv/spacemit`, `sy
   - **GPL and LGPL code is never read and never imported.** That includes any GPL/LGPL tree beside this one. If such a file has been read, report it before writing more code.
   - **MIT-licensed graphics sources** (DRM UAPI headers, libdrm, Mesa, MIT kernel driver files) may be read and used file by file with their SPDX tags preserved.
   - **`../KaneBSD` and `../AbyssBSD-v2` are BSD-2-Clause, by the same owner.** Their designs and permissive code may be ported with attribution.
-  - **CDDL code** (OpenZFS, DTrace) is never mixed into a BSD-licensed file, and a BSD-licensed file is never translated from it. Until D6 is settled, treat OpenZFS sources as not to be read.
+  - **CDDL code** (OpenZFS, DTrace) is never mixed into a BSD-licensed file, and a BSD-licensed file is never translated from it. With D6 settled on clean-room ZFS-Lite, OpenZFS kernel sources remain strictly unread and unused.
 - **Clean room.** For hardware without permissive sources, read `../chinese-wall/specs` only. Order of sources: FreeBSD's BSD drivers, other permissive code, public specs, then clean-room specs.
 - **Firmware blobs** keep their own licences and are loaded from the root filesystem, never committed.
 
@@ -129,7 +129,7 @@ Decisions settled by the owner (baseline carried from KaneBSD plus ModernBSD C23
 | D3 | **Settled.** No 32-bit FreeBSD programs (`COMPAT_FREEBSD32`) on any ISA | Keep 32-bit compatibility on x86-64/ARM64 |
 | D4 | **Settled.** Keep compatibility syscalls back to FreeBSD 14; drop FreeBSD 4–13 | Keep all `GENERIC` compat syscalls |
 | D5 | **Settled (2026-12-27).** Language is ISO C23 (`-std=c23`) compiled with pinned Clang 23 and LLD 23, with `-Wall -Wextra -Werror -Wswitch-enum -Wthread-safety -Wthread-safety-negative -Wnullability-completeness -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero`. Compiler attributes are wrapped in `foundation/include/mb/c23.h` so GCC 16+ remains a secondary portability check | Pure ISO C23 without Clang capability/nullability static checks, or C++23 |
-| D6 | **First half settled (2026-12-27).** UFS2 is the first persistent root filesystem (M3–M6). ZFS direction (native clean-room C23 ZFS vs OpenZFS C module under CDDL) remains deferred to Track Z0 | OpenZFS as a foreign C module immediately |
+| D6 | **Settled (2026-12-27; second half settled 2026-12-31).** UFS2 is the first persistent root filesystem (M3–M6). ZFS uses **ZFS-Lite** ([`docs/roadmap/ZFS-Lite.md`](roadmap/ZFS-Lite.md)): a clean-room, BSD-2-Clause, ISO C23 desktop ZFS built natively on ModernBSD's L3 page cache, leases, and GEOM (SPA v5000 on-disk compatibility, zero SPL, zero `ckpi`, zero CDDL) | OpenZFS as a foreign CDDL module over `ckpi` |
 | D7 | **Settled (2026-12-28).** Native C23 ACPI table and AML interpreter in L2 (`lib/aml`), zero-raw, fuzzed and verified on live UEFI DSDT/SSDT tables | Link ACPICA directly (permissive C, faster bring-up, carries its own OS-layer abstractions) |
 | D8 | **Settled.** Crash dumps use our own format with our own reader; `kvm(3)` on a live kernel is not supported | FreeBSD minidump format |
 | D9 | **Settled.** DTrace and `bhyve` kernel support come after the contract holds on real hardware, with hooks designed in from the start | Omit permanently or build early |
@@ -152,6 +152,6 @@ The [roadmap](roadmap.md) lists all milestones, parallel tracks, due dates for o
 | The contract is far larger than syscalls: `sysctl`, `ioctl`, `devfs`, routing messages, `kinfo_*` | Measure stock first (`./mb measure`). Differential testing from M2. No silent stubs ([13](design/13-contract.md), [14](design/14-verification.md)) |
 | C23 lacks built-in borrow checking and affine move semantics | Enforce invariants via Clang `-Wthread-safety` capabilities (locks, contexts, power handles), `-Wnullability-completeness`, `counted_by`, `[[nodiscard]]`, scoped `CLEANUP` guards, host ASan/UBSan/fuzzing, model checking, and `raw-boundary.tsv` ([01](design/01-c23.md)) |
 | Over-engineered C macros can obscure debugging and compiler errors | Keep `mb/c23.h` tiny and readable; prefer `static inline` functions and real structs over clever preprocessor DSLs ([01](design/01-c23.md)) |
-| ZFS is huge either way | Decide from Z0 measurements; UFS carries M3–M6; read-only first, write only after power-cut round trips |
+| ZFS is huge either way | Scoped to desktop ZFS-Lite (D6 settled); UFS carries M3–M6; read-only first, write only after power-cut round trips |
 | Draft hardware specs and closed firmware | Machine-graph corrections table; hardware-in-the-loop board notebooks |
 | Native GPU drivers are large | One GPU at a time (firmware fb → virtio-gpu → Sky1 display → Mali → Radeon); core absorbs shared code |

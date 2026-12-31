@@ -1,12 +1,12 @@
 # ZFS-Lite
 
-*Draft of 2026-12-30 — Native ISO C23, BSD-2-Clause, Zero-SPL Desktop ZFS Proposal (Track Z0 / Charter D6)*
+*Adopted 2026-12-31 (Charter D6 settled) — Native ISO C23, BSD-2-Clause, Zero-SPL Desktop ZFS Architecture (Track Z)*
 
 ---
 
 ## 1. Executive Summary
 
-This proposal defines **ZFS-Lite**, a clean-room, BSD-2-Clause, ISO C23 ZFS implementation designed natively for **ModernBSD** (settling the second half of [Charter Decision D6](../charter.md#decisions)). Instead of porting OpenZFS through a Solaris Porting Layer (SPL) or a foreign `ckpi` CDDL module, ZFS-Lite is built directly on ModernBSD's existing kernel primitives—its unified L3 page cache (`mb_vm_object_t`), slab zones (`mb_zone_t`), priority-inheriting sleep locks (`mb_sleeplock_t`), device leases (`mb_lease_t` / `mb_gate_t`), GEOM storage graph (`mb_geom_provider_t`), and native C23 loadable modules (`MB_MODULE_DEFINE`).
+This document defines **ZFS-Lite**, the adopted clean-room, BSD-2-Clause, ISO C23 ZFS implementation designed natively for **ModernBSD** (settling the second half of [Charter Decision D6](../charter.md#decisions) on 2026-12-31). Instead of porting OpenZFS through a Solaris Porting Layer (SPL) or a foreign `ckpi` CDDL module, ZFS-Lite is built directly on ModernBSD's existing kernel primitives—its unified L3 page cache (`mb_vm_object_t`), slab zones (`mb_zone_t`), priority-inheriting sleep locks (`mb_sleeplock_t`), device leases (`mb_lease_t` / `mb_gate_t`), GEOM storage graph (`mb_geom_provider_t`), and native C23 loadable modules (`MB_MODULE_DEFINE`).
 
 ZFS-Lite deliberately targets **desktop and workstation storage** (1–4 magnetic HDDs or NVMe/SATA SSDs, single disks, simple stripes, and mirrors) while discarding enterprise storage-array subsystems (RAID-Z/dRAID, deduplication, L2ARC, SLOG, special vdev classes, in-kernel Lua channel programs). At the same time, it preserves the **on-disk SPA v5000 format** (for bidirectional interoperability and unmodified `loader.efi` boot) and **familiar FreeBSD user interfaces** (`zpool`, `zfs`, `bectl`, `mount -t zfs`, `.zfs/snapshot`, and `sysctl` telemetry) by isolating FreeBSD's `/dev/zfs` XDR `nvlist` wire protocol strictly in Layer 6 (`contract/`).
 

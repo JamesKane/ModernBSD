@@ -42,13 +42,13 @@ Each on-disk filesystem splits into two clean modules:
 | `msdosfs` | EFI System Partition | M3 |
 | `nullfs`, `fdescfs`, `procfs` | Jails and base utilities | M4 / C1 |
 | `cd9660`, `udf`, `fusefs`, `nfs` | Media and `GENERIC` breadth | Track C |
-| **ZFS** | Decided in Z0 (native clean-room C23 vs OpenZFS C module) | Track Z |
+| **ZFS (ZFS-Lite)** | Native clean-room BSD-2-Clause ISO C23 desktop ZFS (charter D6 settled 2026-12-31) | Track Z |
 
-### ZFS (charter D6)
+### ZFS (charter D6 — Settled on ZFS-Lite, 2026-12-31)
 
-Preferred direction: a native, BSD-2-Clause C23 ZFS compatible where it counts (on-disk format + reference feature flags, `zfs send`/`recv` streams, `/dev/zfs` `nvlist` ioctls for unmodified `zfs`/`zpool`/`bectl`, and `loader.efi` boot), directly integrated with our single page cache and lease-managed storage graph.
+Adopted direction ([`docs/roadmap/ZFS-Lite.md`](../roadmap/ZFS-Lite.md)): **ZFS-Lite**, a native, BSD-2-Clause ISO C23 desktop ZFS compatible where it counts (SPA v5000 on-disk format + desktop feature flags, single/stripe/mirror vdevs, `/dev/zfs` XDR `nvlist` ioctls for unmodified `zfs`/`zpool`/`bectl`, and `loader.efi` boot), directly integrated with our single L3 page cache (`mb_vm_object_t`), slab zones, and lease-managed storage graph—with zero SPL, zero `ckpi`, and zero CDDL.
 
-Because CDDL code is never mixed into or translated into BSD files, OpenZFS sources remain unread until Z0 evaluates public format specifications, BSD-licensed `stand/libsa/zfs` files, and `zdb`-inspected pools. If Z0 concludes a native writing implementation is out of reach, the fallback is OpenZFS built from source as an isolated CDDL foreign module over `ckpi` ([15](15-modules.md)). Either way, read-only import comes first, and write support requires power-cut round trips with stock FreeBSD.
+Because CDDL code is never mixed into or translated into BSD files, OpenZFS kernel sources remain strictly unread and unused; ZFS-Lite relies solely on public ZFS specifications, BSD-2-Clause `stand/libsa/zfs` files, permissive compression/hash algorithms, and black-box oracle testing (`zdb`, `zpool scrub`). Read-only import (`Z1`) comes first, and write support (`Z2`) requires power-cut round trips with stock FreeBSD.
 
 ## Storage graph and disks
 

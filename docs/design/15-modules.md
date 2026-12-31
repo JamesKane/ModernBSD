@@ -36,7 +36,7 @@ Rules if one is ever accepted:
 
 ### Status of candidates
 
-- **OpenZFS (CDDL):** fallback only if Z0 concludes native clean-room C23 ZFS is infeasible (charter D6).
+- **OpenZFS (CDDL):** declined (charter D6 settled 2026-12-31 on native clean-room C23 **ZFS-Lite**; `ckpi` remains unbuilt).
 - **ACPICA:** fallback only if native C23 AML in L2 proves insufficient (charter D7).
 - **DTrace (CDDL):** deferred until after real-hardware contract parity (charter D9).
 - **LinuxKPI / `drm-kmod`:** explicitly refused (charter D14).

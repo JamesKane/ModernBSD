@@ -71,15 +71,14 @@ flowchart LR
 | [**G** Graphics](#track-g-graphics) | G1–G2 after M5; G3 after M6; G4 after M7 | Native C23 DRM core and GPU/display drivers |
 | [**H** Input and sound](#track-h-input-and-sound) | H1 with G1; H2–H3 after M6 USB | `/dev/input`, USB HID, `/dev/dsp` |
 | [**K** Modules](#track-k-modules) | After M4 | Native C23 ELF `.ko` kernel linker and `kldload`/`kldunload` |
-| [**Z** ZFS](#track-z-zfs) | Z0 any time; Z1 after M3 | D6 decision, then ZFS read → write → root |
+| [**Z** ZFS](#track-z-zfs) | Z0 any time; Z1 after M3 | ZFS-Lite (D6 settled): contract measurement → read → write → root |
 
 ## Decisions due
 
-D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D12 performance bar and D14 native C23 DRM/GPU drivers), and D16 (out of scope) are settled. Remaining proposals:
+D1–D14 (including D6 UFS2 first + clean-room ZFS-Lite, D7 native C23 AML, D12 performance bar, and D14 native C23 DRM/GPU drivers) and D16 (out of scope) are settled. Remaining proposals:
 
 | Before | Settle | Reason |
 |---|---|---|
-| Z1 starts | D6 second half (ZFS approach) | Decided after Z0 format/cost study |
 | G7 starts | D15 (clean-room NVIDIA Nova spec) | Decides RTX 4070 / 5070 Ti bring-up |
 
 ## M0: Foundations
@@ -273,8 +272,8 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 ### Track K: Native C23 modules (Done 2026-12-30)
 - **K1:** Kernel ELF64 `ET_DYN` linker (`mb_module_desc_t`, build-time 64-bit `MB_MODULE_ABI_HASH`, strict W^X + 3-ISA I-cache sync, curated `.mb_ksymtab`, lease-based unload, `kldload`/`kldunload`/`kldstat`/`kldsym`/stock `loader.efi` preloader, dynamic PCI/cdev/VFS registries, `mb_c_kmodule()` CMake helper) — ✎ [**`module-linking`**](lld/module-linking.md) (I, C) — **Done (2026-12-30)** (verified via `./mb modtest` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_k` runs, `loader.efi` preload, ABI hash `ENOEXEC` rejection, cross-module symbol resolution & `EBUSY` dep protection, and 4-thread live load/unload of native C23 driver and `mbfs` filesystem with `ledger_rem == 0`; report in [`docs/bringup/track-k-modules.md`](bringup/track-k-modules.md)).
 
-### Track Z: ZFS
-- **Z0:** Decision study for charter D6 (feature flags, `/dev/zfs` ioctls, permissive/clean-room sources vs OpenZFS `ckpi` cost) — proposal: [**`ZFS-Lite`**](roadmap/ZFS-Lite.md).
-- **Z1:** Read-only ZFS import verified by checksums against stock pools — ✎ **`zfs-read`** (P).
-- **Z2:** Read-write ZFS scrubbing clean on stock after random power cuts — ✎ **`zfs-write`** (C, D).
-- **Z3:** Unmodified root-on-ZFS boot with `zfs`, `zpool`, `bectl`.
+### Track Z: ZFS (ZFS-Lite — D6 Settled 2026-12-31)
+- **Z0:** Charter D6 **settled (2026-12-31)** on [**`ZFS-Lite`**](roadmap/ZFS-Lite.md) (clean-room BSD-2-Clause ISO C23 desktop ZFS, SPA v5000 on-disk compatibility, zero SPL / zero `ckpi` / zero CDDL); remaining Z0 gate before Z1 is measuring the desktop `/dev/zfs` ioctl/sysctl contract (`docs/contract/zfs-desktop.tsv`).
+- **Z1:** Read-only ZFS-Lite import verified by checksums against stock pools — ✎ **`zfs-read`** (P).
+- **Z2:** Read-write ZFS-Lite scrubbing clean on stock after random power cuts — ✎ **`zfs-write`** (C, D).
+- **Z3:** Unmodified root-on-ZFS boot with `zfs`, `zpool`, `bectl` — ✎ **`zfs-control`** (I).
