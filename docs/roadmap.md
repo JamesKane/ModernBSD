@@ -222,7 +222,7 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 ## Parallel tracks
 
 ### Track C: Contract breadth (after M5)
-- **C1:** Jails + per-jail VNET (`mb_netstack_t`) — ✎ **`jails`** (C).
+- **C1:** Jails + per-jail VNET (`mb_netstack_t`, hierarchical prisons, FreeBSD 15/16 jail descriptors, dynamic `security.jail.param.*` + `kern.features.*` sysctls, `epair` + `SIOCSIFVNET`/`SIOCSIFRVNET`, VFS root confinement, unmodified stock `jail`/`jls`/`jexec`/`ifconfig`/`ping`/`ps`) — ✎ [**`jails`**](lld/jails.md) (C) — **Done (2026-12-30)** (verified via `./mb jailtest` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_c1` runs, 40 `check/` models / 44 planted bugs, full C17 `libjail`/VNET/epair suite + stock FreeBSD utilities; report in [`docs/bringup/track-c1-jails.md`](bringup/track-c1-jails.md)).
 - **C2:** Audit (BSM), MAC framework + base policies, `rctl`/`racct`.
 - **C3:** `pf` (✎ **`pf`** C, P), bridges, VLANs, `epair`, `tun`/`tap`, `lagg`.
 - **C4:** Crypto framework (✎ **`crypto`** I, D), GELI, IPsec, kTLS, WireGuard.

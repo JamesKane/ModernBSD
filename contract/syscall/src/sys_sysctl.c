@@ -37,9 +37,11 @@
 #include <services/event.h>
 #include <services/geom.h>
 #include <services/input.h>
+#include <services/jail.h>
 #include <services/net.h>
 #include <services/netstack.h>
 #include <services/sound.h>
+#include <sys/jail.h>
 
 /* ---------------- Output Helpers ---------------- */
 
@@ -134,6 +136,8 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Current secure level" },
     { "kern.hostname", { CTL_KERN, KERN_HOSTNAME }, 2U,
       MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "Host name" },
+    { "kern.domainname", { CTL_KERN, KERN_NISDOMAINNAME }, 2U,
+      MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "Domain name" },
     { "kern.hostid", { CTL_KERN, KERN_HOSTID }, 2U,
       MB_CTLTYPE_ULONG | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "LU", "Host ID" },
     { "kern.clockrate", { CTL_KERN, KERN_CLOCKRATE }, 2U,
@@ -591,6 +595,8 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       "Unprivileged processes may see other UIDs" },
     { "security.bsd.see_other_gids", { 900, 3 }, 2U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I",
       "Unprivileged processes may see other GIDs" },
+    { "security.jail.list", { 900, 10, 3 }, 3U,
+      MB_CTLTYPE_OPAQUE | MB_CTLFLAG_RD | MB_CTLFLAG_SKIP, "S,xprison", "List of active jails" },
 };
 
 static int oid_cmp(const int32_t *MB_NONNULL a, uint32_t alen, const int32_t *MB_NONNULL b,
@@ -644,9 +650,6 @@ static const sysctl_name_entry_t *MB_NULLABLE sysctl_find_next(const int32_t *MB
 
 /* ---------------- Mutable Host State ---------------- */
 
-static char g_hostname[64] = "modernbsd";
-static char g_hostuuid[64] = "00000000-0000-0000-0000-000000000000";
-static unsigned long g_hostid = 0x12345678UL;
 static uint32_t g_harvest_mask = 0x3ffU;
 static atomic_uint_least64_t g_rand_seed = 0x9e3779b97f4a7c15ULL;
 
@@ -894,6 +897,9 @@ static bool kp_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx) {
         case MB_FILE_PROCDESC:
             kf->kf_type = KF_TYPE_PROCDESC;
             kf->kf_un.kf_proc.kf_pid = f->procdesc_pid;
+            break;
+        case MB_FILE_JAIL:
+            kf->kf_type = KF_TYPE_JAILDESC;
             break;
         case MB_FILE_SHM:
             kf->kf_type = KF_TYPE_SHM;
@@ -1231,6 +1237,9 @@ static bool xfile_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx)
         case MB_FILE_PROCDESC:
             xf->xf_type = DTYPE_PROCDESC;
             break;
+        case MB_FILE_JAIL:
+            xf->xf_type = DTYPE_JAILDESC;
+            break;
         case MB_FILE_SHM:
             xf->xf_type = DTYPE_SHM;
             break;
@@ -1518,7 +1527,8 @@ static void fill_ipv6_mask(uint8_t plen, struct in6_addr *MB_NONNULL out) {
     memcpy(out, b, 16U);
 }
 
-[[gnu::noinline]] static mb_errno_t sysctl_net_routetable(const int32_t *MB_NONNULL oid,
+[[gnu::noinline]] static mb_errno_t sysctl_net_routetable(mb_netstack_t *MB_NONNULL ns,
+                                                          const int32_t *MB_NONNULL oid,
                                                           uint32_t oidlen, uint64_t oldp,
                                                           uint64_t oldlenp) {
     if (oidlen < 5U) {
@@ -1526,7 +1536,6 @@ static void fill_ipv6_mask(uint8_t plen, struct in6_addr *MB_NONNULL out) {
     }
     int32_t af = oid[3];
     int32_t op = oid[4];
-    mb_netstack_t *ns = mb_netstack_default();
 
     if (op == NET_RT_IFMALIST) {
         return sysctl_out_bytes(oldp, oldlenp, nullptr, 0U);
@@ -1942,7 +1951,8 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
     }
 
     /* Dynamic lease-backed sysctl nodes registered by L3/L4/L5 and .ko modules. */
-    if (oidlen == 2U && oid[0] == MB_SYSCTL_DYN_ROOT && oid[1] >= MB_SYSCTL_DYN_OID_BASE) {
+    mb_sysctl_info_t dyn_hit = {};
+    if (oidlen > 0U && oidlen <= MB_SYSCTL_OID_MAX && mb_sysctl_find_by_oid(oid, oidlen, &dyn_hit)) {
         uint8_t kout[256] = {};
         uint8_t kin[128] = {};
         mb_sysctl_req_t req = {
@@ -2087,23 +2097,76 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             return sysctl_out_i32(oldp, oldlenp, 4096);
         case KERN_MAXFILES:
             return sysctl_out_i32(oldp, oldlenp, 65536);
-        case KERN_HOSTNAME:
-            if (newp != 0ULL && newlen > 0U && newlen < sizeof(g_hostname)) {
-                (void)arch_copyin(newp, g_hostname, newlen);
-                g_hostname[newlen] = '\0';
+        case KERN_HOSTNAME: {
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            char hbuf[256] = {};
+            mb_jail_get_host_str(cr->jail_id, MB_JAIL_HOST_HOSTNAME, hbuf, sizeof(hbuf));
+            mb_errno_t oerr = sysctl_out_str(oldp, oldlenp, hbuf);
+            if (newp != 0ULL && newlen > 0U && newlen < sizeof(hbuf)) {
+                char nbuf[256] = {};
+                mb_errno_t cerr = arch_copyin(newp, nbuf, newlen);
+                if (mb_is_ok(cerr)) {
+                    nbuf[newlen] = '\0';
+                    cerr = mb_jail_set_host_str(cr, MB_JAIL_HOST_HOSTNAME, nbuf);
+                }
+                mb_cred_release(cr);
+                return mb_is_err(cerr) ? cerr : oerr;
             }
-            return sysctl_out_str(oldp, oldlenp, g_hostname);
-        case KERN_HOSTID:
+            mb_cred_release(cr);
+            return oerr;
+        }
+        case KERN_NISDOMAINNAME: {
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            char dbuf[256] = {};
+            mb_jail_get_host_str(cr->jail_id, MB_JAIL_HOST_DOMAINNAME, dbuf, sizeof(dbuf));
+            mb_errno_t oerr = sysctl_out_str(oldp, oldlenp, dbuf);
+            if (newp != 0ULL && newlen > 0U && newlen < sizeof(dbuf)) {
+                char nbuf[256] = {};
+                mb_errno_t cerr = arch_copyin(newp, nbuf, newlen);
+                if (mb_is_ok(cerr)) {
+                    nbuf[newlen] = '\0';
+                    cerr = mb_jail_set_host_str(cr, MB_JAIL_HOST_DOMAINNAME, nbuf);
+                }
+                mb_cred_release(cr);
+                return mb_is_err(cerr) ? cerr : oerr;
+            }
+            mb_cred_release(cr);
+            return oerr;
+        }
+        case KERN_HOSTID: {
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            unsigned long hid = (unsigned long)mb_jail_get_hostid(cr->jail_id);
+            mb_errno_t oerr = sysctl_out_bytes(oldp, oldlenp, &hid, sizeof(hid));
             if (newp != 0ULL && newlen >= sizeof(unsigned long)) {
-                (void)arch_copyin(newp, &g_hostid, sizeof(g_hostid));
+                unsigned long nhid = 0UL;
+                mb_errno_t cerr = arch_copyin(newp, &nhid, sizeof(nhid));
+                if (mb_is_ok(cerr)) {
+                    cerr = mb_jail_set_hostid(cr, (uint64_t)nhid);
+                }
+                mb_cred_release(cr);
+                return mb_is_err(cerr) ? cerr : oerr;
             }
-            return sysctl_out_bytes(oldp, oldlenp, &g_hostid, sizeof(g_hostid));
-        case KERN_HOSTUUID:
-            if (newp != 0ULL && newlen > 0U && newlen < sizeof(g_hostuuid)) {
-                (void)arch_copyin(newp, g_hostuuid, newlen);
-                g_hostuuid[newlen] = '\0';
+            mb_cred_release(cr);
+            return oerr;
+        }
+        case KERN_HOSTUUID: {
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            char ubuf[64] = {};
+            mb_jail_get_host_str(cr->jail_id, MB_JAIL_HOST_HOSTUUID, ubuf, sizeof(ubuf));
+            mb_errno_t oerr = sysctl_out_str(oldp, oldlenp, ubuf);
+            if (newp != 0ULL && newlen > 0U && newlen < sizeof(ubuf)) {
+                char nbuf[64] = {};
+                mb_errno_t cerr = arch_copyin(newp, nbuf, newlen);
+                if (mb_is_ok(cerr)) {
+                    nbuf[newlen] = '\0';
+                    cerr = mb_jail_set_host_str(cr, MB_JAIL_HOST_HOSTUUID, nbuf);
+                }
+                mb_cred_release(cr);
+                return mb_is_err(cerr) ? cerr : oerr;
             }
-            return sysctl_out_str(oldp, oldlenp, g_hostuuid);
+            mb_cred_release(cr);
+            return oerr;
+        }
         case KERN_ARGMAX:
             return sysctl_out_i32(oldp, oldlenp, 524288);
         case KERN_NGROUPS:
@@ -2416,23 +2479,35 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
     /* CTL_NET (4) */
     if (oid[0] == CTL_NET) {
         if (oid[1] == PF_ROUTE) {
-            return sysctl_net_routetable(oid, oidlen, oldp, oldlenp);
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            mb_netstack_t *ns = mb_jail_proc_netstack(cr);
+            mb_cred_release(cr);
+            mb_errno_t rerr = sysctl_net_routetable(ns, oid, oidlen, oldp, oldlenp);
+            mb_netstack_release(ns);
+            return rerr;
         }
         if (oid[1] == PF_LINK && oidlen >= 5U && oid[2] == NETLINK_GENERIC) {
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            mb_netstack_t *ns = mb_jail_proc_netstack(cr);
+            mb_cred_release(cr);
             if (oid[3] == IFMIB_SYSTEM && oid[4] == IFMIB_IFCOUNT) {
                 mb_iface_info_t *ifs =
                     (mb_iface_info_t *)mb_kmalloc(MB_NET_MAX_IFACES * sizeof(*ifs),
                                                   alignof(mb_iface_info_t));
                 if (ifs == nullptr) {
+                    mb_netstack_release(ns);
                     return MB_ENOMEM;
                 }
-                size_t n = mb_net_list_ifaces(mb_netstack_default(), ifs, MB_NET_MAX_IFACES);
+                size_t n = mb_net_list_ifaces(ns, ifs, MB_NET_MAX_IFACES);
                 mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+                mb_netstack_release(ns);
                 return sysctl_out_i32(oldp, oldlenp, (int32_t)n);
             }
             if (oid[3] == IFMIB_IFDATA && oid[4] >= 1) {
                 mb_iface_info_t inf = {};
-                if (!mb_net_get_iface_by_index(mb_netstack_default(), (uint32_t)oid[4], &inf)) {
+                bool ok = mb_net_get_iface_by_index(ns, (uint32_t)oid[4], &inf);
+                mb_netstack_release(ns);
+                if (!ok) {
                     return MB_ENOENT;
                 }
                 struct ifmibdata imd = {};
@@ -2447,6 +2522,7 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
                 imd.ifmd_data.ifi_obytes = inf.obytes;
                 return sysctl_out_bytes(oldp, oldlenp, &imd, sizeof(imd));
             }
+            mb_netstack_release(ns);
             return MB_ENOENT;
         }
         if (oid[1] == 9080) {
@@ -2471,18 +2547,22 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
             return sysctl_inet_pcblist(MB_IPPROTO_UDP, oldp, oldlenp);
         }
         if (oid[1] == 9087) {
-            mb_netstack_t *ns = mb_netstack_default();
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            mb_netstack_t *ns = mb_jail_proc_netstack(cr);
+            mb_cred_release(cr);
             const char *cur_cc = mb_net_get_default_tcp_cc(ns);
             mb_errno_t oerr = sysctl_out_str(oldp, oldlenp, cur_cc);
             if (newp != 0ULL && newlen > 0U && newlen < 16U) {
                 char alg[16] = {};
                 mb_errno_t err = arch_copyin(newp, alg, newlen);
-                if (mb_is_err(err)) {
-                    return err;
+                if (mb_is_ok(err)) {
+                    alg[newlen] = '\0';
+                    err = mb_net_set_default_tcp_cc(ns, alg);
                 }
-                alg[newlen] = '\0';
-                return mb_net_set_default_tcp_cc(ns, alg);
+                mb_netstack_release(ns);
+                return err;
             }
+            mb_netstack_release(ns);
             return oerr;
         }
         if (oid[1] == 9088) {
@@ -3202,6 +3282,48 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         if (oid[1] == 2 || oid[1] == 3) {
             return sysctl_out_i32(oldp, oldlenp, 1);
+        }
+        if (oidlen == 3U && oid[1] == 10 && oid[2] == 3) { /* security.jail.list */
+            mb_cred_t *c = mb_proc_get_cred(cur);
+            uint32_t vjid = c->jail_id;
+            mb_cred_release(c);
+            constexpr size_t MAX_J = 32U;
+            mb_jail_snapshot_t *snaps =
+                (mb_jail_snapshot_t *)mb_kmalloc(MAX_J * sizeof(*snaps),
+                                                 alignof(mb_jail_snapshot_t));
+            if (snaps == nullptr) {
+                return MB_ENOMEM;
+            }
+            size_t nj = mb_jail_list_visible(vjid, snaps, MAX_J);
+            if (nj == 0U) {
+                mb_kfree(snaps, MAX_J * sizeof(*snaps), alignof(mb_jail_snapshot_t));
+                return sysctl_out_bytes(oldp, oldlenp, nullptr, 0U);
+            }
+            size_t total = nj * sizeof(struct xprison);
+            struct xprison *xp = (struct xprison *)mb_kmalloc(total, alignof(struct xprison));
+            if (xp == nullptr) {
+                mb_kfree(snaps, MAX_J * sizeof(*snaps), alignof(mb_jail_snapshot_t));
+                return MB_ENOMEM;
+            }
+            memset(xp, 0, total);
+            for (size_t i = 0U; i < nj; i++) {
+                xp[i].pr_version = XPRISON_VERSION;
+                xp[i].pr_id = snaps[i].jid;
+                xp[i].pr_state = snaps[i].state;
+                xp[i].pr_cpusetid = (cpusetid_t)snaps[i].cpuset_id;
+                size_t pl = strnlen(snaps[i].path, sizeof(xp[i].pr_path) - 1U);
+                memcpy(xp[i].pr_path, snaps[i].path, pl);
+                size_t hl = strnlen(snaps[i].hostname, sizeof(xp[i].pr_host) - 1U);
+                memcpy(xp[i].pr_host, snaps[i].hostname, hl);
+                size_t nl = strnlen(snaps[i].name, sizeof(xp[i].pr_name) - 1U);
+                memcpy(xp[i].pr_name, snaps[i].name, nl);
+                xp[i].pr_ip4s = 0U;
+                xp[i].pr_ip6s = 0U;
+            }
+            mb_errno_t oerr = sysctl_out_bytes(oldp, oldlenp, xp, total);
+            mb_kfree(xp, total, alignof(struct xprison));
+            mb_kfree(snaps, MAX_J * sizeof(*snaps), alignof(mb_jail_snapshot_t));
+            return oerr;
         }
     }
 

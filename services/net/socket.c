@@ -78,6 +78,9 @@ struct mb_socket {
     bool gc_marked;
     atomic_uint_least32_t ext_fd_refs;
 
+    /* Owning VNET network stack instance (retained for socket lifetime). */
+    mb_netstack_t *MB_NONNULL ns;
+
     /* Layer 5 INET/INET6 transport PCB (TCP/UDP/RAW over mb_netstack_t). */
     mb_inet_pcb_t *MB_NULLABLE inet;
 };
@@ -213,8 +216,8 @@ static void enqueue_msg_locked(mb_socket_t *MB_NONNULL so, sock_msg_t *MB_NONNUL
     mb_wait_wake_all(&so->read_waiters);
 }
 
-mb_errno_t mb_sock_create(int domain, int type, int protocol,
-                          mb_socket_t *MB_NULLABLE *MB_NONNULL out)
+mb_errno_t mb_sock_create_in(mb_netstack_t *MB_NONNULL ns, int domain, int type, int protocol,
+                             mb_socket_t *MB_NULLABLE *MB_NONNULL out)
     MB_REQUIRES(!&g_sock_tbl_lock) MB_REQUIRES(!&g_lo0_lock) {
     if (!g_net_ready) {
         mb_net_init();
@@ -238,6 +241,8 @@ mb_errno_t mb_sock_create(int domain, int type, int protocol,
     so->domain = domain;
     so->type = type;
     so->protocol = protocol;
+    mb_netstack_retain(ns);
+    so->ns = ns;
     mb_spin_init_rank(&so->lock, MB_RANK_SOCKET);
 
     mb_spin_lock(&so->lock);
@@ -250,9 +255,9 @@ mb_errno_t mb_sock_create(int domain, int type, int protocol,
     mb_spin_unlock(&so->lock);
 
     if (domain == MB_AF_INET || domain == MB_AF_INET6) {
-        mb_errno_t ierr =
-            mb_inet_pcb_create(mb_netstack_default(), domain, type, protocol, so->serial, &so->inet);
+        mb_errno_t ierr = mb_inet_pcb_create(ns, domain, type, protocol, so->serial, &so->inet);
         if (mb_is_err(ierr) || so->inet == nullptr) {
+            mb_netstack_release(ns);
             mb_kfree(so, sizeof(mb_socket_t), alignof(mb_socket_t));
             return mb_is_err(ierr) ? ierr : MB_ENOMEM;
         }
@@ -273,11 +278,22 @@ mb_errno_t mb_sock_create(int domain, int type, int protocol,
             mb_inet_pcb_close(so->inet);
             mb_inet_pcb_release(so->inet);
         }
+        mb_netstack_release(ns);
         mb_kfree(so, sizeof(mb_socket_t), alignof(mb_socket_t));
         return MB_ENFILE;
     }
     *out = so;
     return MB_OK;
+}
+
+mb_errno_t mb_sock_create(int domain, int type, int protocol,
+                          mb_socket_t *MB_NULLABLE *MB_NONNULL out)
+    MB_REQUIRES(!&g_sock_tbl_lock) MB_REQUIRES(!&g_lo0_lock) {
+    return mb_sock_create_in(mb_netstack_default(), domain, type, protocol, out);
+}
+
+mb_netstack_t *MB_NONNULL mb_sock_netstack(const mb_socket_t *MB_NONNULL so) {
+    return so->ns;
 }
 
 mb_errno_t mb_sock_pair(int domain, int type, int protocol,
@@ -394,6 +410,7 @@ void mb_sock_release(mb_socket_t *MB_NONNULL so) MB_REQUIRES(!&g_sock_tbl_lock) 
         mb_inet_pcb_release(so->inet);
         so->inet = nullptr;
     }
+    mb_netstack_release(so->ns);
     mb_kfree(so, sizeof(mb_socket_t), alignof(mb_socket_t));
 }
 
@@ -592,6 +609,8 @@ mb_errno_t mb_sock_accept(mb_socket_t *MB_NONNULL so, bool nonblock,
         }
         memset(cso, 0, sizeof(*cso));
         mb_ref_init(&cso->refs, 1U);
+        mb_netstack_retain(so->ns);
+        cso->ns = so->ns;
         atomic_init(&cso->ext_fd_refs, 1U);
         cso->serial = atomic_fetch_add_explicit(&g_sock_serial, 1ULL, memory_order_acq_rel);
         cso->domain = so->domain;
@@ -862,8 +881,7 @@ mb_errno_t mb_sock_send(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data
     }
     if (so->domain == MB_AF_NETLINK) {
         if (data != nullptr && len > 0U) {
-            mb_net_handle_netlink_msg(mb_netstack_default(), (const uint8_t *)data, len,
-                                      ctrl_reply_cb, so);
+            mb_net_handle_netlink_msg(so->ns, (const uint8_t *)data, len, ctrl_reply_cb, so);
             mb_kq_notify_io();
         }
         *out_sent = len;
@@ -871,8 +889,7 @@ mb_errno_t mb_sock_send(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data
     }
     if (so->domain == MB_AF_ROUTE) {
         if (data != nullptr && len > 0U) {
-            mb_net_handle_route_msg(mb_netstack_default(), (const uint8_t *)data, len,
-                                    ctrl_reply_cb, so);
+            mb_net_handle_route_msg(so->ns, (const uint8_t *)data, len, ctrl_reply_cb, so);
             mb_kq_notify_io();
         }
         *out_sent = len;

@@ -158,11 +158,24 @@ typedef struct mb_neigh6_info {
     bool reachable;
 } mb_neigh6_info_t;
 
-/* Stack lifecycle (explicit instance; zero global network state). */
+/* Stack lifecycle (explicit instance; zero global network state; multi-VNET). */
 mb_netstack_t *MB_NONNULL mb_netstack_default(void);
 void mb_netstack_init_default(void);
+[[nodiscard]] mb_errno_t mb_netstack_create(mb_netstack_t *MB_NULLABLE *MB_NONNULL out);
+void mb_netstack_retain(mb_netstack_t *MB_NONNULL ns);
+void mb_netstack_release(mb_netstack_t *MB_NONNULL ns);
+uint32_t mb_netstack_id(const mb_netstack_t *MB_NONNULL ns);
 void mb_netstack_start_timer(mb_netstack_t *MB_NONNULL ns);
 void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNULL nic);
+[[nodiscard]] mb_errno_t mb_netstack_create_epair(mb_netstack_t *MB_NONNULL ns,
+                                                  char *MB_NONNULL out_a_name, size_t a_cap,
+                                                  char *MB_NULLABLE out_b_name, size_t b_cap);
+[[nodiscard]] mb_errno_t mb_netstack_destroy_iface(mb_netstack_t *MB_NONNULL ns,
+                                                   const char *MB_NONNULL name);
+[[nodiscard]] mb_errno_t mb_netstack_move_iface(mb_netstack_t *MB_NONNULL src_ns,
+                                                const char *MB_NONNULL name,
+                                                mb_netstack_t *MB_NONNULL dst_ns);
+void mb_netstack_return_ifaces(mb_netstack_t *MB_NONNULL ns);
 void mb_netstack_timer_tick(void);
 uint64_t mb_net_now_ms(void);
 uint64_t mb_net_now_us(void);
@@ -257,6 +270,7 @@ void mb_net_rx_raw6(mb_netstack_t *MB_NONNULL ns, uint8_t proto,
                     const uint8_t dst[MB_NONNULL static 16], mb_span_t l4_pkt);
 void mb_net_transport_timer_tick(mb_netstack_t *MB_NONNULL ns, uint64_t now_ms);
 void mb_net_transport_on_iface_down(mb_netstack_t *MB_NONNULL ns, uint32_t ifindex);
+void mb_net_transport_abort_netstack(mb_netstack_t *MB_NONNULL ns);
 
 /* Global default TCP CC algorithm setting (sysctl net.inet.tcp.cc.algorithm). */
 const char *MB_NONNULL mb_net_get_default_tcp_cc(mb_netstack_t *MB_NONNULL ns);

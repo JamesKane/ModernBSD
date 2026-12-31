@@ -55,6 +55,7 @@ typedef struct mb_sock_creds {
 } mb_sock_creds_t;
 
 typedef struct mb_socket mb_socket_t;
+typedef struct mb_netstack mb_netstack_t;
 
 typedef struct mb_unix_pcb_info {
     uint64_t serial;
@@ -112,6 +113,10 @@ void mb_net_init(void);
 
 [[nodiscard]] mb_errno_t mb_sock_create(int domain, int type, int protocol,
                                         mb_socket_t *MB_NULLABLE *MB_NONNULL out);
+[[nodiscard]] mb_errno_t mb_sock_create_in(mb_netstack_t *MB_NONNULL ns, int domain, int type,
+                                           int protocol,
+                                           mb_socket_t *MB_NULLABLE *MB_NONNULL out);
+mb_netstack_t *MB_NONNULL mb_sock_netstack(const mb_socket_t *MB_NONNULL so);
 [[nodiscard]] mb_errno_t mb_sock_pair(int domain, int type, int protocol,
                                       mb_socket_t *MB_NULLABLE *MB_NONNULL out0,
                                       mb_socket_t *MB_NULLABLE *MB_NONNULL out1);

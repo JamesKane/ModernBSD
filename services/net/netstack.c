@@ -71,26 +71,49 @@ typedef struct {
     uint32_t ifindex;
 } net_nic_cb_ctx_t;
 
+typedef struct net_epair {
+    mb_refcount_t refs;
+    mb_spinlock_t lock; /* leaf lock, MB_RANK_NET_NIC (35) */
+    bool alive;
+    uint32_t unit;
+    mb_netstack_t *MB_NULLABLE end_ns[2];
+    uint32_t end_ifindex[2];
+} net_epair_t;
+
 typedef struct {
     bool active;
     mb_iface_info_t info;
     mb_nic_dev_t *MB_NULLABLE nic;
     net_nic_cb_ctx_t cb_ctx;
+    mb_netstack_t *MB_NULLABLE home_ns;
+    net_epair_t *MB_NULLABLE epair;
+    uint8_t epair_side; /* 0 = epairNa, 1 = epairNb */
     uint8_t rs_sent;
     bool ra_received;
     uint64_t next_rs_ms;
 } net_iface_t;
 
 constexpr size_t NET_LO_Q_CAP = 256U;
+constexpr size_t NET_VETH_Q_CAP = 128U;
+constexpr size_t NET_MAX_VNETS = 32U;
 
 typedef struct {
     mb_packet_t *MB_NULLABLE pkt;
     bool is_v6;
 } net_lo_item_t;
 
+typedef struct {
+    mb_packet_t *MB_NULLABLE pkt;
+    uint32_t rx_ifindex;
+} net_veth_item_t;
+
 struct mb_netstack {
+    mb_refcount_t refs;
+    uint32_t vnet_id;
+    bool is_default;
     bool initialized;
     bool timer_started;
+    atomic_bool dying;
     atomic_uint_least16_t ip4_id;
 
     mb_spinlock_t stack_lock; /* MB_RANK_NET_STACK (31) */
@@ -110,9 +133,89 @@ struct mb_netstack {
     size_t lo_tail MB_GUARDED_BY(lo_lock);
     size_t lo_count MB_GUARDED_BY(lo_lock);
     bool lo_draining MB_GUARDED_BY(lo_lock);
+
+    net_veth_item_t veth_q[NET_VETH_Q_CAP] MB_GUARDED_BY(lo_lock);
+    size_t veth_head MB_GUARDED_BY(lo_lock);
+    size_t veth_tail MB_GUARDED_BY(lo_lock);
+    size_t veth_count MB_GUARDED_BY(lo_lock);
+    bool veth_draining MB_GUARDED_BY(lo_lock);
 };
 
 static mb_netstack_t g_netstack0;
+static mb_spinlock_t g_vnet_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_POWER);
+static mb_netstack_t *MB_NULLABLE g_vnets[NET_MAX_VNETS] MB_GUARDED_BY(g_vnet_lock);
+static uint32_t g_next_vnet_id MB_GUARDED_BY(g_vnet_lock) = 1U;
+static atomic_uint_least32_t g_next_epair_unit = 0U;
+
+static void net_rx_from_nic(void *MB_NULLABLE ctx, const uint8_t *MB_NONNULL frame, size_t len);
+
+static void net_epair_retain(net_epair_t *MB_NONNULL ep) {
+    mb_ref_acquire(&ep->refs);
+}
+
+static void net_epair_release(net_epair_t *MB_NONNULL ep) {
+    if (!mb_ref_release(&ep->refs)) {
+        return;
+    }
+    mb_kfree(ep, sizeof(net_epair_t), alignof(net_epair_t));
+}
+
+static void net_drain_veth(mb_netstack_t *MB_NONNULL ns) MB_REQUIRES(!&ns->lo_lock) {
+    for (;;) {
+        net_veth_item_t item = {};
+        mb_spin_lock(&ns->lo_lock);
+        if (ns->veth_count == 0U) {
+            ns->veth_draining = false;
+            mb_spin_unlock(&ns->lo_lock);
+            return;
+        }
+        item = ns->veth_q[ns->veth_head];
+        ns->veth_q[ns->veth_head] = (net_veth_item_t){};
+        ns->veth_head = (ns->veth_head + 1U) % NET_VETH_Q_CAP;
+        ns->veth_count--;
+        mb_spin_unlock(&ns->lo_lock);
+
+        if (item.pkt != nullptr) {
+            net_nic_cb_ctx_t tmp_ctx = { .ns = ns, .ifindex = item.rx_ifindex };
+            net_rx_from_nic(&tmp_ctx, mb_pkt_cdata(item.pkt), item.pkt->len);
+            mb_pkt_free(item.pkt);
+        }
+    }
+}
+
+static void net_enqueue_veth(mb_netstack_t *MB_NONNULL peer_ns, uint32_t peer_ifindex,
+                             const uint8_t *MB_NONNULL frame, size_t len)
+    MB_REQUIRES(!&peer_ns->lo_lock) {
+    if (atomic_load_explicit(&peer_ns->dying, memory_order_acquire)) {
+        return;
+    }
+    mb_packet_t *pkt = mb_pkt_alloc_copy(frame, len);
+    if (pkt == nullptr) {
+        return;
+    }
+    bool start_drain = false;
+    mb_spin_lock(&peer_ns->lo_lock);
+    if (peer_ns->veth_count < NET_VETH_Q_CAP) {
+        peer_ns->veth_q[peer_ns->veth_tail] = (net_veth_item_t){
+            .pkt = pkt,
+            .rx_ifindex = peer_ifindex,
+        };
+        peer_ns->veth_tail = (peer_ns->veth_tail + 1U) % NET_VETH_Q_CAP;
+        peer_ns->veth_count++;
+        if (!peer_ns->veth_draining) {
+            peer_ns->veth_draining = true;
+            start_drain = true;
+        }
+        pkt = nullptr;
+    }
+    mb_spin_unlock(&peer_ns->lo_lock);
+    if (pkt != nullptr) {
+        mb_pkt_free(pkt);
+    }
+    if (start_drain) {
+        net_drain_veth(peer_ns);
+    }
+}
 
 /* ---------------- Time Helpers ---------------- */
 
@@ -800,6 +903,8 @@ static mb_errno_t net_send_eth_frame(mb_netstack_t *MB_NONNULL ns, uint32_t ifin
                                      const uint8_t *MB_NONNULL frame, size_t len)
     MB_REQUIRES(!&ns->stack_lock) {
     mb_nic_dev_t *nic = nullptr;
+    net_epair_t *ep = nullptr;
+    uint8_t ep_side = 0U;
     mb_spin_lock(&ns->stack_lock);
     for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
         if (ns->ifaces[i].active && ns->ifaces[i].info.index == ifindex) {
@@ -808,6 +913,11 @@ static mb_errno_t net_send_eth_frame(mb_netstack_t *MB_NONNULL ns, uint32_t ifin
                 return MB_ENETDOWN;
             }
             nic = ns->ifaces[i].nic;
+            ep = ns->ifaces[i].epair;
+            ep_side = ns->ifaces[i].epair_side;
+            if (ep != nullptr) {
+                net_epair_retain(ep);
+            }
             ns->ifaces[i].info.opackets++;
             ns->ifaces[i].info.obytes += len;
             break;
@@ -816,6 +926,25 @@ static mb_errno_t net_send_eth_frame(mb_netstack_t *MB_NONNULL ns, uint32_t ifin
     mb_spin_unlock(&ns->stack_lock);
 
     mb_bpf_tap(ns, ifindex, frame, len, true);
+    if (ep != nullptr) {
+        mb_netstack_t *peer_ns = nullptr;
+        uint32_t peer_ifindex = 0U;
+        uint8_t peer_side = (ep_side == 0U) ? 1U : 0U;
+        mb_spin_lock(&ep->lock);
+        if (ep->alive && ep->end_ns[peer_side] != nullptr) {
+            peer_ns = ep->end_ns[peer_side];
+            peer_ifindex = ep->end_ifindex[peer_side];
+            mb_netstack_retain(peer_ns);
+        }
+        mb_spin_unlock(&ep->lock);
+        net_epair_release(ep);
+        if (peer_ns != nullptr) {
+            net_enqueue_veth(peer_ns, peer_ifindex, frame, len);
+            mb_netstack_release(peer_ns);
+            return MB_OK;
+        }
+        return MB_ENETDOWN;
+    }
     if (nic == nullptr) {
         return MB_ENXIO;
     }
@@ -1821,6 +1950,7 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
             memset(ifc, 0, sizeof(*ifc));
             ifc->active = true;
             ifc->nic = nic;
+            ifc->home_ns = ns;
             ifc->info.index = (uint32_t)(i + 1U);
             ifindex = ifc->info.index;
             ifc->cb_ctx = (net_nic_cb_ctx_t){ .ns = ns, .ifindex = ifindex };
@@ -1871,13 +2001,11 @@ mb_errno_t mb_net_force_unbind_nic(mb_netstack_t *MB_NONNULL ns,
     return mb_nic_force_unbind(nic, out_remaining_grants);
 }
 
-void mb_netstack_timer_tick(void) {
-    mb_netstack_t *ns = &g_netstack0;
-    if (!ns->initialized) {
+static void net_tick_one_stack(mb_netstack_t *MB_NONNULL ns, uint64_t now_ms)
+    MB_REQUIRES(!&ns->stack_lock) {
+    if (!ns->initialized || atomic_load_explicit(&ns->dying, memory_order_acquire)) {
         return;
     }
-    uint64_t now_ms = mb_net_now_ms();
-
     uint32_t rs_ifindex = 0U;
     mb_spin_lock(&ns->stack_lock);
     for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
@@ -1899,7 +2027,30 @@ void mb_netstack_timer_tick(void) {
     mb_net_transport_timer_tick(ns, now_ms);
 }
 
-static void net_timer_thread(void *MB_NULLABLE arg) {
+void mb_netstack_timer_tick(void) MB_REQUIRES(!&g_vnet_lock) {
+    uint64_t now_ms = mb_net_now_ms();
+    net_tick_one_stack(&g_netstack0, now_ms);
+
+    mb_netstack_t *snap[NET_MAX_VNETS] = {};
+    size_t n = 0U;
+    mb_spin_lock(&g_vnet_lock);
+    for (size_t i = 0U; i < NET_MAX_VNETS; i++) {
+        if (g_vnets[i] != nullptr && !g_vnets[i]->is_default &&
+            !atomic_load_explicit(&g_vnets[i]->dying, memory_order_acquire)) {
+            if (mb_ref_acquire_unless_zero(&g_vnets[i]->refs)) {
+                snap[n++] = g_vnets[i];
+            }
+        }
+    }
+    mb_spin_unlock(&g_vnet_lock);
+
+    for (size_t i = 0U; i < n; i++) {
+        net_tick_one_stack(snap[i], now_ms);
+        mb_netstack_release(snap[i]);
+    }
+}
+
+static void net_timer_thread(void *MB_NULLABLE arg) MB_REQUIRES(!&g_vnet_lock) {
     (void)arg;
     mb_sleepable_t can_sleep = {};
     mb_sleepable_acquire(&can_sleep);
@@ -1917,12 +2068,12 @@ void mb_netstack_start_timer(mb_netstack_t *MB_NONNULL ns) {
     (void)mb_thread_spawn("net-timer", net_timer_thread, ns, MB_PRIO_NORMAL, 0U, nullptr);
 }
 
-void mb_netstack_init_default(void) {
-    mb_netstack_t *ns = &g_netstack0;
-    if (ns->initialized) {
-        return;
-    }
+static void netstack_init_common(mb_netstack_t *MB_NONNULL ns, uint32_t vnet_id, bool is_default) {
     memset(ns, 0, sizeof(*ns));
+    mb_ref_init(&ns->refs, 1U);
+    ns->vnet_id = vnet_id;
+    ns->is_default = is_default;
+    atomic_init(&ns->dying, false);
     atomic_init(&ns->ip4_id, 1U);
     mb_spin_init_rank(&ns->stack_lock, MB_RANK_NET_STACK);
     mb_spin_init_rank(&ns->route_lock, MB_RANK_NET_ROUTE);
@@ -1934,6 +2085,7 @@ void mb_netstack_init_default(void) {
     memcpy(ns->default_tcp_cc, "cubic", 6U);
     net_iface_t *lo = &ns->ifaces[0];
     lo->active = true;
+    lo->home_ns = ns;
     lo->info.index = 1U;
     lo->info.kind = MB_IF_LOOPBACK;
     memcpy(lo->info.name, "lo0", 4U);
@@ -1951,9 +2103,435 @@ void mb_netstack_init_default(void) {
     ns->initialized = true;
 }
 
-mb_netstack_t *MB_NONNULL mb_netstack_default(void) {
+void mb_netstack_init_default(void) MB_REQUIRES(!&g_vnet_lock) {
+    if (g_netstack0.initialized) {
+        return;
+    }
+    netstack_init_common(&g_netstack0, 0U, true);
+    mb_spin_lock(&g_vnet_lock);
+    g_vnets[0] = &g_netstack0;
+    mb_spin_unlock(&g_vnet_lock);
+}
+
+mb_netstack_t *MB_NONNULL mb_netstack_default(void) MB_REQUIRES(!&g_vnet_lock) {
     if (!g_netstack0.initialized) {
         mb_netstack_init_default();
     }
     return &g_netstack0;
+}
+
+mb_errno_t mb_netstack_create(mb_netstack_t *MB_NULLABLE *MB_NONNULL out)
+    MB_REQUIRES(!&g_vnet_lock) {
+    if (!g_netstack0.initialized) {
+        mb_netstack_init_default();
+    }
+    mb_netstack_t *ns = (mb_netstack_t *)mb_kmalloc(sizeof(mb_netstack_t), alignof(mb_netstack_t));
+    if (ns == nullptr) {
+        return MB_ENOMEM;
+    }
+    uint32_t vid = 0U;
+    size_t slot = NET_MAX_VNETS;
+    mb_spin_lock(&g_vnet_lock);
+    for (size_t i = 1U; i < NET_MAX_VNETS; i++) {
+        if (g_vnets[i] == nullptr) {
+            slot = i;
+            vid = g_next_vnet_id++;
+            g_vnets[i] = ns;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_vnet_lock);
+    if (slot == NET_MAX_VNETS) {
+        mb_kfree(ns, sizeof(mb_netstack_t), alignof(mb_netstack_t));
+        return MB_ENOSPC;
+    }
+    netstack_init_common(ns, vid, false);
+    *out = ns;
+    return MB_OK;
+}
+
+void mb_netstack_retain(mb_netstack_t *MB_NONNULL ns) {
+    if (ns->is_default) {
+        return;
+    }
+    mb_ref_acquire(&ns->refs);
+}
+
+void mb_netstack_release(mb_netstack_t *MB_NONNULL ns) MB_REQUIRES(!&g_vnet_lock) {
+    if (ns->is_default) {
+        return;
+    }
+    if (!mb_ref_release(&ns->refs)) {
+        return;
+    }
+    atomic_store_explicit(&ns->dying, true, memory_order_release);
+    mb_spin_lock(&g_vnet_lock);
+    for (size_t i = 1U; i < NET_MAX_VNETS; i++) {
+        if (g_vnets[i] == ns) {
+            g_vnets[i] = nullptr;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_vnet_lock);
+
+    mb_net_transport_abort_netstack(ns);
+    mb_netstack_return_ifaces(ns);
+
+    /* Free queued loopback/veth packets & epoch route snapshot. */
+    mb_spin_lock(&ns->lo_lock);
+    while (ns->lo_count > 0U) {
+        mb_packet_t *p = ns->lo_q[ns->lo_head].pkt;
+        ns->lo_q[ns->lo_head].pkt = nullptr;
+        ns->lo_head = (ns->lo_head + 1U) % NET_LO_Q_CAP;
+        ns->lo_count--;
+        if (p != nullptr) {
+            mb_pkt_free(p);
+        }
+    }
+    while (ns->veth_count > 0U) {
+        mb_packet_t *p = ns->veth_q[ns->veth_head].pkt;
+        ns->veth_q[ns->veth_head].pkt = nullptr;
+        ns->veth_head = (ns->veth_head + 1U) % NET_VETH_Q_CAP;
+        ns->veth_count--;
+        if (p != nullptr) {
+            mb_pkt_free(p);
+        }
+    }
+    mb_spin_unlock(&ns->lo_lock);
+
+    /* Free any epair endpoints still owned exclusively by this dying VNET. */
+    net_epair_t *drop_eps[MB_NET_MAX_IFACES] = {};
+    size_t ndrop = 0U;
+    mb_spin_lock(&ns->stack_lock);
+    for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+        if (ns->ifaces[i].active && ns->ifaces[i].epair != nullptr) {
+            drop_eps[ndrop++] = ns->ifaces[i].epair;
+            ns->ifaces[i].epair = nullptr;
+            ns->ifaces[i].active = false;
+        }
+    }
+    mb_spin_unlock(&ns->stack_lock);
+    for (size_t i = 0U; i < ndrop; i++) {
+        mb_spin_lock(&drop_eps[i]->lock);
+        drop_eps[i]->alive = false;
+        drop_eps[i]->end_ns[0] = nullptr;
+        drop_eps[i]->end_ns[1] = nullptr;
+        mb_spin_unlock(&drop_eps[i]->lock);
+        net_epair_release(drop_eps[i]);
+    }
+
+    net_route_snap_t *rs = atomic_exchange_explicit(&ns->route_snap, nullptr, memory_order_acq_rel);
+    if (rs != nullptr) {
+        mb_kern_epoch_retire(&rs->rcu, route_snap_free_cb);
+    }
+    mb_kfree(ns, sizeof(mb_netstack_t), alignof(mb_netstack_t));
+}
+
+uint32_t mb_netstack_id(const mb_netstack_t *MB_NONNULL ns) {
+    return ns->vnet_id;
+}
+
+static void net_clear_iface_routes_and_neigh(mb_netstack_t *MB_NONNULL ns, uint32_t ifindex)
+    MB_REQUIRES(!&ns->route_lock) MB_REQUIRES(!&ns->neigh_lock) {
+    mb_spin_lock(&ns->route_lock);
+    net_route_snap_t *old = atomic_load_explicit(&ns->route_snap, memory_order_relaxed);
+    if (old != nullptr) {
+        net_route_snap_t *nsnap =
+            (net_route_snap_t *)mb_kmalloc(sizeof(net_route_snap_t), alignof(net_route_snap_t));
+        if (nsnap != nullptr) {
+            memset(nsnap, 0, sizeof(*nsnap));
+            for (size_t i = 0U; i < old->n4; i++) {
+                if (old->r4[i].ifindex != ifindex) {
+                    nsnap->r4[nsnap->n4++] = old->r4[i];
+                }
+            }
+            for (size_t i = 0U; i < old->n6; i++) {
+                if (old->r6[i].ifindex != ifindex) {
+                    nsnap->r6[nsnap->n6++] = old->r6[i];
+                }
+            }
+            atomic_store_explicit(&ns->route_snap, nsnap, memory_order_release);
+            mb_kern_epoch_retire(&old->rcu, route_snap_free_cb);
+        }
+    }
+    mb_spin_unlock(&ns->route_lock);
+
+    mb_spin_lock(&ns->neigh_lock);
+    for (size_t i = 0U; i < MB_NET_MAX_NEIGH; i++) {
+        if (ns->neigh4[i].active && ns->neigh4[i].ifindex == ifindex) {
+            ns->neigh4[i].active = false;
+            if (ns->neigh4[i].pending != nullptr) {
+                mb_pkt_free(ns->neigh4[i].pending);
+                ns->neigh4[i].pending = nullptr;
+            }
+        }
+        if (ns->neigh6[i].active && ns->neigh6[i].ifindex == ifindex) {
+            ns->neigh6[i].active = false;
+            if (ns->neigh6[i].pending != nullptr) {
+                mb_pkt_free(ns->neigh6[i].pending);
+                ns->neigh6[i].pending = nullptr;
+            }
+        }
+    }
+    mb_spin_unlock(&ns->neigh_lock);
+}
+
+mb_errno_t mb_netstack_create_epair(mb_netstack_t *MB_NONNULL ns, char *MB_NONNULL out_a_name,
+                                    size_t a_cap, char *MB_NULLABLE out_b_name, size_t b_cap)
+    MB_REQUIRES(!&ns->stack_lock) {
+    net_epair_t *ep = (net_epair_t *)mb_kmalloc(sizeof(net_epair_t), alignof(net_epair_t));
+    if (ep == nullptr) {
+        return MB_ENOMEM;
+    }
+    memset(ep, 0, sizeof(*ep));
+    mb_ref_init(&ep->refs, 2U); /* one ref per endpoint interface */
+    mb_spin_init_rank(&ep->lock, MB_RANK_NET_NIC);
+    ep->alive = true;
+    ep->unit = atomic_fetch_add_explicit(&g_next_epair_unit, 1U, memory_order_relaxed);
+
+    char name_a[16];
+    char name_b[16];
+    (void)mb_snprintf(name_a, sizeof(name_a), "epair%ua", (unsigned int)ep->unit);
+    (void)mb_snprintf(name_b, sizeof(name_b), "epair%ub", (unsigned int)ep->unit);
+    uint8_t mac_a[6] = { 0x02U, 0x6dU, 0x62U, (uint8_t)(ep->unit >> 8), (uint8_t)ep->unit, 0x0aU };
+    uint8_t mac_b[6] = { 0x02U, 0x6dU, 0x62U, (uint8_t)(ep->unit >> 8), (uint8_t)ep->unit, 0x0bU };
+
+    size_t sa = MB_NET_MAX_IFACES;
+    size_t sb = MB_NET_MAX_IFACES;
+    mb_spin_lock(&ns->stack_lock);
+    for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+        if (!ns->ifaces[i].active) {
+            if (sa == MB_NET_MAX_IFACES) {
+                sa = i;
+            } else {
+                sb = i;
+                break;
+            }
+        }
+    }
+    if (sa == MB_NET_MAX_IFACES || sb == MB_NET_MAX_IFACES) {
+        mb_spin_unlock(&ns->stack_lock);
+        mb_kfree(ep, sizeof(net_epair_t), alignof(net_epair_t));
+        return MB_ENOSPC;
+    }
+
+    for (size_t side = 0U; side < 2U; side++) {
+        size_t slot = (side == 0U) ? sa : sb;
+        const char *nm = (side == 0U) ? name_a : name_b;
+        const uint8_t *mac = (side == 0U) ? mac_a : mac_b;
+        net_iface_t *ifc = &ns->ifaces[slot];
+        memset(ifc, 0, sizeof(*ifc));
+        ifc->active = true;
+        ifc->home_ns = ns;
+        ifc->epair = ep;
+        ifc->epair_side = (uint8_t)side;
+        ifc->info.index = (uint32_t)(slot + 1U);
+        ifc->info.kind = MB_IF_ETHERNET;
+        memcpy(ifc->info.name, nm, strnlen(nm, sizeof(ifc->info.name) - 1U) + 1U);
+        memcpy(ifc->info.mac, mac, 6U);
+        ifc->info.flags = NET_IFF_UP | NET_IFF_BROADCAST | NET_IFF_RUNNING | NET_IFF_SIMPLEX |
+                          NET_IFF_MULTICAST;
+        ifc->info.mtu = 1500U;
+        ifc->info.link_up = true;
+        ep->end_ns[side] = ns;
+        ep->end_ifindex[side] = ifc->info.index;
+    }
+    mb_spin_unlock(&ns->stack_lock);
+
+    uint8_t ll_prefix[8] = { 0xfeU, 0x80U, 0U, 0U, 0U, 0U, 0U, 0U };
+    uint8_t ll6[16];
+    make_eui64_addr(ll6, ll_prefix, mac_a);
+    (void)mb_net_iface_add_addr6(ns, name_a, ll6, 64U);
+    make_eui64_addr(ll6, ll_prefix, mac_b);
+    (void)mb_net_iface_add_addr6(ns, name_b, ll6, 64U);
+
+    (void)mb_snprintf(out_a_name, a_cap, "%s", name_a);
+    if (out_b_name != nullptr && b_cap > 0U) {
+        (void)mb_snprintf(out_b_name, b_cap, "%s", name_b);
+    }
+    return MB_OK;
+}
+
+mb_errno_t mb_netstack_destroy_iface(mb_netstack_t *MB_NONNULL ns, const char *MB_NONNULL name)
+    MB_REQUIRES(!&ns->stack_lock) MB_REQUIRES(!&g_vnet_lock) {
+    net_epair_t *ep = nullptr;
+    uint32_t removed_idx = 0U;
+    mb_spin_lock(&ns->stack_lock);
+    for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+        if (ns->ifaces[i].active && strcmp(ns->ifaces[i].info.name, name) == 0) {
+            if (ns->ifaces[i].epair == nullptr) {
+                mb_spin_unlock(&ns->stack_lock);
+                return MB_EINVAL; /* only cloned virtual interfaces can be destroyed */
+            }
+            ep = ns->ifaces[i].epair;
+            removed_idx = ns->ifaces[i].info.index;
+            ns->ifaces[i].epair = nullptr;
+            ns->ifaces[i].active = false;
+            break;
+        }
+    }
+    mb_spin_unlock(&ns->stack_lock);
+    if (ep == nullptr) {
+        return MB_ENXIO;
+    }
+    net_clear_iface_routes_and_neigh(ns, removed_idx);
+
+    /* Tear down peer endpoint as well (matching FreeBSD ifconfig epair0a destroy). */
+    mb_netstack_t *peer_ns = nullptr;
+    uint32_t peer_idx = 0U;
+    mb_spin_lock(&ep->lock);
+    ep->alive = false;
+    for (size_t s = 0U; s < 2U; s++) {
+        if (ep->end_ns[s] != nullptr && !(ep->end_ns[s] == ns && ep->end_ifindex[s] == removed_idx)) {
+            peer_ns = ep->end_ns[s];
+            peer_idx = ep->end_ifindex[s];
+            mb_netstack_retain(peer_ns);
+        }
+        ep->end_ns[s] = nullptr;
+        ep->end_ifindex[s] = 0U;
+    }
+    mb_spin_unlock(&ep->lock);
+    net_epair_release(ep);
+
+    if (peer_ns != nullptr) {
+        bool detached_peer = false;
+        mb_spin_lock(&peer_ns->stack_lock);
+        for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+            if (peer_ns->ifaces[i].active && peer_ns->ifaces[i].epair == ep &&
+                peer_ns->ifaces[i].info.index == peer_idx) {
+                peer_ns->ifaces[i].epair = nullptr;
+                peer_ns->ifaces[i].active = false;
+                detached_peer = true;
+                break;
+            }
+        }
+        mb_spin_unlock(&peer_ns->stack_lock);
+        if (detached_peer) {
+            net_clear_iface_routes_and_neigh(peer_ns, peer_idx);
+            net_epair_release(ep);
+        }
+        mb_netstack_release(peer_ns);
+    }
+    return MB_OK;
+}
+
+mb_errno_t mb_netstack_move_iface(mb_netstack_t *MB_NONNULL src_ns, const char *MB_NONNULL name,
+                                  mb_netstack_t *MB_NONNULL dst_ns) {
+    if (src_ns == dst_ns) {
+        return MB_OK;
+    }
+    if (atomic_load_explicit(&dst_ns->dying, memory_order_acquire)) {
+        return MB_EINVAL;
+    }
+    net_iface_t moved = {};
+    bool found = false;
+    uint32_t old_idx = 0U;
+
+    mb_spin_lock(&src_ns->stack_lock);
+    for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+        if (src_ns->ifaces[i].active && strcmp(src_ns->ifaces[i].info.name, name) == 0) {
+            if (src_ns->ifaces[i].info.kind == MB_IF_LOOPBACK) {
+                mb_spin_unlock(&src_ns->stack_lock);
+                return MB_EINVAL;
+            }
+            moved = src_ns->ifaces[i];
+            old_idx = moved.info.index;
+            memset(&src_ns->ifaces[i], 0, sizeof(src_ns->ifaces[i]));
+            found = true;
+            break;
+        }
+    }
+    mb_spin_unlock(&src_ns->stack_lock);
+    if (!found) {
+        return MB_ENXIO;
+    }
+    net_clear_iface_routes_and_neigh(src_ns, old_idx);
+
+    /* Clear addresses when moving across VNETs (matching FreeBSD if_vmove), keeping link-local. */
+    moved.info.n_addr4 = 0U;
+    moved.info.n_addr6 = 0U;
+    moved.info.flags &= ~NET_IFF_UP;
+
+    uint32_t new_idx = 0U;
+    net_nic_cb_ctx_t *new_cb = nullptr;
+    mb_spin_lock(&dst_ns->stack_lock);
+    bool dst_dying = atomic_load_explicit(&dst_ns->dying, memory_order_acquire);
+    for (size_t i = 0U; !dst_dying && i < MB_NET_MAX_IFACES; i++) {
+        if (!dst_ns->ifaces[i].active) {
+            net_iface_t *dst = &dst_ns->ifaces[i];
+            *dst = moved;
+            dst->active = true;
+            dst->info.index = (uint32_t)(i + 1U);
+            new_idx = dst->info.index;
+            dst->cb_ctx = (net_nic_cb_ctx_t){ .ns = dst_ns, .ifindex = new_idx };
+            new_cb = &dst->cb_ctx;
+            break;
+        }
+    }
+    mb_spin_unlock(&dst_ns->stack_lock);
+
+    if (new_idx == 0U) {
+        /* Roll back into src_ns. */
+        mb_spin_lock(&src_ns->stack_lock);
+        for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+            if (!src_ns->ifaces[i].active) {
+                src_ns->ifaces[i] = moved;
+                src_ns->ifaces[i].active = true;
+                src_ns->ifaces[i].info.index = (uint32_t)(i + 1U);
+                break;
+            }
+        }
+        mb_spin_unlock(&src_ns->stack_lock);
+        return MB_ENOSPC;
+    }
+
+    if (moved.epair != nullptr) {
+        mb_spin_lock(&moved.epair->lock);
+        moved.epair->end_ns[moved.epair_side] = dst_ns;
+        moved.epair->end_ifindex[moved.epair_side] = new_idx;
+        mb_spin_unlock(&moved.epair->lock);
+    }
+    if (moved.nic != nullptr && new_cb != nullptr) {
+        mb_nic_set_callbacks(moved.nic, net_rx_from_nic, net_on_nic_detach, new_cb);
+    }
+
+    uint8_t ll_prefix[8] = { 0xfeU, 0x80U, 0U, 0U, 0U, 0U, 0U, 0U };
+    uint8_t ll6[16];
+    make_eui64_addr(ll6, ll_prefix, moved.info.mac);
+    (void)mb_net_iface_add_addr6(dst_ns, moved.info.name, ll6, 64U);
+    return MB_OK;
+}
+
+void mb_netstack_return_ifaces(mb_netstack_t *MB_NONNULL ns) MB_REQUIRES(!&g_vnet_lock) {
+    mb_spin_lock(&ns->stack_lock);
+    atomic_store_explicit(&ns->dying, true, memory_order_release);
+    mb_spin_unlock(&ns->stack_lock);
+    for (;;) {
+        char move_name[16] = {};
+        mb_netstack_t *target = nullptr;
+        mb_spin_lock(&ns->stack_lock);
+        for (size_t i = 0U; i < MB_NET_MAX_IFACES; i++) {
+            if (ns->ifaces[i].active && ns->ifaces[i].info.kind != MB_IF_LOOPBACK &&
+                ns->ifaces[i].home_ns != nullptr && ns->ifaces[i].home_ns != ns) {
+                memcpy(move_name, ns->ifaces[i].info.name, sizeof(move_name));
+                target = ns->ifaces[i].home_ns;
+                if (target->is_default) {
+                    mb_netstack_retain(target);
+                } else if (!mb_ref_acquire_unless_zero(&target->refs)) {
+                    target = mb_netstack_default();
+                    mb_netstack_retain(target);
+                }
+                break;
+            }
+        }
+        mb_spin_unlock(&ns->stack_lock);
+        if (target == nullptr) {
+            break;
+        }
+        mb_errno_t err = mb_netstack_move_iface(ns, move_name, target);
+        mb_netstack_release(target);
+        if (mb_is_err(err)) {
+            break;
+        }
+    }
 }

@@ -33,5 +33,6 @@ mb_c_module(services
     proc/umtx.c
     proc/exec.c
     proc/signal.c
+    jail/jail.c
   DEPS foundation arch lib_core machine core drivers
 )

@@ -181,7 +181,8 @@ static uint32_t next_isn(void) {
     return x ^ (uint32_t)(arch_ticks_now() & 0xffffffffU);
 }
 
-static uint16_t alloc_ephemeral_port_locked(int domain, int proto) MB_REQUIRES(g_pcb_lock) {
+static uint16_t alloc_ephemeral_port_locked(const mb_netstack_t *MB_NONNULL ns, int domain,
+                                            int proto) MB_REQUIRES(g_pcb_lock) {
     for (uint32_t tries = 0U; tries < 10000U; tries++) {
         uint16_t p = g_next_ephemeral++;
         if (g_next_ephemeral > 60999U || g_next_ephemeral < 49152U) {
@@ -190,8 +191,8 @@ static uint16_t alloc_ephemeral_port_locked(int domain, int proto) MB_REQUIRES(g
         bool used = false;
         for (size_t i = 0U; i < INET_MAX_PCBS; i++) {
             mb_inet_pcb_t *o = g_pcbs[i];
-            if (o != nullptr && o->domain == domain && o->proto == proto && o->lport == p &&
-                !o->closed) {
+            if (o != nullptr && o->ns == ns && o->domain == domain && o->proto == proto &&
+                o->lport == p && !o->closed) {
                 used = true;
                 break;
             }
@@ -546,12 +547,13 @@ mb_errno_t mb_inet_pcb_bind(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_t *
     mb_spin_lock(&g_pcb_lock);
     uint16_t port = addr->port;
     if (port == 0U && pcb->type != MB_SOCK_RAW) {
-        port = alloc_ephemeral_port_locked(pcb->domain, pcb->proto);
+        port = alloc_ephemeral_port_locked(pcb->ns, pcb->domain, pcb->proto);
     } else if (port != 0U && pcb->type != MB_SOCK_RAW) {
         for (size_t i = 0U; i < INET_MAX_PCBS; i++) {
             mb_inet_pcb_t *o = g_pcbs[i];
-            if (o == nullptr || o == pcb || o->closed || o->proto != pcb->proto ||
-                o->lport != port || !o->bound || o->domain != pcb->domain) {
+            if (o == nullptr || o == pcb || o->closed || o->ns != pcb->ns ||
+                o->proto != pcb->proto || o->lport != port || !o->bound ||
+                o->domain != pcb->domain) {
                 continue;
             }
             bool same_addr = (pcb->domain == MB_AF_INET)
@@ -589,7 +591,7 @@ mb_errno_t mb_inet_pcb_listen(mb_inet_pcb_t *MB_NONNULL pcb, int backlog)
     }
     mb_spin_lock(&g_pcb_lock);
     if (!pcb->bound) {
-        pcb->lport = alloc_ephemeral_port_locked(pcb->domain, pcb->proto);
+        pcb->lport = alloc_ephemeral_port_locked(pcb->ns, pcb->domain, pcb->proto);
         pcb->bound = true;
     }
     pcb->listening = true;
@@ -692,7 +694,7 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
     if (pcb->type == MB_SOCK_DGRAM || pcb->type == MB_SOCK_RAW) {
         mb_spin_lock(&g_pcb_lock);
         if (!pcb->bound && pcb->type == MB_SOCK_DGRAM) {
-            pcb->lport = alloc_ephemeral_port_locked(pcb->domain, pcb->proto);
+            pcb->lport = alloc_ephemeral_port_locked(pcb->ns, pcb->domain, pcb->proto);
             pcb->bound = true;
         }
         if (pcb->domain == MB_AF_INET) {
@@ -737,7 +739,7 @@ mb_errno_t mb_inet_pcb_connect(mb_inet_pcb_t *MB_NONNULL pcb, const mb_sockaddr_
         return MB_EALREADY;
     }
     if (!pcb->bound) {
-        pcb->lport = alloc_ephemeral_port_locked(pcb->domain, pcb->proto);
+        pcb->lport = alloc_ephemeral_port_locked(pcb->ns, pcb->domain, pcb->proto);
         pcb->bound = true;
     }
     if (pcb->domain == MB_AF_INET) {
@@ -1087,7 +1089,7 @@ mb_errno_t mb_inet_pcb_send(mb_inet_pcb_t *MB_NONNULL pcb, const void *MB_NULLAB
         return MB_EDESTADDRREQ;
     }
     if (!pcb->bound && pcb->type == MB_SOCK_DGRAM) {
-        pcb->lport = alloc_ephemeral_port_locked(pcb->domain, pcb->proto);
+        pcb->lport = alloc_ephemeral_port_locked(pcb->ns, pcb->domain, pcb->proto);
         pcb->bound = true;
     }
     laddr4 = pcb->laddr4;
@@ -2032,6 +2034,32 @@ void mb_net_transport_on_iface_down(mb_netstack_t *MB_NONNULL ns, uint32_t ifind
             mb_wait_wake_all(&p->tx_waiters);
             woke = true;
         }
+    }
+    mb_spin_unlock(&g_pcb_lock);
+    if (woke) {
+        mb_kq_notify_io();
+    }
+}
+
+void mb_net_transport_abort_netstack(mb_netstack_t *MB_NONNULL ns) MB_REQUIRES(!&g_pcb_lock) {
+    bool woke = false;
+    mb_spin_lock(&g_pcb_lock);
+    for (size_t i = 0U; i < INET_MAX_PCBS; i++) {
+        mb_inet_pcb_t *p = g_pcbs[i];
+        if (p == nullptr || p->ns != ns) {
+            continue;
+        }
+        p->so_error = MB_ENETDOWN.code;
+        p->connected = false;
+        p->connecting = false;
+        p->listening = false;
+        if (p->tcp != nullptr) {
+            p->tcp->state = MB_TCP_CLOSED;
+        }
+        mb_wait_wake_all(&p->conn_waiters);
+        mb_wait_wake_all(&p->rx_waiters);
+        mb_wait_wake_all(&p->tx_waiters);
+        woke = true;
     }
     mb_spin_unlock(&g_pcb_lock);
     if (woke) {

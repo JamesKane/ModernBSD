@@ -2,19 +2,24 @@
 /* Copyright (c) 2026, James R Kane */
 /*
  * Layer 3 Dynamic, Lease-Backed Sysctl Node Registry.
+ * Supports arbitrary OID prefixes (for subtrees such as security.jail.param.*
+ * and kern.features.*), custom FreeBSD format strings, and lease-guarded
+ * teardown for built-in services, drivers, and loadable .ko modules.
  * Zero raw-boundary lines.
  */
 
 #include <core/sysctl.h>
 #include <mb/sync.h>
 
-constexpr size_t MB_SYSCTL_MAX_NODES = 256U;
+constexpr size_t MB_SYSCTL_MAX_NODES = 384U;
 
 typedef struct {
     bool used;
     bool removing;
+    bool is_node;
     uint32_t id;
-    int32_t oid_leaf;
+    int32_t oid[MB_SYSCTL_OID_MAX];
+    uint32_t oid_len;
     uint32_t kind;
     uint32_t flags;
     uint32_t in_flight;
@@ -32,15 +37,22 @@ static mb_spinlock_t g_sysctl_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_POWER);
 static sysctl_dyn_node_t g_dyn_nodes[MB_SYSCTL_MAX_NODES] MB_GUARDED_BY(g_sysctl_lock);
 static uint32_t g_next_id MB_GUARDED_BY(g_sysctl_lock) = 1U;
 static int32_t g_next_leaf MB_GUARDED_BY(g_sysctl_lock) = MB_SYSCTL_DYN_OID_BASE;
+static int32_t g_next_sub_leaf MB_GUARDED_BY(g_sysctl_lock) = 1;
 
 static const char *MB_NONNULL sysctl_fmt_for_type(enum mb_sysctl_type type) {
     switch (type) {
+    case MB_SYSCTL_NODE:
+        return "N";
     case MB_SYSCTL_INT:
         return "I";
     case MB_SYSCTL_STRING:
         return "A";
+    case MB_SYSCTL_OPAQUE:
+        return "S";
     case MB_SYSCTL_UINT:
         return "IU";
+    case MB_SYSCTL_ULONG:
+        return "LU";
     case MB_SYSCTL_U64:
         return "QU";
     }
@@ -67,11 +79,17 @@ static int dyn_oid_cmp(const int32_t *MB_NONNULL a, uint32_t alen, const int32_t
     return 0;
 }
 
+static bool dyn_oid_eq(const int32_t *MB_NONNULL a, uint32_t alen, const int32_t *MB_NONNULL b,
+                       uint32_t blen) {
+    return (alen == blen) && (dyn_oid_cmp(a, alen, b, blen) == 0);
+}
+
 static void fill_info(const sysctl_dyn_node_t *MB_NONNULL n, mb_sysctl_info_t *MB_NONNULL out) {
     memset(out, 0, sizeof(*out));
-    out->oid[0] = MB_SYSCTL_DYN_ROOT;
-    out->oid[1] = n->oid_leaf;
-    out->oid_len = 2U;
+    for (uint32_t i = 0U; i < n->oid_len && i < MB_SYSCTL_OID_MAX; i++) {
+        out->oid[i] = n->oid[i];
+    }
+    out->oid_len = n->oid_len;
     out->kind = n->kind;
     memcpy(out->name, n->name, sizeof(out->name));
     memcpy(out->descr, n->descr, sizeof(out->descr));
@@ -87,12 +105,19 @@ mb_errno_t mb_sysctl_register(const mb_sysctl_desc_t *MB_NONNULL desc,
     if (nlen >= MB_SYSCTL_NAME_MAX) {
         return MB_ENAMETOOLONG;
     }
+    if (desc->fixed_oid_len > MB_SYSCTL_OID_MAX) {
+        return MB_EINVAL;
+    }
+    if (desc->type != MB_SYSCTL_NODE && desc->handler == nullptr) {
+        return MB_EINVAL;
+    }
+
     size_t dlen = strnlen(desc->descr, MB_SYSCTL_DESCR_MAX - 1U);
-    const char *fmt = sysctl_fmt_for_type(desc->type);
+    const char *fmt =
+        (desc->fmt != nullptr && desc->fmt[0] != '\0') ? desc->fmt : sysctl_fmt_for_type(desc->type);
     size_t flen = strnlen(fmt, MB_SYSCTL_FMT_MAX - 1U);
 
     mb_spin_lock(&g_sysctl_lock);
-    /* Reject duplicate active names. */
     size_t free_slot = MB_SYSCTL_MAX_NODES;
     for (size_t i = 0U; i < MB_SYSCTL_MAX_NODES; i++) {
         if (g_dyn_nodes[i].used) {
@@ -113,14 +138,29 @@ mb_errno_t mb_sysctl_register(const mb_sysctl_desc_t *MB_NONNULL desc,
     if (id == 0U) {
         id = g_next_id++;
     }
-    int32_t leaf = g_next_leaf++;
 
     sysctl_dyn_node_t *n = &g_dyn_nodes[free_slot];
     memset(n, 0, sizeof(*n));
     n->used = true;
     n->removing = false;
+    n->is_node = (desc->type == MB_SYSCTL_NODE);
     n->id = id;
-    n->oid_leaf = leaf;
+    if (desc->fixed_oid_len == 0U) {
+        n->oid[0] = MB_SYSCTL_DYN_ROOT;
+        n->oid[1] = g_next_leaf++;
+        n->oid_len = 2U;
+    } else if (n->is_node || desc->fixed_oid_len == MB_SYSCTL_OID_MAX) {
+        for (uint32_t i = 0U; i < desc->fixed_oid_len; i++) {
+            n->oid[i] = desc->fixed_oid[i];
+        }
+        n->oid_len = desc->fixed_oid_len;
+    } else {
+        for (uint32_t i = 0U; i < desc->fixed_oid_len; i++) {
+            n->oid[i] = desc->fixed_oid[i];
+        }
+        n->oid[desc->fixed_oid_len] = g_next_sub_leaf++;
+        n->oid_len = desc->fixed_oid_len + 1U;
+    }
     n->flags = desc->flags;
     n->kind = (uint32_t)desc->type | desc->flags;
     n->handler = desc->handler;
@@ -130,7 +170,8 @@ mb_errno_t mb_sysctl_register(const mb_sysctl_desc_t *MB_NONNULL desc,
     memcpy(n->name, desc->name, nlen + 1U);
     memcpy(n->descr, desc->descr, dlen);
     n->descr[dlen] = '\0';
-    memcpy(n->fmt, fmt, flen + 1U);
+    memcpy(n->fmt, fmt, flen);
+    n->fmt[flen] = '\0';
     mb_spin_unlock(&g_sysctl_lock);
 
     if (out_id != nullptr) {
@@ -205,14 +246,14 @@ bool mb_sysctl_find_by_name(const char *MB_NONNULL name, mb_sysctl_info_t *MB_NO
 
 bool mb_sysctl_find_by_oid(const int32_t *MB_NONNULL oid, uint32_t oid_len,
                            mb_sysctl_info_t *MB_NONNULL out) MB_REQUIRES(!&g_sysctl_lock) {
-    if (oid_len != 2U || oid[0] != MB_SYSCTL_DYN_ROOT || oid[1] < MB_SYSCTL_DYN_OID_BASE) {
+    if (oid_len == 0U || oid_len > MB_SYSCTL_OID_MAX) {
         return false;
     }
     bool found = false;
     mb_spin_lock(&g_sysctl_lock);
     for (size_t i = 0U; i < MB_SYSCTL_MAX_NODES; i++) {
         if (g_dyn_nodes[i].used && !g_dyn_nodes[i].removing &&
-            g_dyn_nodes[i].oid_leaf == oid[1]) {
+            dyn_oid_eq(g_dyn_nodes[i].oid, g_dyn_nodes[i].oid_len, oid, oid_len)) {
             fill_info(&g_dyn_nodes[i], out);
             found = true;
             break;
@@ -225,26 +266,29 @@ bool mb_sysctl_find_by_oid(const int32_t *MB_NONNULL oid, uint32_t oid_len,
 bool mb_sysctl_find_next(const int32_t *MB_NULLABLE cur, uint32_t cur_len, bool noskip,
                          mb_sysctl_info_t *MB_NONNULL out) MB_REQUIRES(!&g_sysctl_lock) {
     bool found = false;
-    int32_t best_oid[2] = { 0, 0 };
+    int32_t best_oid[MB_SYSCTL_OID_MAX] = {};
+    uint32_t best_len = 0U;
     size_t best_idx = MB_SYSCTL_MAX_NODES;
 
     mb_spin_lock(&g_sysctl_lock);
     for (size_t i = 0U; i < MB_SYSCTL_MAX_NODES; i++) {
         const sysctl_dyn_node_t *n = &g_dyn_nodes[i];
-        if (!n->used || n->removing) {
+        if (!n->used || n->removing || n->is_node) {
             continue;
         }
         if (!noskip && (n->flags & MB_SYSCTL_SKIP) != 0U) {
             continue;
         }
-        int32_t noid[2] = { MB_SYSCTL_DYN_ROOT, n->oid_leaf };
-        if (cur != nullptr && cur_len > 0U && dyn_oid_cmp(noid, 2U, cur, cur_len) <= 0) {
+        if (cur != nullptr && cur_len > 0U &&
+            dyn_oid_cmp(n->oid, n->oid_len, cur, cur_len) <= 0) {
             continue;
         }
-        if (!found || dyn_oid_cmp(noid, 2U, best_oid, 2U) < 0) {
+        if (!found || dyn_oid_cmp(n->oid, n->oid_len, best_oid, best_len) < 0) {
             found = true;
-            best_oid[0] = noid[0];
-            best_oid[1] = noid[1];
+            for (uint32_t k = 0U; k < n->oid_len; k++) {
+                best_oid[k] = n->oid[k];
+            }
+            best_len = n->oid_len;
             best_idx = i;
         }
     }
@@ -258,7 +302,7 @@ bool mb_sysctl_find_next(const int32_t *MB_NULLABLE cur, uint32_t cur_len, bool 
 mb_errno_t mb_sysctl_invoke_oid(const int32_t *MB_NONNULL oid, uint32_t oid_len,
                                 mb_sysctl_req_t *MB_NONNULL req, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(!&g_sysctl_lock) MB_REQUIRES(ctx) {
-    if (oid_len != 2U || oid[0] != MB_SYSCTL_DYN_ROOT || oid[1] < MB_SYSCTL_DYN_OID_BASE) {
+    if (oid_len == 0U || oid_len > MB_SYSCTL_OID_MAX) {
         return MB_ENOENT;
     }
 
@@ -271,8 +315,8 @@ mb_errno_t mb_sysctl_invoke_oid(const int32_t *MB_NONNULL oid, uint32_t oid_len,
 
     mb_spin_lock(&g_sysctl_lock);
     for (size_t i = 0U; i < MB_SYSCTL_MAX_NODES; i++) {
-        if (g_dyn_nodes[i].used && !g_dyn_nodes[i].removing &&
-            g_dyn_nodes[i].oid_leaf == oid[1]) {
+        if (g_dyn_nodes[i].used && !g_dyn_nodes[i].removing && !g_dyn_nodes[i].is_node &&
+            dyn_oid_eq(g_dyn_nodes[i].oid, g_dyn_nodes[i].oid_len, oid, oid_len)) {
             g_dyn_nodes[i].in_flight++;
             handler = g_dyn_nodes[i].handler;
             opaque = g_dyn_nodes[i].opaque;

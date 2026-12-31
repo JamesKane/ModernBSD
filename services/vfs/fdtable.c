@@ -22,9 +22,14 @@
 
 static mb_zone_t *MB_NULLABLE g_file_zone = nullptr;
 static void (*MB_NULLABLE g_procdesc_close_cb)(int32_t child_pid) = nullptr;
+static void (*MB_NULLABLE g_jail_close_cb)(uint32_t jid, bool owning) = nullptr;
 
 void mb_vfs_set_procdesc_close_cb(void (*MB_NULLABLE cb)(int32_t child_pid)) {
     g_procdesc_close_cb = cb;
+}
+
+void mb_vfs_set_jail_close_cb(void (*MB_NULLABLE cb)(uint32_t jid, bool owning)) {
+    g_jail_close_cb = cb;
 }
 
 static mb_file_t *MB_NULLABLE file_alloc_common(enum mb_file_kind kind, uint32_t open_flags) {
@@ -251,6 +256,16 @@ mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
     return f;
 }
 
+mb_file_t *MB_NULLABLE mb_file_alloc_jail(uint32_t jid, bool owning) {
+    mb_file_t *f = file_alloc_common(MB_FILE_JAIL, MB_O_RDONLY);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    f->jail_desc_jid = jid;
+    f->jail_desc_owning = owning;
+    return f;
+}
+
 void mb_file_retain(mb_file_t *MB_NONNULL f) {
     mb_ref_acquire(&f->refs);
 }
@@ -342,6 +357,11 @@ void mb_file_release(mb_file_t *MB_NONNULL f) {
     case MB_FILE_PROCDESC:
         if (!f->procdesc_daemon && f->procdesc_pid > 1 && g_procdesc_close_cb != nullptr) {
             g_procdesc_close_cb(f->procdesc_pid);
+        }
+        break;
+    case MB_FILE_JAIL:
+        if (f->jail_desc_jid != 0U && g_jail_close_cb != nullptr) {
+            g_jail_close_cb(f->jail_desc_jid, f->jail_desc_owning);
         }
         break;
     case MB_FILE_TTY:
@@ -532,7 +552,8 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
                          uint64_t *MB_NONNULL out_pos) {
     if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY || f->kind == MB_FILE_PTY_MASTER ||
         f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY ||
-        f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM ||
+        f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_JAIL || f->kind == MB_FILE_BPF ||
+        f->kind == MB_FILE_DRM ||
         f->kind == MB_FILE_SYNC_FILE || f->kind == MB_FILE_MEDIA || f->kind == MB_FILE_NPU ||
         f->kind == MB_FILE_EVDEV || f->kind == MB_FILE_DSP || f->kind == MB_FILE_MIXER) {
         return MB_ESPIPE;
@@ -626,7 +647,8 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
         return MB_OK;
     }
     if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC ||
-        f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM || f->kind == MB_FILE_MEDIA ||
+        f->kind == MB_FILE_JAIL || f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM ||
+        f->kind == MB_FILE_MEDIA ||
         f->kind == MB_FILE_NPU || f->kind == MB_FILE_EVDEV || f->kind == MB_FILE_DSP ||
         f->kind == MB_FILE_MIXER) {
         out->vtype = MB_VCHR;
@@ -674,6 +696,8 @@ uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events) {
         return (f->kqueue != nullptr) ? mb_kq_poll(f->kqueue, nullptr, events) : 0U;
     case MB_FILE_PROCDESC:
         return f->procdesc_exited ? MB_POLLHUP : 0U;
+    case MB_FILE_JAIL:
+        return 0U;
     case MB_FILE_SHM:
     case MB_FILE_DMABUF:
     case MB_FILE_DRM:

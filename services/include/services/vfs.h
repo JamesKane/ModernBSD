@@ -151,6 +151,7 @@ typedef struct mb_buffer mb_buffer_t;
 typedef struct mb_fence mb_fence_t;
 typedef struct mb_evdev_client mb_evdev_client_t;
 typedef struct mb_dsp_client mb_dsp_client_t;
+typedef struct mb_netstack mb_netstack_t;
 
 typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
@@ -283,6 +284,7 @@ enum mb_file_kind : uint8_t {
     MB_FILE_EVDEV = 15,
     MB_FILE_DSP = 16,
     MB_FILE_MIXER = 17,
+    MB_FILE_JAIL = 18,
 };
 
 typedef struct mb_file {
@@ -311,6 +313,8 @@ typedef struct mb_file {
     int32_t procdesc_pid;
     bool procdesc_daemon;
     bool procdesc_exited;
+    uint32_t jail_desc_jid;
+    bool jail_desc_owning;
 } mb_file_t;
 
 constexpr size_t MB_MAX_FDS = 256U;
@@ -463,6 +467,7 @@ mb_file_t *MB_NULLABLE mb_file_alloc_mixer(uint32_t unit, mb_vnode_t *MB_NULLABL
                                            uint32_t open_flags);
 mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
                                               uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_jail(uint32_t jid, bool owning);
 void mb_file_retain(mb_file_t *MB_NONNULL f);
 void mb_file_release(mb_file_t *MB_NONNULL f);
 
@@ -518,11 +523,14 @@ bool mb_fd_snapshot(mb_fdtable_t *MB_NONNULL fdt, int fd, mb_file_t *MB_NULLABLE
 /* Advisory file locking (flock). */
 [[nodiscard]] mb_errno_t mb_vnode_flock(mb_vnode_t *MB_NONNULL vp, int32_t owner_pid, int op);
 
-/* Callbacks set by services/proc for SIGPIPE, pending signals, ctty, procdesc close. */
+/* Callbacks set by services/proc & services/jail for SIGPIPE, signals, ctty, root, jail, netstack. */
 void mb_vfs_set_sigpipe_cb(void (*MB_NULLABLE cb)(void));
 void mb_vfs_set_pending_sig_cb(bool (*MB_NULLABLE cb)(void));
 void mb_vfs_set_ctty_cb(mb_tty_t *MB_NULLABLE (*MB_NULLABLE cb)(void));
 void mb_vfs_set_procdesc_close_cb(void (*MB_NULLABLE cb)(int32_t child_pid));
+void mb_vfs_set_proc_root_cb(mb_vnode_t *MB_NULLABLE (*MB_NULLABLE cb)(void));
+void mb_vfs_set_jail_close_cb(void (*MB_NULLABLE cb)(uint32_t jid, bool owning));
+void mb_vfs_set_proc_netstack_cb(mb_netstack_t *MB_NULLABLE (*MB_NULLABLE cb)(void));
 bool mb_vfs_has_pending_signal(void);
 
 /* ---------------- Filesystems & Pipes ---------------- */

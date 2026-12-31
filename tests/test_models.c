@@ -3895,6 +3895,156 @@ static bool run_m38_i915_rc6_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 39: Track C1 jail_attach vs concurrent jail_remove (DYING re-check)
+ * ========================================================================= */
+
+static bool g_m39_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_state; /* 1=ALIVE, 2=DYING */
+    uint32_t w_attached_while_dying;
+} m39_jail_attach_t;
+
+static void m39_init(chk_engine_t *eng, void *raw) {
+    m39_jail_attach_t *c = (m39_jail_attach_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_state = chk_word_alloc(eng, 1ULL);
+    c->w_attached_while_dying = chk_word_alloc(eng, 0ULL);
+}
+
+static void m39_attach_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m39_jail_attach_t *c = (m39_jail_attach_t *)raw;
+    uint64_t pre_st = chk_word_load(eng, c->w_state, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_lock);
+    bool ok = g_m39_bug ? (pre_st == 1ULL)
+                        : (chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST) == 1ULL);
+    if (ok && chk_word_load(eng, c->w_state, CHK_MO_SEQ_CST) == 2ULL) {
+        chk_word_store(eng, c->w_attached_while_dying, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m39_remove_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m39_jail_attach_t *c = (m39_jail_attach_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_state, 2ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m39_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m39_jail_attach_t *c = (m39_jail_attach_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_attached_while_dying) == 0ULL,
+               "process attached to a DYING jail");
+}
+
+static bool run_m39_jail_attach_dying_model(bool bug) {
+    g_m39_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "jail-attach", .fn = m39_attach_actor, .cpu = 0U, .is_irq = false },
+        { .name = "jail-remove", .fn = m39_remove_actor, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "jail-attach-vs-remove-dying",
+        .state_size = sizeof(m39_jail_attach_t),
+        .init_fn = m39_init,
+        .invariant_fn = m39_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 40: Track C1 SIOCSIFVNET interface move vs VNET teardown/return
+ * ========================================================================= */
+
+static bool g_m40_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_vnet_dying;
+    uint32_t w_if_in_vnet;
+    uint32_t w_vnet_destroyed;
+} m40_vnet_move_t;
+
+static void m40_init(chk_engine_t *eng, void *raw) {
+    m40_vnet_move_t *c = (m40_vnet_move_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_vnet_dying = chk_word_alloc(eng, 0ULL);
+    c->w_if_in_vnet = chk_word_alloc(eng, 0ULL);
+    c->w_vnet_destroyed = chk_word_alloc(eng, 0ULL);
+}
+
+static void m40_ifmove_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m40_vnet_move_t *c = (m40_vnet_move_t *)raw;
+    uint64_t pre_dying = chk_word_load(eng, c->w_vnet_dying, CHK_MO_ACQUIRE);
+    chk_yield(eng);
+    m21_lock(eng, c->w_lock);
+    bool allow = g_m40_bug ? (pre_dying == 0ULL)
+                           : (chk_word_load(eng, c->w_vnet_dying, CHK_MO_SEQ_CST) == 0ULL);
+    if (allow) {
+        chk_word_store(eng, c->w_if_in_vnet, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m40_destroy_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m40_vnet_move_t *c = (m40_vnet_move_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_vnet_dying, 1ULL, CHK_MO_SEQ_CST);
+    /* Return any interfaces currently inside this VNET back to home_ns. */
+    if (chk_word_load(eng, c->w_if_in_vnet, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_if_in_vnet, 0ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+    chk_word_store(eng, c->w_vnet_destroyed, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m40_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m40_vnet_move_t *c = (m40_vnet_move_t *)raw;
+    if (at_end || chk_word_peek(eng, c->w_vnet_destroyed) != 0ULL) {
+        CHK_ASSERT(eng,
+                   chk_word_peek(eng, c->w_vnet_destroyed) == 0ULL ||
+                       chk_word_peek(eng, c->w_if_in_vnet) == 0ULL,
+                   "interface orphaned in destroyed VNET");
+    }
+}
+
+static bool run_m40_vnet_ifmove_destroy_model(bool bug) {
+    g_m40_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "vnet-ifmove", .fn = m40_ifmove_actor, .cpu = 0U, .is_irq = false },
+        { .name = "vnet-destroy", .fn = m40_destroy_actor, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "jail-vnet-ifmove-vs-destroy",
+        .state_size = sizeof(m40_vnet_move_t),
+        .init_fn = m40_init,
+        .invariant_fn = m40_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -4052,6 +4202,14 @@ int main(void) {
     must(run_m38_i915_rc6_model(false), "clean i915 manual RC6 idle re-check must pass");
     must(!run_m38_i915_rc6_model(true), "planted bug: entering RC6 while engine active must be caught");
 
-    printf("test_models: 38 kernel models passed, 42/42 planted bugs caught by check/\n");
+    /* 39. Track C1 jail_attach vs concurrent jail_remove DYING transition */
+    must(run_m39_jail_attach_dying_model(false), "clean jail attach vs remove must pass");
+    must(!run_m39_jail_attach_dying_model(true), "planted bug: attaching to DYING jail must be caught");
+
+    /* 40. Track C1 SIOCSIFVNET interface move vs VNET teardown/return */
+    must(run_m40_vnet_ifmove_destroy_model(false), "clean VNET ifmove vs destroy must pass");
+    must(!run_m40_vnet_ifmove_destroy_model(true), "planted bug: orphaned interface in destroyed VNET must be caught");
+
+    printf("test_models: 40 kernel models passed, 44/44 planted bugs caught by check/\n");
     return 0;
 }

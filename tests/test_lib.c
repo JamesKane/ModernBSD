@@ -12,6 +12,7 @@
 #include <lib/panthor.h>
 #include <lib/radeon.h>
 #include <lib/i915.h>
+#include <lib/jail.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
@@ -2349,6 +2350,106 @@ static void test_i915(void) {
     free(sim);
 }
 
+static void test_jail(void) {
+    /* 1. Component name validation (FreeBSD rules: no dots, numeric must equal jid) */
+    check(mb_jail_validate_component_name("web", 1U), "valid jail name");
+    check(mb_jail_validate_component_name("j1", 1U), "alphanumeric jail name");
+    check(!mb_jail_validate_component_name("", 1U), "empty name rejected");
+    check(!mb_jail_validate_component_name("a.b", 1U), "dotted component rejected");
+    check(mb_jail_validate_component_name("42", 42U), "numeric name matching jid allowed");
+    check(!mb_jail_validate_component_name("42", 7U), "numeric name mismatching jid rejected");
+
+    /* 2. Hierarchical fullname formatting */
+    char full[32] = {};
+    check(mb_is_ok(mb_jail_format_fullname("0", "web", full, sizeof(full))) &&
+              strcmp(full, "web") == 0,
+          "prison0 child fullname");
+    check(mb_is_ok(mb_jail_format_fullname("web", "db", full, sizeof(full))) &&
+              strcmp(full, "web.db") == 0,
+          "nested child fullname");
+    char tiny[4] = {};
+    check(mb_jail_format_fullname("web", "db", tiny, sizeof(tiny)).code == MB_ENAMETOOLONG.code,
+          "fullname overflow returns ENAMETOOLONG");
+
+    /* 3. Allow flag & jailsys parsing */
+    uint64_t bit = 0ULL;
+    bool neg = false;
+    check(mb_jail_parse_allow_name("allow.raw_sockets", &bit, &neg) &&
+              bit == MB_JAIL_ALLOW_RAW_SOCKETS && !neg,
+          "parse allow.raw_sockets");
+    check(mb_jail_parse_allow_name("allow.noraw_sockets", &bit, &neg) &&
+              bit == MB_JAIL_ALLOW_RAW_SOCKETS && neg,
+          "parse allow.noraw_sockets");
+    check(mb_jail_parse_allow_name("allow.noset_hostname", &bit, &neg) &&
+              bit == MB_JAIL_ALLOW_SET_HOSTNAME && neg,
+          "parse allow.noset_hostname");
+    check(!mb_jail_parse_allow_name("allow.nonexistent_flag", &bit, &neg),
+          "unknown allow flag rejected");
+
+    enum mb_jail_sys mode = MB_JAIL_SYS_DISABLE;
+    check(mb_jail_parse_sys_mode(0, &mode) && mode == MB_JAIL_SYS_DISABLE, "jailsys disable");
+    check(mb_jail_parse_sys_mode(1, &mode) && mode == MB_JAIL_SYS_NEW, "jailsys new");
+    check(mb_jail_parse_sys_mode(2, &mode) && mode == MB_JAIL_SYS_INHERIT, "jailsys inherit");
+    check(!mb_jail_parse_sys_mode(99, &mode), "invalid jailsys rejected");
+
+    /* 4. Non-VNET IPv4 containment */
+    uint32_t ip4s[2] = { 0x0a00000aU /* 10.0.0.10 */, 0x0b00000aU /* 10.0.0.11 */ };
+    uint32_t eff4 = 0U;
+    check(mb_jail_ip4_check(MB_JAIL_SYS_DISABLE, ip4s, 2U, ip4s[0], true, &eff4).code ==
+              MB_EPROTONOSUPPORT.code,
+          "ip4=disable rejects bind");
+    check(mb_is_ok(mb_jail_ip4_check(MB_JAIL_SYS_NEW, ip4s, 2U, 0U, true, &eff4)) &&
+              eff4 == ip4s[0],
+          "ip4 INADDR_ANY rewritten to primary jail IP");
+    check(mb_is_ok(mb_jail_ip4_check(MB_JAIL_SYS_NEW, ip4s, 2U, 0x0100007fU, true, &eff4)) &&
+              eff4 == ip4s[0],
+          "ip4 loopback rewritten to primary jail IP");
+    check(mb_is_ok(mb_jail_ip4_check(MB_JAIL_SYS_NEW, ip4s, 2U, ip4s[1], true, &eff4)) &&
+              eff4 == ip4s[1],
+          "ip4 secondary jail IP allowed");
+    check(mb_jail_ip4_check(MB_JAIL_SYS_NEW, ip4s, 2U, 0x01010101U, true, &eff4).code ==
+              MB_EADDRNOTAVAIL.code,
+          "ip4 foreign IP bind rejected with EADDRNOTAVAIL");
+    check(mb_is_ok(mb_jail_ip4_check(MB_JAIL_SYS_NEW, ip4s, 2U, 0x01010101U, false, &eff4)),
+          "ip4 foreign IP connect destination allowed");
+
+    /* 5. Non-VNET IPv6 containment */
+    uint8_t ip6s[1][16] = { { 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10 } };
+    uint8_t zero6[16] = {};
+    uint8_t lo6[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    uint8_t bad6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 };
+    uint8_t eff6[16] = {};
+    check(mb_is_ok(mb_jail_ip6_check(MB_JAIL_SYS_NEW, ip6s, 1U, zero6, true, eff6)) &&
+              memcmp(eff6, ip6s[0], 16U) == 0,
+          "ip6 :: rewritten to primary jail IP6");
+    check(mb_is_ok(mb_jail_ip6_check(MB_JAIL_SYS_NEW, ip6s, 1U, lo6, true, eff6)) &&
+              memcmp(eff6, ip6s[0], 16U) == 0,
+          "ip6 ::1 rewritten to primary jail IP6");
+    check(mb_jail_ip6_check(MB_JAIL_SYS_NEW, ip6s, 1U, bad6, true, eff6).code ==
+              MB_EADDRNOTAVAIL.code,
+          "ip6 foreign bind rejected");
+
+    /* 6. Privilege gating & children.max */
+    check(!mb_jail_priv_allowed(10U /* MB_PRIV_NET_ADMIN */, MB_JAIL_ALLOW_DEFAULT, false),
+          "non-VNET jail denies NET_ADMIN");
+    check(mb_jail_priv_allowed(10U /* MB_PRIV_NET_ADMIN */, MB_JAIL_ALLOW_DEFAULT, true),
+          "VNET jail grants NET_ADMIN");
+    check(mb_jail_priv_allowed(11U /* MB_PRIV_SYSCTL_WRITE */, MB_JAIL_ALLOW_DEFAULT, false),
+          "default jail allows hostname write");
+    check(!mb_jail_priv_allowed(11U /* MB_PRIV_SYSCTL_WRITE */, 0ULL, false),
+          "noset_hostname denies hostname write");
+    check(!mb_jail_priv_allowed(6U /* MB_PRIV_VFS_MOUNT */, MB_JAIL_ALLOW_DEFAULT, true),
+          "default jail denies VFS_MOUNT");
+    check(mb_jail_priv_allowed(6U /* MB_PRIV_VFS_MOUNT */,
+                               MB_JAIL_ALLOW_DEFAULT | MB_JAIL_ALLOW_MOUNT, false),
+          "allow.mount grants VFS_MOUNT");
+    check(!mb_jail_priv_allowed(13U /* MB_PRIV_KLD_LOAD */, UINT64_MAX, true),
+          "jail always denies kernel module load");
+    check(mb_jail_can_create_child(0U, 2U) && mb_jail_can_create_child(1U, 2U) &&
+              !mb_jail_can_create_child(2U, 2U) && !mb_jail_can_create_child(0U, 0U),
+          "children.max enforcement");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -2371,6 +2472,7 @@ int main(void) {
     test_panthor();
     test_radeon();
     test_i915();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915 passed\n");
+    test_jail();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail passed\n");
     return 0;
 }

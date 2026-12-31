@@ -8,6 +8,7 @@
 
 #include <core/mem.h>
 #include <mb/mem.h>
+#include <services/jail.h>
 #include <services/proc.h>
 
 mb_cred_t *MB_NULLABLE mb_cred_create_root(void) {
@@ -59,7 +60,7 @@ mb_errno_t mb_authorize(enum mb_priv_action action, const mb_cred_t *MB_NONNULL 
 
     bool allowed = false;
     if (cred->euid == 0U) {
-        allowed = true;
+        allowed = (cred->jail_id == 0U) || mb_jail_check_priv(cred->jail_id, action);
     } else if (action == MB_PRIV_PROC_SIGNAL || action == MB_PRIV_PROC_DEBUG) {
         allowed = (cred->uid == target_uid || cred->euid == target_uid);
     }

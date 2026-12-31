@@ -19,6 +19,20 @@ static mb_zone_t *MB_NULLABLE g_vnode_zone = nullptr;
 static mb_mount_t *MB_NULLABLE g_root_mount = nullptr;
 static void (*MB_NULLABLE g_sigpipe_cb)(void) = nullptr;
 static bool (*MB_NULLABLE g_pending_sig_cb)(void) = nullptr;
+static mb_vnode_t *MB_NULLABLE (*MB_NULLABLE g_proc_root_cb)(void) = nullptr;
+static mb_netstack_t *MB_NULLABLE (*MB_NULLABLE g_proc_netstack_cb)(void) = nullptr;
+
+void mb_vfs_set_proc_root_cb(mb_vnode_t *MB_NULLABLE (*MB_NULLABLE cb)(void)) {
+    g_proc_root_cb = cb;
+}
+
+void mb_vfs_set_proc_netstack_cb(mb_netstack_t *MB_NULLABLE (*MB_NULLABLE cb)(void)) {
+    g_proc_netstack_cb = cb;
+}
+
+static bool vnode_same(const mb_vnode_t *MB_NONNULL a, const mb_vnode_t *MB_NONNULL b) {
+    return a == b || (a->mount == b->mount && a->ino == b->ino);
+}
 
 typedef struct {
     mb_mount_t *MB_NULLABLE parent_mnt;
@@ -551,7 +565,8 @@ static mb_vnode_t *MB_NONNULL cross_mounts_down(mb_vnode_t *MB_NONNULL vp) {
     return vp;
 }
 
-static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
+static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir,
+                                  mb_vnode_t *MB_NULLABLE proc_root, const char *MB_NONNULL path,
                                   bool follow_last, bool cap_confined, uint32_t sym_depth,
                                   mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp) {
     if (path[0] == '\0') {
@@ -573,13 +588,21 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
     const char *p = path;
     int32_t cap_depth = 0;
     if (p[0] == '/') {
-        cur = mb_vfs_root();
+        if (proc_root != nullptr) {
+            mb_vnode_retain(proc_root);
+            cur = proc_root;
+        } else {
+            cur = mb_vfs_root();
+        }
         while (*p == '/') {
             p++;
         }
     } else if (start_dir != nullptr) {
         mb_vnode_retain(start_dir);
         cur = start_dir;
+    } else if (proc_root != nullptr) {
+        mb_vnode_retain(proc_root);
+        cur = proc_root;
     } else {
         cur = mb_vfs_root();
     }
@@ -621,9 +644,19 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
             if (cap_confined) {
                 cap_depth--;
             }
+            /* Clamp '..' at process chroot / jail root so jailed processes cannot escape. */
+            if (proc_root != nullptr && vnode_same(cur, proc_root)) {
+                continue;
+            }
             /* Cross mount point upward if at a mount root. */
             if (cur == cur->mount->root && cur->mount->covered != nullptr) {
                 mb_vnode_t *cov = cur->mount->covered;
+                if (proc_root != nullptr && vnode_same(cov, proc_root)) {
+                    mb_vnode_retain(cov);
+                    mb_vnode_release(cur);
+                    cur = cov;
+                    continue;
+                }
                 mb_vnode_retain(cov);
                 mb_vnode_release(cur);
                 cur = cov;
@@ -675,7 +708,8 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
             }
             target[tlen] = '\0';
             mb_vnode_t *resolved = nullptr;
-            err = lookup_internal(cur, target, true, cap_confined, sym_depth + 1U, &resolved);
+            err = lookup_internal(cur, proc_root, target, true, cap_confined, sym_depth + 1U,
+                                  &resolved);
             mb_vnode_release(cur);
             if (mb_is_err(err) || resolved == nullptr) {
                 return mb_is_err(err) ? err : MB_ENOENT;
@@ -705,13 +739,24 @@ static mb_errno_t lookup_internal(mb_vnode_t *MB_NULLABLE start_dir, const char 
 
 mb_errno_t mb_vfs_lookup_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
                             bool follow_last, mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp) {
-    return lookup_internal(start_dir, path, follow_last, false, 0U, out_vp);
+    mb_vnode_t *proc_root = (g_proc_root_cb != nullptr) ? g_proc_root_cb() : nullptr;
+    mb_errno_t err = lookup_internal(start_dir, proc_root, path, follow_last, false, 0U, out_vp);
+    if (proc_root != nullptr) {
+        mb_vnode_release(proc_root);
+    }
+    return err;
 }
 
 mb_errno_t mb_vfs_lookup_at_cap(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
                                 bool follow_last, bool cap_confined,
                                 mb_vnode_t *MB_NULLABLE *MB_NONNULL out_vp) {
-    return lookup_internal(start_dir, path, follow_last, cap_confined, 0U, out_vp);
+    mb_vnode_t *proc_root = (g_proc_root_cb != nullptr) ? g_proc_root_cb() : nullptr;
+    mb_errno_t err =
+        lookup_internal(start_dir, proc_root, path, follow_last, cap_confined, 0U, out_vp);
+    if (proc_root != nullptr) {
+        mb_vnode_release(proc_root);
+    }
+    return err;
 }
 
 mb_errno_t mb_vfs_lookup_parent_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONNULL path,
@@ -830,8 +875,13 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
 
     mb_file_t *f = nullptr;
     if (vp->vtype == MB_VCHR && vp->ops->is_bpf != nullptr && vp->ops->is_bpf(vp)) {
+        mb_netstack_t *bns = (g_proc_netstack_cb != nullptr) ? g_proc_netstack_cb() : nullptr;
+        mb_netstack_t *eff_ns = (bns != nullptr) ? bns : mb_netstack_default();
         mb_bpf_desc_t *bpf = nullptr;
-        mb_errno_t berr = mb_bpf_open(mb_netstack_default(), &bpf);
+        mb_errno_t berr = mb_bpf_open(eff_ns, &bpf);
+        if (bns != nullptr) {
+            mb_netstack_release(bns);
+        }
         if (mb_is_err(berr) || bpf == nullptr) {
             mb_vnode_release(vp);
             return mb_is_err(berr) ? berr : MB_ENOMEM;
@@ -920,10 +970,14 @@ mb_errno_t mb_vfs_realpath(mb_vnode_t *MB_NONNULL vp, char *MB_NONNULL buf, size
     if (cap < 2U) {
         return MB_ERANGE;
     }
+    mb_vnode_t *proc_root = (g_proc_root_cb != nullptr) ? g_proc_root_cb() : nullptr;
     const char *parts[32];
     size_t n = 0U;
     mb_vnode_t *cur = vp;
     while (cur != nullptr && n < 32U) {
+        if (proc_root != nullptr && vnode_same(cur, proc_root)) {
+            break;
+        }
         if (cur == cur->mount->root && cur->mount->covered != nullptr) {
             cur = cur->mount->covered;
             continue;
@@ -933,6 +987,9 @@ mb_errno_t mb_vfs_realpath(mb_vnode_t *MB_NONNULL vp, char *MB_NONNULL buf, size
         }
         parts[n++] = cur->name;
         cur = cur->parent;
+    }
+    if (proc_root != nullptr) {
+        mb_vnode_release(proc_root);
     }
     if (n == 0U) {
         buf[0] = '/';

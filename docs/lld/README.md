@@ -55,3 +55,4 @@ Each LLD lives here as `docs/lld/<name>.md` and covers:
 | H1–H2 | [`input`](input.md) | Accepted & implemented (2026-12-30) |
 | H3 | [`sound`](sound.md) | Accepted & implemented (2026-12-30) |
 | K1 | [`module-linking`](module-linking.md) | Accepted & implemented (2026-12-30) |
+| C1 | [`jails`](jails.md) | Accepted & implemented (2026-12-30) |

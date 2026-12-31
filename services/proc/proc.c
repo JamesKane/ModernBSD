@@ -13,6 +13,7 @@
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <services/event.h>
+#include <services/jail.h>
 #include <services/proc.h>
 
 static mb_spinlock_t g_proctree_lock = MB_SPINLOCK_INIT_RANK(MB_RANK_PROCTREE);
@@ -58,6 +59,20 @@ static void procdesc_close_cb(int32_t child_pid) {
     }
 }
 
+static mb_vnode_t *MB_NULLABLE current_root_cb(void) {
+    mb_proc_t *p = mb_current_proc();
+    if (p == nullptr) {
+        return nullptr;
+    }
+    mb_spin_lock(&p->lock);
+    mb_vnode_t *rd = p->root_dir;
+    if (rd != nullptr) {
+        mb_vnode_retain(rd);
+    }
+    mb_spin_unlock(&p->lock);
+    return rd;
+}
+
 void mb_proc_init(void) MB_REQUIRES(!&g_proctree_lock) {
     if (g_proc_inited) {
         return;
@@ -72,6 +87,7 @@ void mb_proc_init(void) MB_REQUIRES(!&g_proctree_lock) {
     mb_vfs_set_pending_sig_cb(has_pending_sig_cb);
     mb_vfs_set_ctty_cb(current_ctty_cb);
     mb_vfs_set_procdesc_close_cb(procdesc_close_cb);
+    mb_vfs_set_proc_root_cb(current_root_cb);
     mb_tty_set_sig_cb(mb_proc_kill_pgrp);
     g_proc_inited = true;
 }
@@ -212,13 +228,15 @@ static mb_proc_t *MB_NULLABLE proc_alloc_base(mb_cred_t *MB_NONNULL cred, mb_vno
 
 /* ---------------- Credential-Filtered Visibility Iterators ---------------- */
 
-static bool proc_visible_to(const mb_cred_t *MB_NONNULL viewer, const mb_proc_t *MB_NONNULL target) {
-    (void)target;
-    /* Prison0 (jail_id == 0) sees all host processes; jailed viewers only see same jail. */
+static bool proc_visible_to(const mb_cred_t *MB_NONNULL viewer, mb_proc_t *MB_NONNULL target) {
+    /* Prison0 (jail_id == 0) sees all host processes; jailed viewers only see own/child jails. */
     if (viewer->jail_id == 0U) {
         return true;
     }
-    return true;
+    mb_spin_lock(&target->lock);
+    uint32_t tjid = target->cred->jail_id;
+    mb_spin_unlock(&target->lock);
+    return mb_jail_is_descendant(viewer->jail_id, tjid);
 }
 
 void mb_proc_for_each_visible(const mb_cred_t *MB_NONNULL viewer, mb_proc_iter_fn MB_NONNULL cb,
@@ -473,6 +491,10 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
     if (cwd != nullptr) {
         mb_vnode_retain(cwd);
     }
+    mb_vnode_t *rdir = parent->root_dir;
+    if (rdir != nullptr) {
+        mb_vnode_retain(rdir);
+    }
     uint32_t umask = parent->umask;
     mb_tty_t *ctty = parent->ctty;
     mb_rlimit_t rlims[MB_RLIM_NLIMITS];
@@ -482,6 +504,9 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
     if (child_cred == nullptr) {
         if (cwd != nullptr) {
             mb_vnode_release(cwd);
+        }
+        if (rdir != nullptr) {
+            mb_vnode_release(rdir);
         }
         mb_fdtable_release(child_fds);
         mb_vmspace_release(child_vs);
@@ -493,6 +518,9 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
         mb_vnode_release(cwd);
     }
     if (child == nullptr) {
+        if (rdir != nullptr) {
+            mb_vnode_release(rdir);
+        }
         mb_cred_release(child_cred);
         mb_fdtable_release(child_fds);
         mb_vmspace_release(child_vs);
@@ -505,12 +533,16 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
     mb_spin_unlock(&parent->lock);
 
     mb_spin_lock(&child->lock);
+    child->root_dir = rdir;
     child->umask = umask;
     mb_sigset_empty(&child->sigs.pending);
     child->ctty = ctty;
     memcpy(child->rlimits, rlims, sizeof(rlims));
     child->state = MB_PROC_ALIVE;
     mb_spin_unlock(&child->lock);
+
+    uint32_t child_jid = child_cred->jail_id;
+    mb_jail_on_proc_fork(child_jid);
 
     memcpy(child->comm, parent->comm, sizeof(child->comm));
     size_t eplen = strnlen(parent->exec_path, sizeof(parent->exec_path) - 1U);
@@ -546,6 +578,7 @@ mb_errno_t mb_proc_fork(mb_proc_t *MB_NONNULL parent, const mb_trapframe_t *MB_N
         mb_list_remove(&child->all_link);
         mb_list_remove(&child->sibling_link);
         mb_spin_unlock(&g_proctree_lock);
+        mb_jail_on_proc_exit(child_jid);
         mb_proc_release(child);
         return err;
     }
@@ -803,6 +836,11 @@ void mb_proc_thr_set_name(mb_proc_t *MB_NONNULL p, int64_t lwpid, const char *MB
     if (vs != nullptr) {
         mb_vmspace_release(vs);
     }
+
+    mb_spin_lock(&p->lock);
+    uint32_t exit_jid = p->cred->jail_id;
+    mb_spin_unlock(&p->lock);
+    mb_jail_on_proc_exit(exit_jid);
 
     mb_proc_t *parent_to_signal = nullptr;
 
@@ -1325,11 +1363,12 @@ mb_errno_t mb_proc_kill(mb_proc_t *MB_NULLABLE sender, int32_t pid, int signo)
     }
     mb_proc_t *targets[64];
     size_t n_targets = 0U;
+    mb_cred_t *scred = (sender != nullptr) ? mb_proc_get_cred(sender) : nullptr;
 
     mb_spin_lock(&g_proctree_lock);
     if (pid > 0) {
         mb_proc_t *t = find_proc_locked(pid);
-        if (t != nullptr) {
+        if (t != nullptr && (scred == nullptr || proc_visible_to(scred, t))) {
             mb_proc_retain(t);
             targets[n_targets++] = t;
         }
@@ -1337,7 +1376,8 @@ mb_errno_t mb_proc_kill(mb_proc_t *MB_NULLABLE sender, int32_t pid, int signo)
         int32_t pg = sender->pgrp;
         MB_LIST_FOR_EACH(pos, &g_all_procs) {
             mb_proc_t *t = MB_CONTAINER_OF(pos, mb_proc_t, all_link);
-            if (t->pgrp == pg && n_targets < MB_ARRAY_LEN(targets)) {
+            if (t->pgrp == pg && (scred == nullptr || proc_visible_to(scred, t)) &&
+                n_targets < MB_ARRAY_LEN(targets)) {
                 mb_proc_retain(t);
                 targets[n_targets++] = t;
             }
@@ -1345,7 +1385,8 @@ mb_errno_t mb_proc_kill(mb_proc_t *MB_NULLABLE sender, int32_t pid, int signo)
     } else if (pid == -1) {
         MB_LIST_FOR_EACH(pos, &g_all_procs) {
             mb_proc_t *t = MB_CONTAINER_OF(pos, mb_proc_t, all_link);
-            if (t->pid > 1 && t != sender && n_targets < MB_ARRAY_LEN(targets)) {
+            if (t->pid > 1 && t != sender && (scred == nullptr || proc_visible_to(scred, t)) &&
+                n_targets < MB_ARRAY_LEN(targets)) {
                 mb_proc_retain(t);
                 targets[n_targets++] = t;
             }
@@ -1354,13 +1395,17 @@ mb_errno_t mb_proc_kill(mb_proc_t *MB_NULLABLE sender, int32_t pid, int signo)
         int32_t pg = -pid;
         MB_LIST_FOR_EACH(pos, &g_all_procs) {
             mb_proc_t *t = MB_CONTAINER_OF(pos, mb_proc_t, all_link);
-            if (t->pgrp == pg && n_targets < MB_ARRAY_LEN(targets)) {
+            if (t->pgrp == pg && (scred == nullptr || proc_visible_to(scred, t)) &&
+                n_targets < MB_ARRAY_LEN(targets)) {
                 mb_proc_retain(t);
                 targets[n_targets++] = t;
             }
         }
     }
     mb_spin_unlock(&g_proctree_lock);
+    if (scred != nullptr) {
+        mb_cred_release(scred);
+    }
 
     if (n_targets == 0U) {
         return MB_ESRCH;

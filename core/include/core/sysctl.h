@@ -18,23 +18,28 @@
 
 /* Matches FreeBSD CTLTYPE_* & CTLFLAG_* wire encoding in sys/sysctl.h. */
 enum mb_sysctl_type : uint8_t {
+    MB_SYSCTL_NODE = 1,   /* interior tree node ("N") */
     MB_SYSCTL_INT = 2,    /* int32_t ("I") */
     MB_SYSCTL_STRING = 3, /* NUL-terminated string ("A") */
+    MB_SYSCTL_OPAQUE = 5, /* opaque struct ("S,...") */
     MB_SYSCTL_UINT = 6,   /* uint32_t ("IU") */
+    MB_SYSCTL_ULONG = 7,  /* uint64_t/ulong ("LU") */
     MB_SYSCTL_U64 = 9,    /* uint64_t ("QU") */
 };
 
 constexpr uint32_t MB_SYSCTL_RD = 0x80000000U;
 constexpr uint32_t MB_SYSCTL_WR = 0x40000000U;
+constexpr uint32_t MB_SYSCTL_ANYBODY = 0x10000000U;
 constexpr uint32_t MB_SYSCTL_SKIP = 0x00080000U;
 
-/* Dynamic OIDs live under { CTL_HW (6), MB_SYSCTL_DYN_OID_BASE + seq }. */
+/* Dynamic OIDs default to { CTL_HW (6), MB_SYSCTL_DYN_OID_BASE + seq }. */
 constexpr int32_t MB_SYSCTL_DYN_ROOT = 6; /* CTL_HW */
 constexpr int32_t MB_SYSCTL_DYN_OID_BASE = 100000;
 
 constexpr size_t MB_SYSCTL_NAME_MAX = 64U;
 constexpr size_t MB_SYSCTL_DESCR_MAX = 96U;
-constexpr size_t MB_SYSCTL_FMT_MAX = 8U;
+constexpr size_t MB_SYSCTL_FMT_MAX = 16U;
+constexpr size_t MB_SYSCTL_OID_MAX = 4U;
 
 /* Pure-kernel sysctl request passed to handlers (L6 handles user copyin/copyout). */
 typedef struct {
@@ -55,15 +60,18 @@ typedef struct {
     const char *MB_NONNULL descr;
     enum mb_sysctl_type type;
     uint32_t flags; /* MB_SYSCTL_RD | optional MB_SYSCTL_WR / MB_SYSCTL_SKIP */
-    mb_sysctl_handler_t MB_NONNULL handler;
+    mb_sysctl_handler_t MB_NULLABLE handler;
     void *MB_NULLABLE opaque; /* also used as owner tag for bulk unregister */
     uint32_t arg;             /* handler-defined sub-selector (e.g. attribute enum) */
     mb_lease_t *MB_NULLABLE lease;
+    const char *MB_NULLABLE fmt; /* optional format override (e.g. "B", "E,jailsys", "S,in_addr,a") */
+    int32_t fixed_oid[MB_SYSCTL_OID_MAX]; /* optional explicit OID prefix/exact OID */
+    uint32_t fixed_oid_len;               /* 0 = auto {CTL_HW, 100000+seq}; >0 = prefix+auto or exact for NODE */
 } mb_sysctl_desc_t;
 
 /* Metadata snapshot returned to Layer 6 sysctl introspection. */
 typedef struct {
-    int32_t oid[2];
+    int32_t oid[MB_SYSCTL_OID_MAX];
     uint32_t oid_len;
     uint32_t kind;
     char name[MB_SYSCTL_NAME_MAX];

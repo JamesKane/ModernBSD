@@ -14,6 +14,7 @@
 #include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <services/jail.h>
 #include <services/net.h>
 #include <services/netstack.h>
 #include <sys/un.h>
@@ -385,7 +386,8 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
     if (f->kind != MB_FILE_SOCKET || f->socket == nullptr) {
         return false;
     }
-    mb_netstack_t *ns = mb_netstack_default();
+    mb_netstack_t *ns = mb_sock_netstack(f->socket);
+    mb_proc_t *curp = mb_current_proc();
 
     switch (cmd) {
     case FIONREAD: {
@@ -770,6 +772,119 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
         *out_err = arch_copyout(&nd, arg_ua, sizeof(nd));
         return true;
     }
+    case SIOCIFGCLONERS: {
+        struct if_clonereq cr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &cr, sizeof(cr));
+        if (mb_is_ok(err)) {
+            cr.ifcr_total = 1;
+            if (cr.ifcr_count >= 1 && cr.ifcr_buffer != nullptr) {
+                char name[IFNAMSIZ] = {};
+                memcpy(name, "epair", 6U);
+                err = arch_copyout(name, (uint64_t)(uintptr_t)cr.ifcr_buffer, IFNAMSIZ);
+            }
+            if (mb_is_ok(err)) {
+                err = arch_copyout(&cr, arg_ua, sizeof(cr));
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCIFCREATE:
+    case SIOCIFCREATE2: {
+        if (curp != nullptr) {
+            mb_cred_t *cr = mb_proc_get_cred(curp);
+            mb_auth_token_t tok = {};
+            mb_errno_t aerr = mb_authorize(MB_PRIV_NET_ADMIN, cr, 0U, &tok);
+            mb_cred_release(cr);
+            if (mb_is_err(aerr)) {
+                *out_err = aerr;
+                return true;
+            }
+        }
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        if (strncmp(ifr.ifr_name, "epair", 5U) == 0) {
+            char out_a[IFNAMSIZ] = {};
+            err = mb_netstack_create_epair(ns, out_a, sizeof(out_a), nullptr, 0U);
+            if (mb_is_ok(err)) {
+                memcpy(ifr.ifr_name, out_a, sizeof(ifr.ifr_name));
+                err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
+            }
+        } else {
+            err = MB_EINVAL;
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCIFDESTROY: {
+        if (curp != nullptr) {
+            mb_cred_t *cr = mb_proc_get_cred(curp);
+            mb_auth_token_t tok = {};
+            mb_errno_t aerr = mb_authorize(MB_PRIV_NET_ADMIN, cr, 0U, &tok);
+            mb_cred_release(cr);
+            if (mb_is_err(aerr)) {
+                *out_err = aerr;
+                return true;
+            }
+        }
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_ok(err)) {
+            ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+            err = mb_netstack_destroy_iface(ns, ifr.ifr_name);
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSIFVNET:
+    case SIOCSIFRVNET: {
+        if (curp == nullptr) {
+            *out_err = MB_EPERM;
+            return true;
+        }
+        mb_cred_t *cr = mb_proc_get_cred(curp);
+        mb_auth_token_t tok = {};
+        mb_errno_t aerr = mb_authorize(MB_PRIV_NET_ADMIN, cr, 0U, &tok);
+        uint32_t viewer_jid = cr->jail_id;
+        mb_cred_release(cr);
+        if (mb_is_err(aerr)) {
+            *out_err = aerr;
+            return true;
+        }
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        if (ifr.ifr_jid <= 0) {
+            *out_err = MB_ENOENT;
+            return true;
+        }
+        mb_netstack_t *other_ns = nullptr;
+        err = mb_jail_get_vnet_by_jid(viewer_jid, (uint32_t)ifr.ifr_jid, &other_ns);
+        if (mb_is_err(err) || other_ns == nullptr) {
+            *out_err = mb_is_err(err) ? err : MB_ENOENT;
+            return true;
+        }
+        if (cmd == SIOCSIFVNET) {
+            err = mb_netstack_move_iface(ns, ifr.ifr_name, other_ns);
+        } else {
+            err = mb_netstack_move_iface(other_ns, ifr.ifr_name, ns);
+        }
+        mb_netstack_release(other_ns);
+        if (mb_is_ok(err)) {
+            err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
+        }
+        *out_err = err;
+        return true;
+    }
     default:
         *out_err = MB_ENOTTY;
         return true;
@@ -789,8 +904,18 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         uint32_t oflags = MB_O_RDWR | ((raw_type & SOCK_NONBLOCK) != 0 ? MB_O_NONBLOCK : 0U);
         uint32_t fflags = ((raw_type & SOCK_CLOEXEC) != 0) ? MB_FD_CLOEXEC : 0U;
 
+        mb_cred_t *cr = mb_proc_get_cred(p);
+        if (base_type == SOCK_RAW && !mb_jail_allow_raw_sockets(cr->jail_id)) {
+            mb_cred_release(cr);
+            *out_err = MB_EPERM;
+            return true;
+        }
+        mb_netstack_t *ns = mb_jail_proc_netstack(cr);
+        mb_cred_release(cr);
+
         mb_socket_t *so = nullptr;
-        mb_errno_t err = mb_sock_create(domain, base_type, protocol, &so);
+        mb_errno_t err = mb_sock_create_in(ns, domain, base_type, protocol, &so);
+        mb_netstack_release(ns);
         if (mb_is_err(err) || so == nullptr) {
             *out_err = mb_is_err(err) ? err : MB_ENOMEM;
             return true;
@@ -875,6 +1000,15 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         }
         mb_sockaddr_t addr = {};
         err = copyin_sockaddr(args[1], (uint32_t)args[2], &addr);
+        if (mb_is_ok(err)) {
+            mb_cred_t *jcr = mb_proc_get_cred(p);
+            if (addr.family == AF_INET) {
+                err = mb_jail_check_ip4(jcr->jail_id, addr.addr4, true, &addr.addr4);
+            } else if (addr.family == AF_INET6) {
+                err = mb_jail_check_ip6(jcr->jail_id, addr.addr6, true, addr.addr6);
+            }
+            mb_cred_release(jcr);
+        }
         if (mb_is_ok(err)) {
             err = mb_sock_bind(f->socket, &addr);
             /* For AF_UNIX, also materialize a VFS placeholder file so stat/unlink see it. */
@@ -975,6 +1109,15 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         mb_sockaddr_t addr = {};
         err = copyin_sockaddr(args[1], (uint32_t)args[2], &addr);
         if (mb_is_ok(err)) {
+            mb_cred_t *jcr = mb_proc_get_cred(p);
+            if (addr.family == AF_INET) {
+                err = mb_jail_check_ip4(jcr->jail_id, addr.addr4, false, &addr.addr4);
+            } else if (addr.family == AF_INET6) {
+                err = mb_jail_check_ip6(jcr->jail_id, addr.addr6, false, addr.addr6);
+            }
+            mb_cred_release(jcr);
+        }
+        if (mb_is_ok(err)) {
             mb_sock_creds_t cr = proc_sock_creds(p);
             bool nb = (f->open_flags & MB_O_NONBLOCK) != 0U;
             err = mb_sock_connect(f->socket, &addr, &cr, nb, ctx);
@@ -1061,6 +1204,15 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         if (mb_is_ok(err) && args[4] != 0ULL && args[5] >= 2ULL) {
             err = copyin_sockaddr(args[4], (uint32_t)args[5], &dst);
             has_dst = true;
+            if (mb_is_ok(err)) {
+                mb_cred_t *jcr = mb_proc_get_cred(p);
+                if (dst.family == AF_INET) {
+                    err = mb_jail_check_ip4(jcr->jail_id, dst.addr4, false, &dst.addr4);
+                } else if (dst.family == AF_INET6) {
+                    err = mb_jail_check_ip6(jcr->jail_id, dst.addr6, false, dst.addr6);
+                }
+                mb_cred_release(jcr);
+            }
         }
         size_t sent = 0U;
         if (mb_is_ok(err)) {
@@ -1225,6 +1377,15 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         if (mb_is_ok(err) && msg.msg_name != nullptr && msg.msg_namelen >= 2U) {
             err = copyin_sockaddr((uint64_t)(uintptr_t)msg.msg_name, msg.msg_namelen, &dst);
             has_dst = true;
+            if (mb_is_ok(err)) {
+                mb_cred_t *jcr = mb_proc_get_cred(p);
+                if (dst.family == AF_INET) {
+                    err = mb_jail_check_ip4(jcr->jail_id, dst.addr4, false, &dst.addr4);
+                } else if (dst.family == AF_INET6) {
+                    err = mb_jail_check_ip6(jcr->jail_id, dst.addr6, false, dst.addr6);
+                }
+                mb_cred_release(jcr);
+            }
         }
 
         size_t sent = 0U;
