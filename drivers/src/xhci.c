@@ -28,7 +28,7 @@
 #include <stdatomic.h>
 
 constexpr size_t XHCI_RING_TRBS = 64U;
-constexpr size_t XHCI_MAX_CTRLS = 4U;
+constexpr size_t XHCI_MAX_CTRLS = 8U;
 constexpr size_t XHCI_MAX_SLOTS = 16U;
 constexpr size_t XHCI_MAX_HIDS = 8U;
 

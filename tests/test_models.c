@@ -11,6 +11,7 @@
 #include <lib/accel.h>
 #include <lib/dma_safety.h>
 #include <lib/m10_boards.h>
+#include <lib/m11_dev.h>
 #include <lib/qcom.h>
 #include <lib/epoch.h>
 #include <lib/lease.h>
@@ -5047,6 +5048,178 @@ static bool run_m52_jh7110_dvfs_volt_order_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 53 (M11): ITE IT8689E SMBus Interlock + IT87952E No-Exit Invariant
+ * =========================================================================
+ * On B650E/X870E boards, host EC accesses on IT8689E must clear LDN 4 0xF3
+ * bits 1:2 (suspending SMBus-side EC traffic) before touching EC index/data,
+ * and restore 0xF3 afterward; IT87952E must NEVER receive the exit command.
+ * Planted bug skips the SMBus interlock -> concurrent SMBus agent collides
+ * with host EC index/data cycle!
+ */
+static bool g_m53_bug = false;
+
+typedef struct {
+    mb_it87_state_t it86;
+    mb_it87_state_t it95;
+    uint32_t w_smbus_enabled;
+    uint32_t w_host_in_ec;
+    uint32_t w_collision;
+    uint32_t w_bad_exit;
+} m53_it87_t;
+
+static void m53_init(chk_engine_t *eng, void *raw) {
+    m53_it87_t *c = (m53_it87_t *)raw;
+    (void)mb_it87_init_from_probe(MB_IT87_PORT_PRI, MB_IT87_CHIP_8689E, 1U, true, 0x0a40U, 0x06U,
+                                  false, &c->it86);
+    (void)mb_it87_init_from_probe(MB_IT87_PORT_SEC, MB_IT87_CHIP_87952E, 2U, true, 0x0a60U, 0x00U,
+                                  false, &c->it95);
+    c->it86.bug_skip_smbus_interlock = g_m53_bug;
+    c->it95.bug_allow_exit_87952e = false;
+    c->w_smbus_enabled = chk_word_alloc(eng, 1ULL);
+    c->w_host_in_ec = chk_word_alloc(eng, 0ULL);
+    c->w_collision = chk_word_alloc(eng, 0ULL);
+    c->w_bad_exit = chk_word_alloc(eng, 0ULL);
+}
+
+static void m53_host_ec(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m53_it87_t *c = (m53_it87_t *)raw;
+    uint8_t f3 = 0U;
+    if (mb_it87_smbus_enter(&c->it86, &f3) && (f3 & 0x06U) == 0U) {
+        chk_word_store(eng, c->w_smbus_enabled, 0ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_store(eng, c->w_host_in_ec, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_host_in_ec, 0ULL, CHK_MO_SEQ_CST);
+    if (mb_it87_smbus_leave(&c->it86, &f3) && (f3 & 0x06U) == 0x06U) {
+        chk_word_store(eng, c->w_smbus_enabled, 1ULL, CHK_MO_SEQ_CST);
+    }
+    if (mb_it87_should_send_exit(&c->it95)) {
+        chk_word_store(eng, c->w_bad_exit, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m53_smbus_peer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m53_it87_t *c = (m53_it87_t *)raw;
+    /* Hardware SMBus controller attempts an EC transaction whenever F3[2:1] is enabled.
+     * Mutual exclusion with host EC access is verified instantaneously in m53_inv. */
+    if (chk_word_load(eng, c->w_smbus_enabled, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_yield(eng);
+    }
+}
+
+static void m53_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m53_it87_t *c = (m53_it87_t *)raw;
+    CHK_ASSERT(eng,
+               chk_word_peek(eng, c->w_collision) == 0ULL &&
+                   !(chk_word_peek(eng, c->w_host_in_ec) != 0ULL &&
+                     chk_word_peek(eng, c->w_smbus_enabled) != 0ULL),
+               "IT8689E SMBus peer collided with host EC access");
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_bad_exit) == 0ULL,
+               "exit command sent to always-configured IT87952E");
+}
+
+static bool run_m53_it87_smbus_interlock_model(bool bug) {
+    g_m53_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "it8689-host-ec", .fn = m53_host_ec, .cpu = 0U, .is_irq = false },
+        { .name = "it8689-smbus", .fn = m53_smbus_peer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m11-it87-smbus-interlock",
+        .state_size = sizeof(m53_it87_t),
+        .init_fn = m53_init,
+        .invariant_fn = m53_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 54 (M11): Separate-Test-Disk RO Latch vs Concurrent Re-Taste & Write
+ * =========================================================================
+ * Once hw.block.protect_internal latches an internal host NVMe/SATA disk RO,
+ * neither concurrent GEOM partition re-taste (spoil) nor raw/FS writers may
+ * ever clear read_only or slip a write through. Planted bug drops read_only
+ * during re-taste -> concurrent writer corrupts protected host disk!
+ */
+static bool g_m54_bug = false;
+
+typedef struct {
+    mb_dev_ro_latch_t latch;
+    uint32_t w_latched;
+    uint32_t w_host_corrupted;
+} m54_prot_t;
+
+static void m54_init(chk_engine_t *eng, void *raw) {
+    m54_prot_t *c = (m54_prot_t *)raw;
+    mb_dev_ro_latch_init(&c->latch, false);
+    c->latch.bug_drop_ro_on_retaste = g_m54_bug;
+    mb_dev_ro_latch_protect(&c->latch);
+    c->w_latched = chk_word_alloc(eng, 1ULL);
+    c->w_host_corrupted = chk_word_alloc(eng, 0ULL);
+}
+
+static void m54_retaste(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m54_prot_t *c = (m54_prot_t *)raw;
+    bool child_ro = false;
+    mb_dev_ro_latch_retaste(&c->latch, &child_ro);
+    chk_yield(eng);
+    if (!child_ro) {
+        chk_word_store(eng, c->w_host_corrupted, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m54_writer(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m54_prot_t *c = (m54_prot_t *)raw;
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_latched, CHK_MO_SEQ_CST) != 0ULL) {
+        if (mb_is_ok(mb_dev_ro_latch_try_write(&c->latch))) {
+            chk_word_store(eng, c->w_host_corrupted, 1ULL, CHK_MO_SEQ_CST);
+        }
+    }
+}
+
+static void m54_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m54_prot_t *c = (m54_prot_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_host_corrupted) == 0ULL,
+               "write or non-RO child slipped past protected internal host disk latch");
+}
+
+static bool run_m54_dev_disk_ro_latch_model(bool bug) {
+    g_m54_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "geom-retaste", .fn = m54_retaste, .cpu = 0U, .is_irq = false },
+        { .name = "raw-writer", .fn = m54_writer, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "m11-dev-disk-ro-latch",
+        .state_size = sizeof(m54_prot_t),
+        .init_fn = m54_init,
+        .invariant_fn = m54_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 40U,
+        .max_runs = 1000U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -5260,6 +5433,14 @@ int main(void) {
     must(run_m52_jh7110_dvfs_volt_order_model(false), "clean JH7110 voltage-before-frequency ramp must pass");
     must(!run_m52_jh7110_dvfs_volt_order_model(true), "planted bug: 1500 MHz before 1.04 V DCDC2 must be caught");
 
-    printf("test_models: 52 kernel models passed, 56/56 planted bugs caught by check/\n");
+    /* 53. M11 B650E ITE IT8689E SMBus interlock + IT87952E no-exit invariant */
+    must(run_m53_it87_smbus_interlock_model(false), "clean IT8689E SMBus interlock + IT87952E no-exit must pass");
+    must(!run_m53_it87_smbus_interlock_model(true), "planted bug: skipping IT8689E SMBus interlock must be caught");
+
+    /* 54. M11 Separate-test-disk GEOM RO protection latch vs re-taste & writer */
+    must(run_m54_dev_disk_ro_latch_model(false), "clean separate-test-disk RO latch must pass");
+    must(!run_m54_dev_disk_ro_latch_model(true), "planted bug: dropping RO latch on re-taste must be caught");
+
+    printf("test_models: 54 kernel models passed, 58/58 planted bugs caught by check/\n");
     return 0;
 }

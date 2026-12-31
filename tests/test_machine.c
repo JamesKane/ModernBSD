@@ -768,6 +768,20 @@ static void test_m10_remaining_boards_graphs(void) {
         check(g->cpus[0].capacity == 1024U && g->cpus[15].capacity == 1024U &&
                   g->cpus[16].capacity == 560U && g->cpus[19].capacity == 560U,
               "Z690 hybrid 16 P-threads + 4 E-cores");
+
+        /* M11 ASRock B650E Taichi Lite + Ryzen 7 9700X (8C/16T single CCD + ITE Super I/O) */
+        mb_graph_init(g);
+        memcpy(g->machine_id, "ASRock-B650E-Taichi", 20U);
+        for (uint32_t i = 0U; i < 16U; i++) {
+            (void)mb_graph_add_cpu(g, (mb_cpu_desc_t){ .hw_id = i, .can_start = true });
+        }
+        mb_graph_apply_corrections(g);
+        mb_graph_resolve(g);
+        check(g->cpus[0].capacity == 1024U && g->cpus[15].capacity == 1024U &&
+                  g->cpus[15].cluster_id == 0U,
+              "B650E Ryzen 7 9700X single-CCD uniform capacity");
+        check(mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_ITE_SUPERIO) != nullptr,
+              "B650E ITE Super I/O peer injected");
         free(g);
     }
 }

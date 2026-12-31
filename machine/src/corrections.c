@@ -81,6 +81,41 @@ static void quirk_cix_sky1_orangepi6plus(mb_graph_t *MB_NONNULL g) {
     }
 }
 
+static void quirk_amd_b650e_taichi(mb_graph_t *MB_NONNULL g) {
+    /*
+     * ASRock B650E Taichi Lite + AMD Ryzen 7 9700X (Zen 5 Granite Ridge,
+     * Family 0x1A Model 0x44, 8C/16T single CCD 32 MiB uniform L3, xAPIC,
+     * no TSC-deadline, 48 GB DDR5, RTX 5070 Ti Blackwell + Granite Ridge
+     * Radeon 610M 1002:13c0 + Killer E3000 10ec:3000 + ITE Super I/O).
+     * Development machine: booted from separate test disk with internal
+     * host NVMe/SATA drives write-protected.
+     */
+    for (uint16_t i = 0U; i < g->cpu_count; i++) {
+        if (g->cpus[i].capacity == 0U) {
+            g->cpus[i].capacity = 1024U;
+        }
+        g->cpus[i].cluster_id = 0U; /* Single CCD uniform L3 */
+    }
+    if (mb_graph_find_first(g, MB_BLK_PEER, MB_PEER_ITE_SUPERIO) == nullptr) {
+        uint16_t sid = mb_graph_add_block(g, MB_BLK_PEER, MB_PEER_ITE_SUPERIO, "ite-superio",
+                                          "ITE8689");
+        if (sid != MB_BLOCK_NONE) {
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){
+                                         .base = 0x2eULL,
+                                         .size = 0x02ULL,
+                                         .is_io_port = true,
+                                     });
+            (void)mb_graph_add_range(g, sid,
+                                     (mb_reg_range_t){
+                                         .base = 0x4eULL,
+                                         .size = 0x02ULL,
+                                         .is_io_port = true,
+                                     });
+        }
+    }
+}
+
 static void quirk_amd_x870e(mb_graph_t *MB_NONNULL g) {
     /*
      * X870E desktop (AMD Ryzen 9000 / Zen 5): symmetric full-capacity performance
@@ -361,6 +396,10 @@ static const mb_board_correction_t g_corrections[] = {
     { "cix,sky1", quirk_cix_sky1_orangepi6plus },
     { "CIX", quirk_cix_sky1_orangepi6plus },
     { "ALASKA", quirk_amd_x870e },
+    { "ASRock", quirk_amd_b650e_taichi },
+    { "ASROCK", quirk_amd_b650e_taichi },
+    { "B650E", quirk_amd_b650e_taichi },
+    { "RYZEN9700X", quirk_amd_b650e_taichi },
     { "DELL", quirk_dell_optiplex_3060 },
     { "Dell", quirk_dell_optiplex_3060 },
     { "Z690", quirk_intel_z690_build },

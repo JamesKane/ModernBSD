@@ -10,6 +10,7 @@
 #include <core/lease.h>
 #include <core/power.h>
 #include <drivers/asmc.h>
+#include <drivers/b650e.h>
 #include <drivers/jh7110.h>
 #include <drivers/platform.h>
 #include <drivers/qcom.h>
@@ -434,10 +435,11 @@ void mb_platform_bus_init(const mb_graph_t *MB_NONNULL g) {
                 g_scmi.active ? "ready" : "none");
     }
 
-    /* M10 platform services: Qualcomm SC8280XP, VisionFive 2 JH7110, Apple SMC / MacPro6,1. */
+    /* M10/M11 platform services: Qualcomm SC8280XP, VisionFive 2 JH7110, Apple SMC, B650E. */
     (void)mb_qcom_services_init(g, g_plat_lease);
     (void)mb_jh7110_init(g, g_plat_lease);
     (void)mb_asmc_init(g, g_plat_lease);
+    (void)mb_b650e_init(g, g_plat_lease);
 }
 
 void mb_platform_bus_stats(mb_platform_stats_t *MB_NONNULL out) {

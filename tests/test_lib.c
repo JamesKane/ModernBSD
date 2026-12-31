@@ -17,6 +17,7 @@
 #include <lib/dma_safety.h>
 #include <lib/qcom.h>
 #include <lib/m10_boards.h>
+#include <lib/m11_dev.h>
 #include <lib/security.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
@@ -2980,6 +2981,123 @@ static void test_m10_boards_and_qcom(void) {
           "Z690 Alder Lake hybrid P/E capacity");
 }
 
+static void test_m11_dev_machine(void) {
+    /* 1. NVIDIA Blackwell (GB203 RTX 5070 Ti) & Ada (AD104 RTX 4070) clean-room probe */
+    enum mb_nv_part np = MB_NV_PART_UNKNOWN;
+    check(mb_nv_match_pci(0x10deU, 0x2c05U, &np) && np == MB_NV_PART_GB203,
+          "RTX 5070 Ti GB203 PCI match");
+    check(mb_nv_match_pci(0x10deU, 0x2786U, &np) && np == MB_NV_PART_AD104,
+          "RTX 4070 AD104 PCI match");
+    check(!mb_nv_match_pci(0x1002U, 0x2c05U, nullptr), "reject non-NVIDIA vendor");
+
+    mb_nv_chip_info_t gb = {}, ad = {};
+    check(mb_is_ok(mb_nv_decode_boot42(0x1b310000U, &gb)) && gb.part == MB_NV_PART_GB203 &&
+              gb.chip_id == 0x1b3U && gb.bar0_is_64bit && gb.bar1_slot == 2U &&
+              gb.dma_mask_bits == 52U && gb.mmu_levels == 6U && gb.va_bits == 57U &&
+              gb.gin_vectors == 512U && gb.uses_fsp_cot &&
+              gb.pramin_win_off == MB_NV_REG_GB20X_PRAMIN_WIN,
+          "Blackwell GB203 BOOT_42 decode");
+    check(mb_is_ok(mb_nv_decode_boot42(0x19400000U, &ad)) && ad.part == MB_NV_PART_AD104 &&
+              ad.chip_id == 0x194U && !ad.bar0_is_64bit && ad.bar1_slot == 1U &&
+              ad.dma_mask_bits == 47U && ad.mmu_levels == 5U && ad.va_bits == 49U &&
+              ad.gin_vectors == 256U && !ad.uses_fsp_cot,
+          "Ada AD104 BOOT_42 decode");
+    mb_nv_chip_info_t bad_nv = {};
+    check(mb_is_err(mb_nv_decode_boot42(0xffffffffU, &bad_nv)), "reject invalid BOOT_42");
+
+    uint64_t gb_pa[6] = { 0xd0000000ULL, 0ULL, 0x1000000000ULL, 0ULL, 0ULL, 0ULL };
+    uint64_t gb_sz[6] = { 16ULL << 20, 0ULL, 16ULL << 30, 0ULL, 0ULL, 0ULL };
+    bool no_io[6] = {};
+    check(mb_is_ok(mb_nv_validate_bars(&gb, gb_pa, gb_sz, no_io)), "Blackwell 64b BAR0 + slot2 BAR1");
+    gb_pa[1] = 0xdeadbeefULL; /* invalid non-zero slot 1 on 64-bit BAR0 */
+    check(mb_is_err(mb_nv_validate_bars(&gb, gb_pa, gb_sz, no_io)),
+          "Blackwell rejects occupied slot 1");
+    uint64_t ad_pa[6] = { 0xd0000000ULL, 0x1000000000ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    uint64_t ad_sz[6] = { 16ULL << 20, 12ULL << 30, 0ULL, 0ULL, 0ULL, 0ULL };
+    check(mb_is_ok(mb_nv_validate_bars(&ad, ad_pa, ad_sz, no_io)), "Ada 32b BAR0 + slot1 BAR1");
+    check(mb_nv_fsp_boot_complete(0xffU) && !mb_nv_fsp_boot_complete(0xfeU) &&
+              !mb_nv_fsp_boot_complete(0xffffffffU),
+          "Blackwell FSP NV_THERM_I2CS_SCRATCH readiness");
+
+    /* 2. Granite Ridge iGPU (1002:13c0) & Realtek Killer E3000 (10ec:3000) */
+    enum mb_radeon_part rp = MB_RAD_PART_TAHITI;
+    check(mb_radeon_match_pci(0x1002U, MB_RAD_PCI_DEV_GRANITE_RIDGE, &rp) &&
+              rp == MB_RAD_PART_RAPHAEL,
+          "Ryzen 7 9700X Granite Ridge 1002:13c0 matches Raphael RDNA2");
+    check(mb_rge_is_supported_pci(0x10ecU, 0x3000U) && mb_rge_is_supported_pci(0x10ecU, 0x8127U),
+          "Killer E3000 10ec:3000 and RTL8127 matched");
+    check(mb_rge_decode_xid(0x3000U, (0x641U << 20), 0U) == MB_RGE_CHIP_8125B &&
+              mb_rge_decode_xid(0x8125U, (0x688U << 20), 0U) == MB_RGE_CHIP_8125D_R1 &&
+              mb_rge_decode_xid(0x8126U, (0x64aU << 20), 0U) == MB_RGE_CHIP_8126A &&
+              mb_rge_decode_xid(0x8125U, (0x7c8U << 20), 0U) == MB_RGE_CHIP_9151AS,
+          "Realtek TXCFG XID chip identification");
+
+    /* 3. ITE IT8689E & IT87952E Super I/O EC monitor */
+    uint8_t kpri[4] = {}, ksec[4] = {};
+    mb_it87_entry_key(MB_IT87_PORT_PRI, kpri);
+    mb_it87_entry_key(MB_IT87_PORT_SEC, ksec);
+    check(kpri[3] == 0x55U && ksec[3] == 0xaaU, "ITE 0x2E/0x4E entry keys");
+
+    mb_it87_state_t s86 = {}, s95 = {};
+    check(mb_is_ok(mb_it87_init_from_probe(MB_IT87_PORT_PRI, MB_IT87_CHIP_8689E, 0x01U, true,
+                                           0x0a43U, 0x06U, true, &s86)) &&
+              s86.ec_base == 0x0a40U && s86.acpi_conflict && s86.pwm_readonly &&
+              mb_it87_should_send_exit(&s86),
+          "IT8689E init, 8B alignment, ACPI RO, exit permitted");
+    check(mb_is_ok(mb_it87_init_from_probe(MB_IT87_PORT_SEC, MB_IT87_CHIP_87952E, 0x02U, true,
+                                           0x0a60U, 0x00U, false, &s95)) &&
+              s95.always_in_cfg && !mb_it87_should_send_exit(&s95),
+          "IT87952E NEVER sends exit command");
+
+    uint8_t f3_dis = 0xffU, f3_rest = 0U;
+    check(mb_it87_smbus_enter(&s86, &f3_dis) && (f3_dis & 0x06U) == 0U && s86.smbus_suspended,
+          "IT8689E SMBus interlock enter clears bits 1:2");
+    check(mb_it87_smbus_leave(&s86, &f3_rest) && f3_rest == 0x06U && !s86.smbus_suspended,
+          "IT8689E SMBus interlock leave restores saved 0xF3");
+
+    mb_it87_pinmux_regs_t pm = {
+        .r26 = 0x30U, .r29 = 0x80U, .ec_0b = 0x08U, .ec_0c = 0x34U, .ec_13 = 0x70U, .ec_14 = 0x00U
+    };
+    mb_it87_apply_pinmux(&s95, &pm);
+    check(s95.pwm_readonly, "PWM polarity 0x14 & 0x87 == 0 forces monitoring-only");
+    check(mb_it87_decode_voltage_mv(&s86, 0U, 100U) == 1200U &&
+              mb_it87_decode_voltage_mv(&s86, 9U, 138U) == 3312U,
+          "IT8689E 12 mV ADC and doubled internal AVCC3");
+    check(mb_it87_temp_source(&s95, 1U, 0x40U, 0U, 0x40U, 0U) == MB_IT87_TSRC_AMD_SBTSI,
+          "IT87952E AMD SB-TSI digital temp source");
+    uint32_t rpm = 0U;
+    check(mb_is_ok(mb_it87_decode_fan_rpm(450U, &rpm)) && rpm == 1500U &&
+              mb_is_ok(mb_it87_decode_fan_rpm(0xffffU, &rpm)) && rpm == 0U &&
+              mb_it87_decode_fan_rpm(0U, &rpm).code == MB_ERANGE.code,
+          "ITE 16-bit fan tachometer RPM decode");
+    check(mb_is_ok(mb_it87_validate_auto_curve(30, 45, 75, 0U)) &&
+              mb_is_err(mb_it87_validate_auto_curve(50, 45, 75, 0U)) &&
+              mb_is_err(mb_it87_validate_auto_curve(30, 45, 75, 3U)),
+          "ITE automatic fan curve monotonic & source check");
+
+    /* 4. Separate-test-disk internal host RO protection policy & latch */
+    char rd[32] = {};
+    mb_dev_extract_root_disk("ufs:da0p2", rd, sizeof(rd));
+    check(strcmp(rd, "da0") == 0, "extract root disk da0");
+    check(mb_dev_disk_is_protected(true, "nda0", rd) &&
+              mb_dev_disk_is_protected(true, "ada0", rd) &&
+              !mb_dev_disk_is_protected(true, "da0", rd),
+          "USB test root protects all internal nda/ada host drives");
+    mb_dev_extract_root_disk("ufs:nda1p2", rd, sizeof(rd));
+    check(strcmp(rd, "nda1") == 0 && mb_dev_disk_is_protected(true, "nda0", rd) &&
+              !mb_dev_disk_is_protected(true, "nda1", rd),
+          "Separate NVMe test disk protects host nda0 while allowing nda1 RW");
+
+    mb_dev_ro_latch_t latch = {};
+    mb_dev_ro_latch_init(&latch, false);
+    check(mb_is_ok(mb_dev_ro_latch_try_write(&latch)), "unprotected disk allows write");
+    mb_dev_ro_latch_protect(&latch);
+    bool child_ro = false;
+    mb_dev_ro_latch_retaste(&latch, &child_ro);
+    check(child_ro && mb_dev_ro_latch_try_write(&latch).code == MB_EROFS.code,
+          "latched disk rejects writes with EROFS and preserves RO on re-taste");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -3007,6 +3125,7 @@ int main(void) {
     test_pf_viface();
     test_dma_safety_and_riscv();
     test_m10_boards_and_qcom();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom passed\n");
+    test_m11_dev_machine();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine passed\n");
     return 0;
 }

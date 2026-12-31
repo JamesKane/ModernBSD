@@ -314,6 +314,40 @@ void arch_tf_set_signal_call(mb_trapframe_t *MB_NONNULL tf, uint64_t handler, ui
 
 void arch_tf_to_mcontext_regs(const mb_trapframe_t *MB_NONNULL tf, uint64_t *MB_NONNULL dst_regs,
                               size_t max_u64) {
+#if defined(__x86_64__)
+    if (max_u64 >= 28U) {
+        /* Exact FreeBSD amd64 struct __mcontext layout (sys/x86/include/ucontext.h). */
+        dst_regs[0] = 0ULL; /* mc_onstack */
+        dst_regs[1] = tf->rdi;
+        dst_regs[2] = tf->rsi;
+        dst_regs[3] = tf->rdx;
+        dst_regs[4] = tf->rcx;
+        dst_regs[5] = tf->r8;
+        dst_regs[6] = tf->r9;
+        dst_regs[7] = tf->rax;
+        dst_regs[8] = tf->rbx;
+        dst_regs[9] = tf->rbp;
+        dst_regs[10] = tf->r10;
+        dst_regs[11] = tf->r11;
+        dst_regs[12] = tf->r12;
+        dst_regs[13] = tf->r13;
+        dst_regs[14] = tf->r14;
+        dst_regs[15] = tf->r15;
+        dst_regs[16] = (uint32_t)tf->trapno; /* mc_trapno | mc_fs | mc_gs */
+        dst_regs[17] = 0ULL;                 /* mc_addr */
+        dst_regs[18] = 0ULL;                 /* mc_flags | mc_es | mc_ds */
+        dst_regs[19] = tf->err;              /* mc_err */
+        dst_regs[20] = tf->rip;              /* mc_rip */
+        dst_regs[21] = tf->cs;               /* mc_cs */
+        dst_regs[22] = tf->rflags;           /* mc_rflags */
+        dst_regs[23] = tf->rsp;              /* mc_rsp */
+        dst_regs[24] = tf->ss;               /* mc_ss */
+        dst_regs[25] = 800ULL;               /* mc_len = sizeof(mcontext_t) */
+        dst_regs[26] = 0x10000ULL;           /* _MC_FPFMT_NODEV */
+        dst_regs[27] = 0x20000ULL;           /* _MC_FPOWNED_NONE */
+        return;
+    }
+#endif
     size_t n = sizeof(*tf) / sizeof(uint64_t);
     if (n > max_u64) {
         n = max_u64;
@@ -323,22 +357,53 @@ void arch_tf_to_mcontext_regs(const mb_trapframe_t *MB_NONNULL tf, uint64_t *MB_
 
 void arch_mcontext_regs_to_tf(mb_trapframe_t *MB_NONNULL tf, const uint64_t *MB_NONNULL src_regs,
                               size_t count_u64) {
+    mb_trapframe_t saved = {};
+#if defined(__x86_64__)
+    if (count_u64 >= 25U) {
+        /* Exact FreeBSD amd64 struct __mcontext layout (sys/x86/include/ucontext.h). */
+        saved.rdi = src_regs[1];
+        saved.rsi = src_regs[2];
+        saved.rdx = src_regs[3];
+        saved.rcx = src_regs[4];
+        saved.r8 = src_regs[5];
+        saved.r9 = src_regs[6];
+        saved.rax = src_regs[7];
+        saved.rbx = src_regs[8];
+        saved.rbp = src_regs[9];
+        saved.r10 = src_regs[10];
+        saved.r11 = src_regs[11];
+        saved.r12 = src_regs[12];
+        saved.r13 = src_regs[13];
+        saved.r14 = src_regs[14];
+        saved.r15 = src_regs[15];
+        saved.err = src_regs[19];
+        saved.rip = src_regs[20];
+        saved.rflags = src_regs[22];
+        saved.rsp = src_regs[23];
+    } else {
+        size_t n = sizeof(*tf) / sizeof(uint64_t);
+        if (n > count_u64) {
+            n = count_u64;
+        }
+        memcpy(&saved, src_regs, n * sizeof(uint64_t));
+    }
+    /* Sanitize privilege/flag bits so user sigreturn/setcontext cannot escalate privilege! */
+    saved.trapno = 0ULL; /* force iretq on sigreturn/setcontext so rcx/r11 are preserved */
+    saved.cs = 0x23ULL;
+    saved.ss = 0x1bULL;
+    saved.rflags = (saved.rflags & 0x0000000000000dd5ULL) | 0x202ULL;
+#else
     size_t n = sizeof(*tf) / sizeof(uint64_t);
     if (n > count_u64) {
         n = count_u64;
     }
-    mb_trapframe_t saved = {};
     memcpy(&saved, src_regs, n * sizeof(uint64_t));
-    /* Sanitize privilege/flag bits so user sigreturn cannot escalate privilege! */
-#if defined(__x86_64__)
-    saved.trapno = 0ULL; /* force iretq on sigreturn so rcx/r11 are preserved */
-    saved.cs = 0x23ULL;
-    saved.ss = 0x1bULL;
-    saved.rflags = (saved.rflags & 0x0000000000000dd5ULL) | 0x202ULL;
-#elif defined(__aarch64__)
+    /* Sanitize privilege/flag bits so user sigreturn/setcontext cannot escalate privilege! */
+#if defined(__aarch64__)
     saved.spsr &= 0xf0000000ULL; /* keep NZCV only, force EL0t unmasked */
 #elif defined(__riscv)
     saved.sstatus = (1ULL << 5) | (1ULL << 13); /* force U-mode, SPIE=1 */
+#endif
 #endif
     *tf = saved;
 }

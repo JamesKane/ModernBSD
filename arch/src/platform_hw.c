@@ -478,25 +478,58 @@ void arch_ioport_out8(uint16_t port, uint8_t val) {
     outb(port, val);
 }
 
+static inline void x86_cpuid_leaf(uint32_t leaf, uint32_t subleaf, uint32_t *MB_NONNULL a,
+                                  uint32_t *MB_NONNULL b, uint32_t *MB_NONNULL c,
+                                  uint32_t *MB_NONNULL d) {
+    uint32_t eax = leaf, ebx = 0U, ecx = subleaf, edx = 0U;
+    /* Sound: CPUID is an unprivileged architectural processor identification instruction. */
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    *a = eax;
+    *b = ebx;
+    *c = ecx;
+    *d = edx;
+}
+
 uint8_t arch_x86_cpuid_hybrid_type(void) {
     uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
-    /* Sound: CPUID leaf 0 queries maximum standard leaf number. */
-    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    x86_cpuid_leaf(0U, 0U, &eax, &ebx, &ecx, &edx);
     if (eax < 0x1aU) {
         return 0U;
     }
-    eax = 7U;
-    ecx = 0U;
-    /* Sound: CPUID leaf 7 EDX bit 15 indicates Intel hybrid P/E architecture. */
-    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    x86_cpuid_leaf(7U, 0U, &eax, &ebx, &ecx, &edx);
     if ((edx & (1U << 15)) == 0U) {
         return 0U;
     }
-    eax = 0x1aU;
-    ecx = 0U;
-    /* Sound: CPUID leaf 0x1A EAX[31:24] reports native core type (0x40=Core, 0x20=Atom). */
-    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    x86_cpuid_leaf(0x1aU, 0U, &eax, &ebx, &ecx, &edx);
     return (uint8_t)(eax >> 24);
+}
+
+bool arch_x86_cpuid_amd_family(uint32_t *MB_NULLABLE out_family, uint32_t *MB_NULLABLE out_model,
+                               uint32_t *MB_NULLABLE out_stepping) {
+    uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    x86_cpuid_leaf(0U, 0U, &eax, &ebx, &ecx, &edx);
+    /* "AuthenticAMD": EBX='Auth', EDX='enti', ECX='cAMD' */
+    if (eax < 1U || ebx != 0x68747541U || edx != 0x69746e65U || ecx != 0x444d4163U) {
+        return false;
+    }
+    x86_cpuid_leaf(1U, 0U, &eax, &ebx, &ecx, &edx);
+    uint32_t stepping = eax & 0xfU;
+    uint32_t base_model = (eax >> 4) & 0xfU;
+    uint32_t base_fam = (eax >> 8) & 0xfU;
+    uint32_t ext_model = (eax >> 16) & 0xfU;
+    uint32_t ext_fam = (eax >> 20) & 0xffU;
+    uint32_t fam = (base_fam == 0xfU) ? (base_fam + ext_fam) : base_fam;
+    uint32_t model = (base_fam == 0xfU || base_fam == 0x6U) ? ((ext_model << 4) | base_model) : base_model;
+    if (out_family != nullptr) {
+        *out_family = fam;
+    }
+    if (out_model != nullptr) {
+        *out_model = model;
+    }
+    if (out_stepping != nullptr) {
+        *out_stepping = stepping;
+    }
+    return true;
 }
 
 void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes) {
@@ -879,6 +912,14 @@ uint8_t arch_x86_cpuid_hybrid_type(void) {
     return 0U;
 }
 
+bool arch_x86_cpuid_amd_family(uint32_t *MB_NULLABLE out_family, uint32_t *MB_NULLABLE out_model,
+                               uint32_t *MB_NULLABLE out_stepping) {
+    (void)out_family;
+    (void)out_model;
+    (void)out_stepping;
+    return false;
+}
+
 mb_errno_t arch_smp_start_cpu(uint32_t cpu_id, uint64_t hw_id, uint64_t stack_top,
                               uint64_t kernel_root_pa, mb_ap_entry_fn_t MB_NONNULL entry,
                               uint8_t peer_model) {
@@ -1249,6 +1290,14 @@ void arch_ioport_out8(uint16_t port, uint8_t val) {
 
 uint8_t arch_x86_cpuid_hybrid_type(void) {
     return 0U;
+}
+
+bool arch_x86_cpuid_amd_family(uint32_t *MB_NULLABLE out_family, uint32_t *MB_NULLABLE out_model,
+                               uint32_t *MB_NULLABLE out_stepping) {
+    (void)out_family;
+    (void)out_model;
+    (void)out_stepping;
+    return false;
 }
 
 #endif

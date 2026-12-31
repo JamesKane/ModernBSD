@@ -103,6 +103,9 @@ uint8_t arch_ioport_in8(uint16_t port);
 void arch_ioport_out8(uint16_t port, uint8_t val);
 /* Returns 0x40 (P-core), 0x20 (E-core) on x86 hybrid CPUs, or 0 otherwise. */
 uint8_t arch_x86_cpuid_hybrid_type(void);
+/* Returns true on AuthenticAMD x86 CPUs and outputs decoded family/model/stepping. */
+bool arch_x86_cpuid_amd_family(uint32_t *MB_NULLABLE out_family, uint32_t *MB_NULLABLE out_model,
+                               uint32_t *MB_NULLABLE out_stepping);
 void arch_riscv_configure_extensions(uint64_t common_isa, uint32_t cbo_line_bytes);
 bool arch_riscv_has_zicbom(void);
 bool arch_riscv_has_sstc(void);

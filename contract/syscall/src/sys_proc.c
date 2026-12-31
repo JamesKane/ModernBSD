@@ -1018,7 +1018,9 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
         uint64_t mregs[sizeof(ucontext_t) / sizeof(uint64_t)];
         memset(mregs, 0, sizeof(mregs));
         size_t cap_u64 = sizeof(uc->uc_mcontext) / sizeof(uint64_t);
-        arch_tf_to_mcontext_regs(tf, mregs, cap_u64);
+        mb_trapframe_t saved_tf = *tf;
+        arch_tf_set_syscall_ok(&saved_tf, 0ULL, 0ULL, false);
+        arch_tf_to_mcontext_regs(&saved_tf, mregs, cap_u64);
         memcpy(&uc->uc_mcontext, mregs, cap_u64 * sizeof(uint64_t));
         *out_err = arch_copyout(uc, args[0], sizeof(*uc));
         mb_kfree(uc, sizeof(*uc), alignof(ucontext_t));
@@ -1048,7 +1050,9 @@ bool mb_sys_dispatch_proc(mb_proc_t *MB_NONNULL p, uint32_t num,
         uint64_t mregs[sizeof(ucontext_t) / sizeof(uint64_t)];
         memset(mregs, 0, sizeof(mregs));
         size_t cap_u64 = sizeof(uc->uc_mcontext) / sizeof(uint64_t);
-        arch_tf_to_mcontext_regs(tf, mregs, cap_u64);
+        mb_trapframe_t saved_tf = *tf;
+        arch_tf_set_syscall_ok(&saved_tf, 0ULL, 0ULL, false);
+        arch_tf_to_mcontext_regs(&saved_tf, mregs, cap_u64);
         memcpy(&uc->uc_mcontext, mregs, cap_u64 * sizeof(uint64_t));
         mb_errno_t err = arch_copyout(uc, args[0], sizeof(*uc));
         mb_kfree(uc, sizeof(*uc), alignof(ucontext_t));

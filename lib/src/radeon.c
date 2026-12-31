@@ -55,6 +55,7 @@ bool mb_radeon_match_pci(uint16_t vendor, uint16_t device,
     enum mb_radeon_part part = MB_RAD_PART_RAPHAEL;
     switch (device) {
     case MB_RAD_PCI_DEV_RAPHAEL:
+    case MB_RAD_PCI_DEV_GRANITE_RIDGE:
         part = MB_RAD_PART_RAPHAEL;
         break;
     case MB_RAD_PCI_DEV_NAVI22:

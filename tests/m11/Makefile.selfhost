@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# Self-hosted ModernBSD developer workflow Makefile (run by stock FreeBSD make -j4)
+
+.PHONY: all check unit-foundation unit-models archive-verify metrics
+
+all: check unit-foundation unit-models archive-verify metrics
+	@echo "MAKE_SELFHOST_ALL_OK"
+
+check:
+	@echo "[make] running native ModernBSD policy checker (mb-check)"
+	/usr/local/bin/mb-check
+
+unit-foundation:
+	@echo "[make] running native 4-thread libthr foundation suite (mb-test-foundation)"
+	/usr/local/bin/mb-test-foundation
+
+unit-models:
+	@echo "[make] running native 54-model check/ suite (mb-test-models)"
+	/usr/local/bin/mb-test-models
+
+archive-verify:
+	@echo "[make] archiving & verifying ModernBSD source workspace via tar/cmp"
+	rm -rf /tmp/mb-verify && mkdir -p /tmp/mb-verify
+	tar -cf /tmp/mb-src.tar foundation lib machine drivers raw-boundary.tsv Makefile
+	tar -xf /tmp/mb-src.tar -C /tmp/mb-verify
+	cmp drivers/src/b650e.c /tmp/mb-verify/drivers/src/b650e.c
+	cmp lib/src/m11_dev.c /tmp/mb-verify/lib/src/m11_dev.c
+	rm -rf /tmp/mb-verify /tmp/mb-src.tar
+
+metrics:
+	@echo "[make] scanning ModernBSD tree with find/grep/awk"
+	find foundation lib machine drivers -type f | sort > /tmp/mb-files.txt
+	grep -c "SPDX-License-Identifier: BSD-2-Clause" lib/src/m11_dev.c drivers/src/b650e.c > /tmp/mb-spdx.txt
+	awk 'END { if (NR < 5) exit 1; print "files=" NR }' /tmp/mb-files.txt
+	rm -f /tmp/mb-files.txt /tmp/mb-spdx.txt

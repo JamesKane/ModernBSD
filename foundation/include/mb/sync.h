@@ -77,6 +77,7 @@ enum mb_lock_rank : uint8_t {
     MB_RANK_POWER = 38,
     MB_RANK_QCOM = 39,
     MB_RANK_ASMC = 39,
+    MB_RANK_B650E = 39,
     MB_RANK_FENCE = 39,
     MB_RANK_ZONE = 40,
     MB_RANK_EPOCH = 45,

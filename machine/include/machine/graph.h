@@ -105,6 +105,7 @@ enum mb_peer_model : uint8_t {
     MB_PEER_QCOM_RPMH,
     MB_PEER_JH7110_PMU,
     MB_PEER_APPLE_SMC,
+    MB_PEER_ITE_SUPERIO,
 };
 
 enum mb_block_state : uint8_t {

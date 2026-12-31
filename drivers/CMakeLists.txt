@@ -21,6 +21,7 @@ mb_c_module(drivers
     src/qcom.c
     src/jh7110.c
     src/asmc.c
+    src/b650e.c
     src/accel_core.c
     src/fwfb.c
     src/virtio_gpu.c

@@ -99,6 +99,7 @@ static void print_help(void) {
            "  ./mb pftest [isa...]             Run Track C3 pf (pfctl), bridge, vlan, tun/tap, lagg & fuzz_c3\n"
            "  ./mb rvmetaltest [isa...]        Run M9 RISC-V metal, non-IOMMU bounce/cache/quarantine, asymmetric harts & fuzz_m9\n"
            "  ./mb m10test [isa...]            Run M10 remaining boards (OptiPlex AHCI, Z690 USB, Dragon Q8B, VisionFive 2, MacPro6,1) & fuzz_m10\n"
+           "  ./mb devtest [isa...]            Run M11 B650E self-hosted development day suite (separate test disk, native mb-check/models) & fuzz_m11\n"
            "  ./mb bench [--enforce] [isa...]  Run interleaved benchmarks vs stock FreeBSD (Charter D12)\n"
            "  ./mb metalimg [isa...]           Build flashable UEFI GPT images for bare metal\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
@@ -183,6 +184,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "m10test") == 0) {
         return cmd_m10test(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "devtest") == 0) {
+        return cmd_devtest(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "bench") == 0) {
         return cmd_bench(argc - 2, argv + 2);

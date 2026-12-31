@@ -13,6 +13,7 @@
 #include <drivers/block.h>
 #include <lib/geom.h>
 #include <lib/lease.h>
+#include <lib/m11_dev.h>
 #include <mb/types.h>
 
 enum mb_geom_class : uint8_t {
@@ -32,6 +33,7 @@ typedef struct mb_geom_provider {
     bool active;
     bool orphaned;
     bool read_only;
+    mb_dev_ro_latch_t ro_latch;
     enum mb_geom_class cls;
     enum mb_part_kind part_kind;
     uint32_t part_index;
@@ -58,6 +60,12 @@ mb_geom_provider_t *MB_NULLABLE mb_geom_find_by_kind(enum mb_part_kind kind);
                                            mb_geom_provider_t *MB_NULLABLE *MB_NULLABLE out);
 void mb_geom_orphan(mb_geom_provider_t *MB_NONNULL pp);
 void mb_geom_spoil(mb_geom_provider_t *MB_NONNULL pp);
+/*
+ * Irreversibly write-protects internal host disks (nda* / ada*) other than the
+ * active root disk (e.g. "da0" or "nda1" from root_from="ufs:nda1p2").
+ */
+uint32_t mb_geom_protect_internal_disks(const char *MB_NULLABLE root_from);
+size_t mb_geom_format_protected_disks(char *MB_NONNULL buf, size_t cap);
 
 size_t mb_geom_format_confxml(char *MB_NONNULL buf, size_t cap);
 

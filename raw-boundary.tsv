@@ -5,7 +5,7 @@ arch/src/arch_stub.c	20
 arch/src/boot_info.c	2
 arch/src/mmu_ops.c	33
 arch/src/percpu.c	10
-arch/src/platform_hw.c	63
+arch/src/platform_hw.c	61
 arch/src/trap.c	1
 arch/src/user.c	9
 core/debug/debug.c	1

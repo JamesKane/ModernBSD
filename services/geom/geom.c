@@ -9,6 +9,7 @@
 
 #include <arch/percpu.h>
 #include <core/mem.h>
+#include <core/sysctl.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <services/geom.h>
@@ -51,6 +52,7 @@ static mb_geom_provider_t *MB_NULLABLE alloc_provider_slot(const char *MB_NONNUL
             mb_geom_provider_t *pp = &g_providers[i];
             memset(pp, 0, sizeof(*pp));
             pp->active = true;
+            mb_dev_ro_latch_init(&pp->ro_latch, false);
             size_t nl = strnlen(name, sizeof(pp->name) - 1U);
             memcpy(pp->name, name, nl);
             pp->name[nl] = '\0';
@@ -107,9 +109,17 @@ mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd, ui
         mb_gate_leave(&pp->gate);
         return MB_ENXIO;
     }
-    if (cmd == MB_BIO_WRITE && pp->read_only) {
+    if (cmd == MB_BIO_WRITE) {
+        if (pp->read_only || mb_is_err(mb_dev_ro_latch_try_write(&pp->ro_latch))) {
+            mb_gate_leave(&pp->gate);
+            return MB_EROFS;
+        }
+    } else if (cmd == MB_BIO_FLUSH &&
+               (pp->read_only ||
+                atomic_load_explicit(&pp->ro_latch.protect_latched, memory_order_acquire))) {
+        /* Never issue even a flush command to a protected read-only host disk. */
         mb_gate_leave(&pp->gate);
-        return MB_EROFS;
+        return MB_OK;
     }
     if (cmd != MB_BIO_FLUSH) {
         if (buf == nullptr || len == 0U || byte_off > pp->media_size ||
@@ -194,7 +204,13 @@ static void taste_provider(mb_geom_provider_t *MB_NONNULL disk) MB_REQUIRES(!&g_
         pp->sector_size = ss;
         pp->byte_offset = pe->start_lba * (uint64_t)ss;
         pp->media_size = pe->sector_count * (uint64_t)ss;
-        pp->read_only = disk->read_only;
+        bool child_ro = disk->read_only;
+        mb_dev_ro_latch_retaste(&disk->ro_latch, &child_ro);
+        pp->read_only = child_ro;
+        if (child_ro &&
+            atomic_load_explicit(&disk->ro_latch.protect_latched, memory_order_acquire)) {
+            mb_dev_ro_latch_protect(&pp->ro_latch);
+        }
         pp->parent = disk;
         mb_devfs_register_geom(pp->name, pp);
 
@@ -214,6 +230,10 @@ static void taste_provider(mb_geom_provider_t *MB_NONNULL disk) MB_REQUIRES(!&g_
                 lp->byte_offset = 0ULL;
                 lp->media_size = pp->media_size;
                 lp->read_only = pp->read_only;
+                if (pp->read_only &&
+                    atomic_load_explicit(&pp->ro_latch.protect_latched, memory_order_acquire)) {
+                    mb_dev_ro_latch_protect(&lp->ro_latch);
+                }
                 lp->parent = pp;
                 mb_devfs_register_geom(lp->name, lp);
             }
@@ -319,6 +339,7 @@ static void geom_on_disk_attach(mb_block_dev_t *MB_NONNULL dev) MB_REQUIRES(!&g_
     pp->media_size = dev->media_size;
     pp->sector_size = dev->sector_size;
     pp->read_only = dev->read_only;
+    mb_dev_ro_latch_init(&pp->ro_latch, dev->read_only);
     pp->bdev = dev;
     mb_devfs_register_geom(pp->name, pp);
     taste_provider(pp);
@@ -331,8 +352,96 @@ static void geom_on_disk_detach(mb_block_dev_t *MB_NONNULL dev) MB_REQUIRES(!&g_
     }
 }
 
+static mb_errno_t geom_sysctl_protected(void *MB_NULLABLE opaque, uint32_t arg,
+                                        mb_sysctl_req_t *MB_NONNULL req,
+                                        mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+    (void)opaque;
+    (void)arg;
+    char buf[256] = {};
+    (void)mb_geom_format_protected_disks(buf, sizeof(buf));
+    return mb_sysctl_out_str(req, buf);
+}
+
+static const mb_sysctl_desc_t g_geom_prot_sysctl = {
+    .name = "kern.geom.protected_disks",
+    .descr = "Internal host disks locked read-only (EROFS latch)",
+    .type = MB_SYSCTL_STRING,
+    .flags = MB_SYSCTL_RD,
+    .handler = geom_sysctl_protected,
+};
+
+uint32_t mb_geom_protect_internal_disks(const char *MB_NULLABLE root_from)
+    MB_REQUIRES(!&g_geom_lock) {
+    char root_disk[32] = {};
+    mb_dev_extract_root_disk(root_from, root_disk, sizeof(root_disk));
+
+    uint32_t count = 0U;
+    mb_spin_lock(&g_geom_lock);
+    for (size_t i = 0U; i < GEOM_MAX_PROVIDERS; i++) {
+        mb_geom_provider_t *disk = &g_providers[i];
+        if (!disk->active || disk->orphaned || disk->cls != MB_GEOM_DISK) {
+            continue;
+        }
+        if (!mb_dev_disk_is_protected(true, disk->name, root_disk)) {
+            continue;
+        }
+        disk->read_only = true;
+        mb_dev_ro_latch_protect(&disk->ro_latch);
+        count++;
+        /* Propagate irreversible RO latch to all child PART and LABEL providers. */
+        for (size_t j = 0U; j < GEOM_MAX_PROVIDERS; j++) {
+            mb_geom_provider_t *ch = &g_providers[j];
+            if (!ch->active || ch->orphaned) {
+                continue;
+            }
+            if (ch->parent == disk || (ch->parent != nullptr && ch->parent->parent == disk)) {
+                ch->read_only = true;
+                mb_dev_ro_latch_protect(&ch->ro_latch);
+            }
+        }
+    }
+    mb_spin_unlock(&g_geom_lock);
+
+    if (count > 0U) {
+        char list[256] = {};
+        (void)mb_geom_format_protected_disks(list, sizeof(list));
+        mb_logf("  geom: write-protected %u internal host disk(s) (EROFS latch): %s (root=%s)\n",
+                (unsigned int)count, list, root_disk[0] != '\0' ? root_disk : "none");
+    }
+    return count;
+}
+
+size_t mb_geom_format_protected_disks(char *MB_NONNULL buf, size_t cap) MB_REQUIRES(!&g_geom_lock) {
+    if (cap == 0U) {
+        return 0U;
+    }
+    buf[0] = '\0';
+    size_t pos = 0U;
+    mb_spin_lock(&g_geom_lock);
+    for (size_t i = 0U; i < GEOM_MAX_PROVIDERS; i++) {
+        const mb_geom_provider_t *pp = &g_providers[i];
+        if (!pp->active || pp->orphaned || pp->cls != MB_GEOM_DISK) {
+            continue;
+        }
+        if (!atomic_load_explicit(&pp->ro_latch.protect_latched, memory_order_acquire)) {
+            continue;
+        }
+        if (pos > 0U && pos + 1U < cap) {
+            buf[pos++] = ',';
+        }
+        size_t nl = strlen(pp->name);
+        for (size_t k = 0U; k < nl && pos + 1U < cap; k++) {
+            buf[pos++] = pp->name[k];
+        }
+    }
+    buf[pos] = '\0';
+    mb_spin_unlock(&g_geom_lock);
+    return pos;
+}
+
 void mb_geom_init(void) {
     mb_block_set_callbacks(geom_on_disk_attach, geom_on_disk_detach);
+    (void)mb_sysctl_register(&g_geom_prot_sysctl, nullptr);
 }
 
 static size_t append_str(char *MB_NONNULL buf, size_t cap, size_t pos, const char *MB_NONNULL s) {
@@ -378,13 +487,14 @@ size_t mb_geom_format_confxml(char *MB_NONNULL buf, size_t cap) MB_REQUIRES(!&g_
         if (!pp->active || pp->orphaned || pp->cls != MB_GEOM_DISK) {
             continue;
         }
+        const char *mode_str = pp->read_only ? "r1w0e0" : "r1w1e1";
         char line[256];
         mb_snprintf(line, sizeof(line),
                     "    <geom id=\"0x10%zu\"><class ref=\"0x1\"/><name>%s</name><rank>1</rank>\n"
-                    "      <provider id=\"0x20%zu\"><geom ref=\"0x10%zu\"/><mode>r1w1e1</mode>"
+                    "      <provider id=\"0x20%zu\"><geom ref=\"0x10%zu\"/><mode>%s</mode>"
                     "<name>%s</name><mediasize>%llu</mediasize><sectorsize>%u</sectorsize>"
                     "</provider>\n    </geom>\n",
-                    i, pp->name, i, i, pp->name, (unsigned long long)pp->media_size,
+                    i, pp->name, i, i, mode_str, pp->name, (unsigned long long)pp->media_size,
                     (unsigned int)pp->sector_size);
         pos = append_str(buf, cap, pos, line);
     }

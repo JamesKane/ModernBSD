@@ -756,6 +756,12 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     mb_rctl_init();
     mb_vfs_init();
     init_pci_and_geom();
+    {
+        const char *prot_env = arch_boot_kenv_find(info, "hw.block.protect_internal");
+        if (prot_env != nullptr && prot_env[0] == '1') {
+            (void)mb_geom_protect_internal_disks(root_from);
+        }
+    }
     if (mb_geom_find("vtbd0") != nullptr) {
         mb_devctl_notify("+vtbd0 at slot=1 function=0 on pci0\n");
     }

@@ -28,9 +28,10 @@
 /* ---------------- PCI Vendor/Device IDs & Parts ---------------- */
 
 constexpr uint16_t MB_RAD_PCI_VENDOR_AMD = 0x1002U;
-constexpr uint16_t MB_RAD_PCI_DEV_RAPHAEL = 0x164eU; /* Radeon 610M (RDNA2 APU, X870E) */
-constexpr uint16_t MB_RAD_PCI_DEV_NAVI22 = 0x73dfU;  /* RX 6700/6750 XT (RDNA2 dGPU, Z690) */
-constexpr uint16_t MB_RAD_PCI_DEV_TAHITI = 0x6798U;  /* FirePro D700 / HD 7970 (SI GCN 1.0) */
+constexpr uint16_t MB_RAD_PCI_DEV_RAPHAEL = 0x164eU;       /* Radeon 610M (RDNA2 APU, X870E) */
+constexpr uint16_t MB_RAD_PCI_DEV_GRANITE_RIDGE = 0x13c0U; /* Radeon 610M (RDNA2 APU, B650E 9700X) */
+constexpr uint16_t MB_RAD_PCI_DEV_NAVI22 = 0x73dfU;        /* RX 6700/6750 XT (RDNA2 dGPU, Z690) */
+constexpr uint16_t MB_RAD_PCI_DEV_TAHITI = 0x6798U;        /* FirePro D700 / HD 7970 (SI GCN 1.0) */
 
 enum mb_radeon_part : uint8_t {
     MB_RAD_PART_RAPHAEL = 0,

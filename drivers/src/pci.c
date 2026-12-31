@@ -21,6 +21,7 @@
 #include <drivers/sound.h>
 #include <drivers/usb.h>
 #include <lib/m10_boards.h>
+#include <lib/m11_dev.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <mb/mmio.h>
@@ -53,10 +54,12 @@ static const mb_lease_ops_t g_pci_bus_lease_ops = {
     .destroy = nullptr,
 };
 
-constexpr size_t PCI_MAX_DEVS = 64U;
+constexpr size_t PCI_MAX_DEVS = 128U;
 static mb_lease_t *MB_NULLABLE g_pci_bus_lease = nullptr;
 static mb_pci_dev_t g_pci_devs[PCI_MAX_DEVS];
 static size_t g_pci_dev_count = 0U;
+static uint32_t g_pci_hda_units = 0U;
+static uint32_t g_pci_xhci_units = 0U;
 
 size_t mb_pci_dev_count(void) {
     return g_pci_dev_count;
@@ -246,18 +249,37 @@ static bool is_intel_nic(uint16_t vid, uint16_t did) {
     }
 }
 
-static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base, uint8_t max_bus,
-                         uint8_t *MB_NONNULL visited_mask) {
-    if (bus >= max_bus || bus >= 8U || (*visited_mask & (1U << bus)) != 0U) {
+static bool bus_visited(const uint64_t visited[MB_NONNULL static 4], uint8_t bus) {
+    return (visited[bus >> 6] & (1ULL << (bus & 63U))) != 0ULL;
+}
+
+static void mark_bus_visited(uint64_t visited[MB_NONNULL static 4], uint8_t bus) {
+    visited[bus >> 6] |= (1ULL << (bus & 63U));
+}
+
+static void scan_pci_bus(uint8_t bus, mb_paddr_t ecam_pa, uint32_t max_bus,
+                         uint64_t visited[MB_NONNULL static 4]) {
+    if ((uint32_t)bus >= max_bus || bus_visited(visited, bus) || g_pci_bus_lease == nullptr) {
         return;
     }
-    *visited_mask |= (uint8_t)(1U << bus);
+    mark_bus_visited(visited, bus);
+
+    /* Map just this bus's 1 MiB ECAM slice on demand so 256-bus systems (e.g. AM5 B650E
+     * internal PCIe root bridges on high bus numbers) don't exhaust kernel dynamic VA. */
+    char bname[16];
+    mb_snprintf(bname, sizeof(bname), "ecam-b%u", (unsigned int)bus);
+    mb_live_regs_t bus_regs = {};
+    if (mb_is_err(mb_lease_grant_regs(g_pci_bus_lease, bname,
+                                      (mb_paddr_t){ ecam_pa.raw + ((uint64_t)bus << 20) },
+                                      0x100000U, MB_MEM_DEVICE, &bus_regs))) {
+        return;
+    }
 
     for (uint8_t dev = 0U; dev < 32U; dev++) {
         for (uint8_t func = 0U; func < 8U; func++) {
-            uint64_t fn_off = ((uint64_t)bus << 20) | ((uint64_t)dev << 15) | ((uint64_t)func << 12);
+            uint64_t fn_off = ((uint64_t)dev << 15) | ((uint64_t)func << 12);
             mb_live_regs_t fn_regs = {
-                .base = { ecam_base->base.raw + fn_off },
+                .base = { bus_regs.base.raw + fn_off },
                 .size = 4096U,
             };
             mb_live_regs_acquire(&fn_regs);
@@ -294,8 +316,8 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
             if (pd->hdr_type == 1U) {
                 set_drv_name(pd, "pcib", bus);
                 uint8_t sec_bus = mb_pci_cfg_read8(pd, 0x19U);
-                if (sec_bus > bus && sec_bus < max_bus && sec_bus < 8U) {
-                    scan_pci_bus(sec_bus, ecam_base, max_bus, visited_mask);
+                if (sec_bus > bus && (uint32_t)sec_bus < max_bus) {
+                    scan_pci_bus(sec_bus, ecam_pa, max_bus, visited);
                 }
                 if (func == 0U && (hdr & 0x80U) == 0U) {
                     break;
@@ -342,7 +364,7 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
                 }
             } else if (pd->class_code == 0x04U && pd->subclass == 0x03U) {
                 if (mb_is_ok(mb_hda_attach(pd))) {
-                    set_drv_name(pd, "hdac", 0U);
+                    set_drv_name(pd, "hdac", g_pci_hda_units++);
                 }
             } else if (pd->class_code == 0x01U && pd->subclass == 0x08U && pd->progif == 0x02U) {
                 uint32_t u = (uint32_t)mb_nvme_count();
@@ -365,7 +387,7 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
                                                 : "em");
                     set_drv_name(pd, dn, 0U);
                 }
-            } else if (vid == 0x10ecU && (did == 0x8125U || did == 0x8126U || did == 0x8168U)) {
+            } else if (mb_rge_is_supported_pci(vid, did)) {
                 if (mb_is_ok(mb_rge_attach(pd))) {
                     set_drv_name(pd, (did == 0x8168U) ? "re" : "rge", 0U);
                 }
@@ -376,13 +398,17 @@ static void scan_pci_bus(uint8_t bus, const mb_live_regs_t *MB_NONNULL ecam_base
                 }
             } else if (pd->class_code == 0x0cU && pd->subclass == 0x03U && pd->progif == 0x30U) {
                 if (mb_is_ok(mb_xhci_attach(pd))) {
-                    set_drv_name(pd, "xhci", 0U);
+                    set_drv_name(pd, "xhci", g_pci_xhci_units++);
                 }
             } else if (pd->class_code == 0x08U && pd->subclass == 0x05U) {
                 uint32_t u = (uint32_t)mb_sdhci_count();
                 if (mb_is_ok(mb_sdhci_attach_pci(pd))) {
                     set_drv_name(pd, "sdhci_pci", u);
                 }
+            } else if (mb_nv_match_pci(vid, did, nullptr)) {
+                /* Identify NVIDIA Ada/Blackwell (e.g. RTX 5070 Ti) cleanly without
+                 * disturbing UEFI GOP simpledrm until Track G7 (Nova) attaches. */
+                set_drv_name(pd, "vgapci", 0U);
             }
 
             if (func == 0U && (hdr & 0x80U) == 0U) {
@@ -401,25 +427,17 @@ mb_errno_t mb_pci_init(mb_paddr_t ecam_pa, uint64_t ecam_size) {
         return err;
     }
 
-    /* Map up to 8 buses (8 MiB) of ECAM if available (supports bus 0 + PCIe root ports). */
-    uint64_t map_sz = (ecam_size >= 0x800000ULL) ? 0x800000ULL : (ecam_size & ~0xfffffULL);
-    if (map_sz < 0x100000ULL) {
-        map_sz = 0x100000ULL;
-    }
-    uint8_t max_bus = (uint8_t)(map_sz / 0x100000ULL);
-
-    mb_live_regs_t ecam_regs = {};
-    err = mb_lease_grant_regs(g_pci_bus_lease, "ecam", ecam_pa, (size_t)map_sz, MB_MEM_DEVICE,
-                              &ecam_regs);
-    if (mb_is_err(err)) {
-        mb_lease_end(g_pci_bus_lease, MB_END_FAILED);
-        return err;
+    uint32_t max_bus = (uint32_t)(ecam_size / 0x100000ULL);
+    if (max_bus > 256U) {
+        max_bus = 256U;
     }
     mb_lease_mark_live(g_pci_bus_lease);
 
     g_pci_dev_count = 0U;
-    uint8_t visited = 0U;
-    scan_pci_bus(0U, &ecam_regs, max_bus, &visited);
+    g_pci_hda_units = 0U;
+    g_pci_xhci_units = 0U;
+    uint64_t visited[4] = {};
+    scan_pci_bus(0U, ecam_pa, max_bus, visited);
     return MB_OK;
 }
 
@@ -455,7 +473,8 @@ mb_errno_t mb_pci_register_driver(const mb_pci_driver_ops_t *MB_NONNULL drv,
     uint32_t unit = 0U;
     for (size_t i = 0U; i < g_pci_dev_count; i++) {
         mb_pci_dev_t *pd = &g_pci_devs[i];
-        if (pd->driver_name[0] != '\0') {
+        if (pd->driver_name[0] != '\0' && strcmp(pd->driver_name, "none") != 0 &&
+            strcmp(pd->driver_name, "vgapci") != 0) {
             continue;
         }
         if (drv->match(pd)) {
@@ -479,8 +498,7 @@ void mb_pci_unregister_driver(const mb_pci_driver_ops_t *MB_NONNULL drv) {
     }
     for (size_t i = 0U; i < g_pci_dev_count; i++) {
         if (strcmp(g_pci_devs[i].driver_name, drv->name) == 0) {
-            g_pci_devs[i].driver_name[0] = '\0';
-            g_pci_devs[i].driver_unit = 0U;
+            set_drv_name(&g_pci_devs[i], "none", 0U);
         }
     }
 }

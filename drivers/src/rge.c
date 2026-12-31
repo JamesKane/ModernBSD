@@ -14,6 +14,7 @@
 #include <core/mem.h>
 #include <drivers/net.h>
 #include <drivers/pci.h>
+#include <lib/m11_dev.h>
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <mb/mmio.h>
@@ -36,6 +37,8 @@ constexpr uint32_t RGE_ISR0 = 0x003cU;
 constexpr uint32_t RGE_RDSAR_LO = 0x00e4U;
 constexpr uint32_t RGE_RDSAR_HI = 0x00e8U;
 constexpr uint32_t RGE_RMS = 0x00daU;
+constexpr uint32_t RGE_BACKUP_MAC0 = 0x19e0U;
+constexpr uint32_t RGE_EXT_CHIP_ID = 0x60b0U;
 
 constexpr uint32_t RGE_DESC_OWN = 0x80000000U;
 constexpr uint32_t RGE_DESC_EOR = 0x40000000U;
@@ -391,14 +394,37 @@ mb_errno_t mb_rge_attach(const mb_pci_dev_t *MB_NONNULL d) {
         mb_platform_cpu_relax();
     }
 
-    uint32_t idr0 = rge_r32(r, RGE_IDR0);
-    uint32_t idr4 = rge_r32(r, RGE_IDR4);
-    r->nic.mac[0] = (uint8_t)(idr0 & 0xffU);
-    r->nic.mac[1] = (uint8_t)((idr0 >> 8) & 0xffU);
-    r->nic.mac[2] = (uint8_t)((idr0 >> 16) & 0xffU);
-    r->nic.mac[3] = (uint8_t)((idr0 >> 24) & 0xffU);
-    r->nic.mac[4] = (uint8_t)(idr4 & 0xffU);
-    r->nic.mac[5] = (uint8_t)((idr4 >> 8) & 0xffU);
+    uint32_t txcfg = rge_r32(r, RGE_TXCFG);
+    uint32_t ext_id = (bar_sz >= 0x7000U && ((txcfg >> 20) & 0x7cfU) == 0x7c8U)
+                          ? rge_r32(r, RGE_EXT_CHIP_ID)
+                          : 0xffffffffU;
+    enum mb_rge_chip chip = mb_rge_decode_xid(d->device_id, txcfg, ext_id);
+    mb_snprintf(r->nic.desc, sizeof(r->nic.desc), "%s PCIe Controller", mb_rge_chip_name(chip));
+
+    /* Prefer 8125-family backup factory MAC at 0x19E0-0x19E5 when valid, else IDR0/IDR4. */
+    bool mac_valid = false;
+    if (!is_re && bar_sz >= 0x2000U) {
+        uint8_t bmac[6] = {};
+        for (uint32_t i = 0U; i < 6U; i++) {
+            bmac[i] = rge_r8(r, RGE_BACKUP_MAC0 + i);
+        }
+        bool all_zero = (bmac[0] | bmac[1] | bmac[2] | bmac[3] | bmac[4] | bmac[5]) == 0U;
+        bool all_ff = (bmac[0] & bmac[1] & bmac[2] & bmac[3] & bmac[4] & bmac[5]) == 0xffU;
+        if (!all_zero && !all_ff && (bmac[0] & 1U) == 0U) {
+            memcpy(r->nic.mac, bmac, 6U);
+            mac_valid = true;
+        }
+    }
+    if (!mac_valid) {
+        uint32_t idr0 = rge_r32(r, RGE_IDR0);
+        uint32_t idr4 = rge_r32(r, RGE_IDR4);
+        r->nic.mac[0] = (uint8_t)(idr0 & 0xffU);
+        r->nic.mac[1] = (uint8_t)((idr0 >> 8) & 0xffU);
+        r->nic.mac[2] = (uint8_t)((idr0 >> 16) & 0xffU);
+        r->nic.mac[3] = (uint8_t)((idr0 >> 24) & 0xffU);
+        r->nic.mac[4] = (uint8_t)(idr4 & 0xffU);
+        r->nic.mac[5] = (uint8_t)((idr4 >> 8) & 0xffU);
+    }
 
     if (mb_is_err(mb_dma_alloc_coherent(lease, &r->view, 4096U, &r->rx_ring_dma)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &r->view, 4096U, &r->tx_ring_dma)) ||

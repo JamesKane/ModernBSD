@@ -66,6 +66,7 @@ typedef struct {
 static_assert(sizeof(hda_rirb_entry_t) == 8U);
 
 typedef struct {
+    uint32_t unit;
     mb_pci_dev_t pci;
     mb_lease_t *MB_NONNULL lease;
     mb_memview_t view;
@@ -99,7 +100,9 @@ typedef struct {
     mb_sound_dev_t sdev;
 } hda_ctrl_t;
 
-static hda_ctrl_t *MB_NULLABLE g_hda = nullptr;
+constexpr size_t HDA_MAX_UNITS = 4U;
+static hda_ctrl_t *MB_NULLABLE g_hda_units[HDA_MAX_UNITS];
+static uint32_t g_hda_count = 0U;
 
 static inline uint8_t hda_r8(const hda_ctrl_t *MB_NONNULL h, uint32_t off) {
     mb_live_regs_acquire(&h->regs);
@@ -267,8 +270,8 @@ static void hda_stop_lease(mb_lease_t *MB_NONNULL lease, void *MB_NULLABLE drv_s
 static void hda_destroy_lease(void *MB_NULLABLE drv_state) {
     hda_ctrl_t *h = (hda_ctrl_t *)drv_state;
     if (h != nullptr) {
-        if (g_hda == h) {
-            g_hda = nullptr;
+        if (h->unit < HDA_MAX_UNITS && g_hda_units[h->unit] == h) {
+            g_hda_units[h->unit] = nullptr;
         }
         mb_kfree(h, sizeof(hda_ctrl_t), alignof(hda_ctrl_t));
     }
@@ -460,11 +463,14 @@ static const mb_sound_ops_t g_hda_ops = {
 };
 
 mb_errno_t mb_hda_attach(const mb_pci_dev_t *MB_NONNULL d) {
-    if (g_hda != nullptr || d->bar_is_io[0] || d->bar_pa[0] == 0ULL) {
+    if (g_hda_count >= HDA_MAX_UNITS || d->bar_is_io[0] || d->bar_pa[0] == 0ULL) {
         return MB_ENOENT;
     }
+    uint32_t unit = g_hda_count;
+    char devname[16];
+    mb_snprintf(devname, sizeof(devname), "hdac%u", (unsigned int)unit);
     mb_lease_t *lease = nullptr;
-    mb_errno_t err = mb_lease_create("hdac0", d->bus_lease, &g_hda_lease_ops, &lease);
+    mb_errno_t err = mb_lease_create(devname, d->bus_lease, &g_hda_lease_ops, &lease);
     if (mb_is_err(err)) {
         return err;
     }
@@ -474,6 +480,7 @@ mb_errno_t mb_hda_attach(const mb_pci_dev_t *MB_NONNULL d) {
         return MB_ENOMEM;
     }
     memset(h, 0, sizeof(*h));
+    h->unit = unit;
     h->pci = *d;
     h->lease = lease;
     h->view = mb_memview_for_pci(d->bus, d->dev, d->func);
@@ -524,7 +531,7 @@ mb_errno_t mb_hda_attach(const mb_pci_dev_t *MB_NONNULL d) {
         mb_is_err(mb_dma_alloc_coherent(lease, &h->view, 4096U, &h->rirb_dma)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &h->view, 4096U, &h->bdl_dma)) ||
         mb_is_err(mb_dma_alloc_coherent(lease, &h->view, 4096U, &h->pcm_dma)) ||
-        mb_is_err(mb_pci_setup_irq(&h->pci, lease, "hdac0", hda_irq_handler, h, &h->is_msix))) {
+        mb_is_err(mb_pci_setup_irq(&h->pci, lease, devname, hda_irq_handler, h, &h->is_msix))) {
         mb_lease_end(lease, MB_END_FAILED);
         return MB_EIO;
     }
@@ -577,7 +584,7 @@ mb_errno_t mb_hda_attach(const mb_pci_dev_t *MB_NONNULL d) {
     sd->min_rate_hz = 8000U;
     sd->max_rate_hz = 192000U;
     sd->max_channels = 2U;
-    memcpy(sd->name, "hdac0", 6U);
+    mb_snprintf(sd->name, sizeof(sd->name), "%s", devname);
     mb_snprintf(sd->desc, sizeof(sd->desc), "Intel HD Audio (%04x:%04x codec=%08x)",
                 (unsigned int)d->vendor_id, (unsigned int)d->device_id,
                 (unsigned int)h->codec_vendor_id);
@@ -594,7 +601,8 @@ mb_errno_t mb_hda_attach(const mb_pci_dev_t *MB_NONNULL d) {
     }
 
     mb_lease_mark_live(lease);
-    g_hda = h;
+    g_hda_units[unit] = h;
+    g_hda_count++;
 
     mb_logf("  sound: %s -> pcm%u (%s, iss=%u oss=%u codecs=0x%x vid=%08x dac=%u adc=%u, %s%s)\n",
             sd->name, (unsigned int)sd->unit, sd->busid, (unsigned int)h->iss, (unsigned int)h->oss,

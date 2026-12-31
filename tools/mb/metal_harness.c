@@ -119,7 +119,11 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
     bool add_track_h = (iommu_mode == 4);
     bool add_m10 = (iommu_mode == 6);
     bool add_z690_usb_root = (iommu_mode == 7);
-    int eff_iommu = (add_virtio_gpu || add_track_h || add_m10 || add_z690_usb_root) ? 0 : iommu_mode;
+    bool add_m11_dev = (iommu_mode == 8);
+    int eff_iommu = add_m11_dev
+                        ? ((isa == ISA_AMD64) ? 1 : 0)
+                        : ((add_virtio_gpu || add_track_h || add_m10 || add_z690_usb_root) ? 0
+                                                                                           : iommu_mode);
     switch (isa) {
     case ISA_AMD64:
         qbin = "qemu-system-x86_64";
@@ -169,6 +173,11 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
                                "-device usb-tablet,bus=xhci0.0 "
                                "-device usb-audio,bus=xhci0.0,audiodev=snd0 ");
     }
+    if (add_m11_dev) {
+        ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
+                               " -audiodev none,id=snd0 "
+                               "-device intel-hda -device hda-duplex,audiodev=snd0 ");
+    }
     if (add_m10 && nvme2_disk != nullptr) {
         ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
                                " -device ich9-ahci,id=ahci0 "
@@ -183,8 +192,8 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
         ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
                                " -drive if=none,id=nv2,format=raw,file='%s' "
                                "-device nvme,serial=mb1,id=nvme1 "
-                               "-device nvme-ns,drive=nv2,bus=nvme1 ",
-                               nvme2_disk);
+                               "-device nvme-ns,drive=nv2,bus=nvme1%s ",
+                               nvme2_disk, add_m11_dev ? ",bootindex=0" : "");
     }
     if (usb_disk != nullptr) {
         ep += (size_t)snprintf(extra_devs + ep, sizeof(extra_devs) - ep,
@@ -232,7 +241,7 @@ static bool launch_metal_vm(mb_isa_t isa, const char *work_dir, const char *root
              "-device virtio-rng-pci "
              "%s -serial stdio 2>'%s'",
              qbin, qmach, iommu_dev, code_fd, vars_fd, root_disk,
-             add_z690_usb_root ? "" : ",bootindex=0", extra_devs, qlog_path);
+             (add_z690_usb_root || add_m11_dev) ? "" : ",bootindex=0", extra_devs, qlog_path);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -3031,6 +3040,309 @@ int cmd_m10test(int argc, char **argv) {
     return 0;
 }
 
+/* ---------------- `./mb devtest [isa...]` (Milestone M11 Development Machine) ---------------- */
+
+static int devtest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        return 1;
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/devtest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    /* Cross-compile native FreeBSD ModernBSD self-hosting dev tools + mirror packages:
+     *   - mb-check:           real tools/mb/check.c + util.c
+     *   - mb-test-foundation: real 4-thread libthr/umtx tests/test_foundation.c
+     *   - mb-test-models:     real 54-model check/ concurrency suite (58 planted bugs)
+     *   - pkg-static / mbhello for local pkg mirror */
+    const char *tgt = freebsd_clang_target(isa);
+    char bin_check[PATH_MAX], bin_found[PATH_MAX], bin_models[PATH_MAX];
+    char bin_pkg[PATH_MAX], bin_hello[PATH_MAX];
+    snprintf(bin_check, sizeof(bin_check), "%s/%s/mb-check", cwd, work);
+    snprintf(bin_found, sizeof(bin_found), "%s/%s/mb-test-foundation", cwd, work);
+    snprintf(bin_models, sizeof(bin_models), "%s/%s/mb-test-models", cwd, work);
+    snprintf(bin_pkg, sizeof(bin_pkg), "%s/%s/pkg-static", cwd, work);
+    snprintf(bin_hello, sizeof(bin_hello), "%s/%s/mbhello", cwd, work);
+
+    char cc_cmd[8192];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -std=c23 -O2 -Wall -Wextra -Werror "
+             "-Itools/mb tests/m11/mb_selfhost_check.c tools/mb/check.c tools/mb/util.c -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -std=c23 -O2 -Wall -Wextra -Werror "
+             "-Ifoundation/include -Ifoundation/generated -Icontract/abi/generated "
+             "tests/test_foundation.c contract/abi/generated/syscalls.c "
+             "foundation/src/mem.c foundation/src/sync.c foundation/src/log.c -lpthread -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -std=c23 -O2 -DMB_DEBUG=1 "
+             "-Ifoundation/include -Ifoundation/generated -Iarch/include -Imachine/include "
+             "-Icore/include -Ilib/include -Icheck/include "
+             "tests/test_models.c check/src/checker.c core/mem/shootdown.c core/mem/zone.c "
+             "lib/src/lease.c lib/src/epoch.c lib/src/power.c lib/src/accel.c lib/src/input.c "
+             "lib/src/sound.c lib/src/kld.c lib/src/panthor.c lib/src/radeon.c lib/src/i915.c "
+             "lib/src/jail.c lib/src/security.c lib/src/pf.c lib/src/dma_safety.c lib/src/qcom.c "
+             "lib/src/m10_boards.c lib/src/m11_dev.c lib/src/sched.c foundation/src/sync.c "
+             "foundation/src/log.c -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "tests/m5/pkg_static.c -o '%s' && "
+             "clang --target=%s --sysroot='%s/root' -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "tests/m5/mbhello.c -o '%s'",
+             tgt, fb.oracle_dir, bin_check, tgt, fb.oracle_dir, bin_found, tgt, fb.oracle_dir,
+             bin_models, tgt, fb.oracle_dir, bin_pkg, tgt, fb.oracle_dir, bin_hello);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "error: devtest (%s) failed to cross-compile native FreeBSD dev tools\n",
+                isa_name(isa));
+        return 1;
+    }
+
+    char mirror_dir[PATH_MAX], pkg_cmd[4096];
+    snprintf(mirror_dir, sizeof(mirror_dir), "%s/%s/mirror", cwd, work);
+    snprintf(pkg_cmd, sizeof(pkg_cmd),
+             "mkdir -p '%s/Latest' '%s/All' '%s/sp/usr/local/sbin' '%s/sh/usr/local/bin' && "
+             "cp '%s' '%s/sp/usr/local/sbin/pkg-static' && chmod 0755 '%s/sp/usr/local/sbin/pkg-static' && "
+             "tar -cf '%s/Latest/pkg.pkg' -C '%s/sp' usr/local/sbin/pkg-static && "
+             "cp '%s' '%s/sh/usr/local/bin/mbhello' && chmod 0755 '%s/sh/usr/local/bin/mbhello' && "
+             "tar -cf '%s/All/mbhello-1.0.pkg' -C '%s/sh' usr/local/bin/mbhello && "
+             "printf 'MODERNBSD_MIRROR_OK\\n' > '%s/test.txt'",
+             mirror_dir, mirror_dir, mirror_dir, mirror_dir, bin_pkg, mirror_dir, mirror_dir,
+             mirror_dir, mirror_dir, bin_hello, mirror_dir, mirror_dir, mirror_dir, mirror_dir,
+             mirror_dir);
+    if (run_sh(pkg_cmd) != 0) {
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX], raw_tsv_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    snprintf(raw_tsv_path, sizeof(raw_tsv_path), "%s/%s/raw-boundary.tsv", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rcconf[] =
+        "hostname=\"b650e-dev\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\n"
+        "devd_enable=\"NO\"\n"
+        "cron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\n"
+        "background_fsck=\"NO\"\n"
+        "fsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\n"
+        "entropy_file=\"NO\"\n"
+        "growfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\n"
+        "hostid_enable=\"NO\"\n"
+        "cleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\n"
+        "savecore_enable=\"NO\"\n"
+        "dumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\n"
+        "update_motd=\"NO\"\n";
+    static const char k_raw_tsv[] =
+        "# Self-hosted ModernBSD zero-ceiling workspace raw-boundary table.\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rcconf, strlen(k_rcconf)) ||
+        !write_file_all(raw_tsv_path, k_raw_tsv, strlen(k_raw_tsv))) {
+        return 1;
+    }
+
+    char mb_mf[8192];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./boot/kernel/amdgpu.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/modules/amdgpu.ko\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./usr/local type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/local/bin type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/local/bin/mb-check type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./usr/local/bin/mb-test-foundation type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./usr/local/bin/mb-test-models type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./usr/src type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/raw-boundary.tsv type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./usr/src/modernbsd/Makefile type=file uname=root gname=wheel mode=0644 contents=%s/tests/m11/Makefile.selfhost\n"
+             "./usr/src/modernbsd/foundation type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/foundation/include type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/foundation/include/mb type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/foundation/include/mb/types.h type=file uname=root gname=wheel mode=0644 contents=%s/foundation/include/mb/types.h\n"
+             "./usr/src/modernbsd/lib type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/lib/include type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/lib/include/lib type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/lib/include/lib/m11_dev.h type=file uname=root gname=wheel mode=0644 contents=%s/lib/include/lib/m11_dev.h\n"
+             "./usr/src/modernbsd/lib/src type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/lib/src/m11_dev.c type=file uname=root gname=wheel mode=0644 contents=%s/lib/src/m11_dev.c\n"
+             "./usr/src/modernbsd/machine type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/machine/include type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/machine/include/machine type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/machine/include/machine/graph.h type=file uname=root gname=wheel mode=0644 contents=%s/machine/include/machine/graph.h\n"
+             "./usr/src/modernbsd/machine/src type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/machine/src/corrections.c type=file uname=root gname=wheel mode=0644 contents=%s/machine/src/corrections.c\n"
+             "./usr/src/modernbsd/drivers type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/drivers/include type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/drivers/include/drivers type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/drivers/include/drivers/b650e.h type=file uname=root gname=wheel mode=0644 contents=%s/drivers/include/drivers/b650e.h\n"
+             "./usr/src/modernbsd/drivers/src type=dir uname=root gname=wheel mode=0755\n"
+             "./usr/src/modernbsd/drivers/src/b650e.c type=file uname=root gname=wheel mode=0644 contents=%s/drivers/src/b650e.c\n"
+             "./mb type=dir uname=root gname=wheel mode=0755\n"
+             "./mb/m11_dev_day.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/m11/m11_dev_day.sh\n",
+             cwd, isa_name(isa), cwd, isa_name(isa), fstab_path, rcconf_path, bin_check, bin_found,
+             bin_models, raw_tsv_path, cwd, cwd, cwd, cwd, cwd, cwd, cwd, cwd, cwd);
+
+    /* Boot from SEPARATE TEST DISK (nda1p2) with internal host disk (nda0) locked RO! */
+    char test_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                          "vfs.root.mountfrom=\"ufs:nda1p2\"\nhw.block.protect_internal=\"1\"\n",
+                          "96m", mb_mf, test_disk, sizeof(test_disk))) {
+        return 1;
+    }
+
+    char host_nvme[PATH_MAX], host_orig[PATH_MAX], usb_img[PATH_MAX];
+    snprintf(host_nvme, sizeof(host_nvme), "%s/%s/host_nda0.img", cwd, work);
+    snprintf(host_orig, sizeof(host_orig), "%s/%s/host_nda0.orig", cwd, work);
+    snprintf(usb_img, sizeof(usb_img), "%s/%s/usb_da0.img", cwd, work);
+    char dd_cmd[PATH_MAX * 3];
+    snprintf(dd_cmd, sizeof(dd_cmd),
+             "dd if=/dev/zero of='%s' bs=1M count=8 status=none && "
+             "printf 'PROTECTED_HOST_OS_DRIVE_DO_NOT_MODIFY_B650E\\n' | "
+             "dd of='%s' bs=512 count=1 conv=notrunc status=none && "
+             "cp '%s' '%s' && "
+             "dd if=/dev/zero of='%s' bs=1M count=8 status=none",
+             host_nvme, host_nvme, host_nvme, host_orig, usb_img);
+    if (run_sh(dd_cmd) != 0) {
+        return 1;
+    }
+
+    char net_sock[PATH_MAX];
+    snprintf(net_sock, sizeof(net_sock), "/tmp/mb_m11_net_%s_%d.sock", isa_name(isa),
+             (int)getpid());
+    pid_t mirror_pid = mb_start_mirror_daemon(net_sock, mirror_dir);
+    if (mirror_pid < 0) {
+        return 1;
+    }
+
+    printf("==> devtest (%s): booting ModernBSD M11 self-hosted development day on separate test disk nda1p2 (host nda0 RO-locked, %s)\n",
+           isa_name(isa),
+           isa == ISA_AMD64 ? "AMD-Vi IOMMU"
+                            : (isa == ISA_ARM64 ? "ARM SMMUv3 IOMMU" : "FDT bus"));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 180;
+    bool ok = false;
+    if (!launch_metal_vm(isa, work, host_nvme, test_disk, usb_img, nullptr, net_sock, nullptr, 8,
+                         &vm)) {
+        goto cleanup;
+    }
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "devtest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "devtest (%s): login shell failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *run_cmd = "sh /mb/m11_dev_day.sh; printf 'M11_DEV_%s\\n' DONE\n";
+    write_all_fd(vm.in_fd, run_cmd, strlen(run_cmd));
+    int suite_to = (isa == ISA_AMD64) ? 180 : 300;
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "M11_DEV_DONE", mark, suite_to) ||
+        strstr(vm.log + mark, "=== M11_DEV_DAY_OK ===") == nullptr) {
+        fprintf(stderr, "devtest (%s): m11_dev_day.sh FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    write_all_fd(vm.in_fd, "halt -p\n", 8U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 30)) {
+        fprintf(stderr, "devtest (%s): clean halt -p FAILED\n", isa_name(isa));
+        goto cleanup;
+    }
+    ok = true;
+cleanup:
+    char lp[PATH_MAX];
+    snprintf(lp, sizeof(lp), "%s/serial.log", work);
+    if (!ok) {
+        fprintf(stderr, "--- devtest %s serial log ---\n%s\n", isa_name(isa),
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, lp);
+    if (mirror_pid > 0) {
+        kill(mirror_pid, SIGTERM);
+        waitpid(mirror_pid, nullptr, 0);
+    }
+    (void)unlink(net_sock);
+    if (!ok) {
+        return 1;
+    }
+
+    /* Post-shutdown host proof: protected internal host NVMe must be 100% byte-identical! */
+    char cmp_cmd[PATH_MAX * 2 + 32];
+    snprintf(cmp_cmd, sizeof(cmp_cmd), "cmp -s '%s' '%s'", host_nvme, host_orig);
+    if (run_sh(cmp_cmd) != 0) {
+        fprintf(stderr, "FAIL devtest (%s): protected internal host NVMe was modified!\n",
+                isa_name(isa));
+        return 1;
+    }
+
+    printf("devtest (%s): PASSED (B650E hw+selftest, host nda0 100%% untouched EROFS, amdgpu.ko+GOP, native mb-check+make -j4+54 models, dhclient/pkg/pf/jail, clean halt)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_devtest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+    printf("==> devtest: building & running 50,000 libFuzzer inputs on fuzz_m11 (NVIDIA GB203/AD104 + ITE IT8689E/IT87952E + Killer E3000 + RO latch)\n");
+    if (run_sh("clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined -DMB_HOST_TEST=1 "
+               "-Ifoundation/include -Ifoundation/generated -Ilib/include -Imachine/include "
+               "tests/fuzz_m11.c lib/src/m11_dev.c lib/src/radeon.c foundation/src/log.c "
+               "-o build/host/fuzz_m11 && "
+               "./build/host/fuzz_m11 -runs=50000 -max_len=256 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_m11 50,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("devtest: fuzz_m11 50,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (devtest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (devtest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---------------- `./mb metalimg [isa...]` (Flashable UEFI Metal Images) ---------------- */
 
 static int metalimg_one_isa(mb_isa_t isa) {
@@ -3121,6 +3433,24 @@ static int metalimg_one_isa(mb_isa_t isa) {
         }
         printf("metalimg (amd64): created AHCI SATA UEFI GPT image %s (Dell OptiPlex 3060)\n",
                sata_final);
+
+        char b650e_mf[4096];
+        snprintf(b650e_mf, sizeof(b650e_mf),
+                 "%s./boot/kernel/amdgpu.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/amd64/modules/amdgpu.ko\n",
+                 mf, cwd);
+        char b650e_raw[PATH_MAX];
+        if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
+                              "vfs.root.mountfrom=\"ufs:da0p2\"\nhw.block.protect_internal=\"1\"\n",
+                              "256m", b650e_mf, b650e_raw, sizeof(b650e_raw))) {
+            return 1;
+        }
+        char b650e_final[PATH_MAX];
+        snprintf(b650e_final, sizeof(b650e_final), "%s/modernbsd-amd64-b650e-dev.img", work);
+        if (rename(b650e_raw, b650e_final) != 0 && !copy_file(b650e_raw, b650e_final, 0644)) {
+            return 1;
+        }
+        printf("metalimg (amd64): created B650E dev-machine UEFI GPT image %s (separate USB test disk, internal NVMe/SATA RO-locked, amdgpu.ko)\n",
+               b650e_final);
     } else if (isa == ISA_ARM64) {
         char usb_raw[PATH_MAX];
         if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr,
