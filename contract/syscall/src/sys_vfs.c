@@ -412,7 +412,7 @@ static mb_errno_t do_read_buf(mb_file_t *MB_NONNULL f, uint64_t ubuf, size_t len
         }
         total += got;
         if (f->kind == MB_FILE_TTY || f->kind == MB_FILE_PIPE || f->kind == MB_FILE_SOCKET ||
-            f->kind == MB_FILE_BPF || got < chunk) {
+            f->kind == MB_FILE_BPF || f->kind == MB_FILE_TUNTAP || got < chunk) {
             break;
         }
     }
@@ -564,6 +564,22 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
         mb_errno_t aerr = MB_OK;
         if (mb_sys_auditpipe_ioctl(f, req, arg_ua, &aerr)) {
             return aerr;
+        }
+        return MB_ENOTTY;
+    }
+
+    if (f->kind == MB_FILE_PF) {
+        mb_errno_t perr = MB_OK;
+        if (mb_sys_pf_ioctl(f, req, arg_ua, &perr)) {
+            return perr;
+        }
+        return MB_ENOTTY;
+    }
+
+    if (f->kind == MB_FILE_TUNTAP) {
+        mb_errno_t terr = MB_OK;
+        if (mb_sys_tuntap_ioctl(f, req, arg_ua, &terr)) {
+            return terr;
         }
         return MB_ENOTTY;
     }
@@ -1848,7 +1864,8 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
             return true;
         }
         size_t total = 0U;
-        if (num == SYS_writev && (f->kind == MB_FILE_BPF || f->kind == MB_FILE_SOCKET)) {
+        if (num == SYS_writev &&
+            (f->kind == MB_FILE_BPF || f->kind == MB_FILE_TUNTAP || f->kind == MB_FILE_SOCKET)) {
             /* Packet-oriented descriptors (BPF, sockets) must write all iovecs as one frame! */
             struct iovec *iovs =
                 (struct iovec *)mb_kmalloc((size_t)(iovcnt > 0 ? iovcnt : 1) * sizeof(struct iovec),

@@ -13,6 +13,7 @@
 #include <lib/radeon.h>
 #include <lib/i915.h>
 #include <lib/jail.h>
+#include <lib/pf.h>
 #include <lib/security.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
@@ -2556,6 +2557,150 @@ static void test_security(void) {
           "rctl signal mapping");
 }
 
+static bool test_pf_tbl_cb(void *ctx, const char *tblname, uint8_t af,
+                           const uint8_t addr[static 16]) {
+    const mb_pf_table_entry_t *ents = (const mb_pf_table_entry_t *)ctx;
+    if (strcmp(tblname, "blocked") != 0) {
+        return false;
+    }
+    return mb_pf_table_match(ents, 2U, af, addr);
+}
+
+static void test_pf_viface(void) {
+    /* 1. Build a valid IPv4 + TCP SYN packet and parse it */
+    uint8_t pkt[40] = {
+        0x45, 0x00, 0x00, 0x28, 0x12, 0x34, 0x40, 0x00, 64, 6, 0, 0,
+        10, 20, 0, 2,   /* src 10.20.0.2 */
+        10, 20, 0, 1,   /* dst 10.20.0.1 */
+        0x30, 0x39,     /* sport 12345 */
+        0x00, 0x50,     /* dport 80 */
+        0, 0, 0, 1, 0, 0, 0, 0,
+        0x50, 0x02,     /* doff=5, SYN */
+        0x72, 0x10, 0, 0, 0, 0,
+    };
+    uint16_t ipcs = mb_inet_cksum(pkt, 20U);
+    mb_be16_write(pkt + 10U, ipcs);
+    uint32_t src_be = 0U, dst_be = 0U;
+    memcpy(&src_be, pkt + 12U, 4U);
+    memcpy(&dst_be, pkt + 16U, 4U);
+    uint16_t tcpcs = mb_inet_pseudo4_cksum(src_be, dst_be, 6U, pkt + 20U, 20U);
+    mb_be16_write(pkt + 36U, tcpcs);
+
+    mb_pf_pdesc_t pd = {};
+    check(mb_pf_parse_pkt(pkt, sizeof(pkt), &pd) && pd.af == MB_PF_AF_INET && pd.proto == 6U &&
+              pd.sport == 12345U && pd.dport == 80U && pd.tcp_flags == 0x02U,
+          "pf parse IPv4 TCP SYN");
+
+    /* 2. Table LPM with negated CIDR exception: 10.20.0.0/24 minus !10.20.0.2/32 */
+    mb_pf_table_entry_t tbl[2] = {
+        { .af = MB_PF_AF_INET, .prefix_len = 24U, .neg = 0U, .addr = { 10, 20, 0, 0 } },
+        { .af = MB_PF_AF_INET, .prefix_len = 32U, .neg = 1U, .addr = { 10, 20, 0, 2 } },
+    };
+    uint8_t ip_exempt[16] = { 10, 20, 0, 2 };
+    uint8_t ip_blocked[16] = { 10, 20, 0, 3 };
+    check(!mb_pf_table_match(tbl, 2U, MB_PF_AF_INET, ip_exempt), "pf table negated /32 exempts");
+    check(mb_pf_table_match(tbl, 2U, MB_PF_AF_INET, ip_blocked), "pf table /24 matches .3");
+
+    /* 3. Rule evaluation: last-match-wins + quick short-circuit + port ops */
+    mb_pf_rule_core_t rules[3] = {};
+    rules[0].action = MB_PF_DROP;
+    rules[0].direction = MB_PF_IN;
+    rules[1].action = MB_PF_PASS;
+    rules[1].direction = MB_PF_IN;
+    rules[1].quick = 1U;
+    rules[1].af = MB_PF_AF_INET;
+    rules[1].proto = 6U;
+    rules[1].dst.port_op = MB_PF_OP_EQ;
+    rules[1].dst.port[0] = 80U;
+    rules[2].action = MB_PF_DROP;
+    rules[2].direction = MB_PF_IN;
+    rules[2].src.addr_type = MB_PF_ADDR_TABLE;
+    memcpy(rules[2].src.tblname, "blocked", 8U);
+
+    int32_t midx = -1;
+    check(mb_pf_eval_rules(rules, 3U, &pd, MB_PF_IN, "epair0a", test_pf_tbl_cb, nullptr, tbl,
+                           &midx) == MB_PF_PASS &&
+              midx == 1,
+          "pf quick pass on tcp/80 short-circuits");
+    pd.dport = 443U;
+    check(mb_pf_eval_rules(rules, 3U, &pd, MB_PF_IN, "epair0a", test_pf_tbl_cb, nullptr, tbl,
+                           &midx) == MB_PF_DROP &&
+              midx == 0,
+          "pf falls back to block on tcp/443");
+
+    /* 4. TCP stateful FSM transitions */
+    uint8_t ss = MB_PF_TCPS_CLOSED, ds = MB_PF_TCPS_CLOSED;
+    mb_pf_tcp_state_advance(&ss, &ds, 0x02U, true);  /* SYN */
+    mb_pf_tcp_state_advance(&ss, &ds, 0x12U, false); /* SYN+ACK */
+    mb_pf_tcp_state_advance(&ss, &ds, 0x10U, true);  /* ACK */
+    check(ss == MB_PF_TCPS_ESTABLISHED && ds == MB_PF_TCPS_ESTABLISHED, "pf TCP FSM established");
+
+    /* 5. RFC 1624 NAT/RDR IPv4 rewrite preserves valid IP & TCP checksums */
+    uint8_t nat_ip[4] = { 198, 51, 100, 1 };
+    uint32_t nat_ip_be = 0U;
+    memcpy(&nat_ip_be, nat_ip, 4U);
+    check(mb_pf_rewrite_ipv4(pkt, sizeof(pkt), true, nat_ip_be, true, 54321U),
+          "pf RFC 1624 SNAT rewrite");
+    check(mb_inet_cksum(pkt, 20U) == 0U, "pf SNAT IPv4 header checksum valid");
+    check(mb_inet_pseudo4_cksum(nat_ip_be, dst_be, 6U, pkt + 20U, 20U) == 0U,
+          "pf SNAT TCP checksum valid");
+
+    /* 6. Bridge L2 FDB learning, lookup, aging, and flush */
+    mb_bridge_fdb_t fdb = {};
+    mb_bridge_fdb_init(&fdb, 64U, 10U);
+    uint8_t m1[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t mcast[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0x01 };
+    mb_bridge_fdb_learn(&fdb, m1, 3U, 100ULL, false);
+    mb_bridge_fdb_learn(&fdb, mcast, 3U, 100ULL, false);
+    uint32_t out_port = 0U;
+    check(mb_bridge_fdb_lookup(&fdb, m1, 105ULL, &out_port) && out_port == 3U,
+          "bridge FDB learns unicast MAC");
+    check(!mb_bridge_fdb_lookup(&fdb, mcast, 105ULL, &out_port),
+          "bridge FDB ignores multicast src MAC");
+    check(!mb_bridge_fdb_lookup(&fdb, m1, 111ULL, &out_port), "bridge FDB expires after timeout");
+
+    /* 7. 802.1Q VLAN encap & decap round-trip */
+    uint8_t eth[60] = {};
+    eth[12] = 0x08U;
+    eth[13] = 0x00U;
+    eth[14] = 0x45U;
+    uint8_t tagged[64] = {}, untagged[64] = {};
+    size_t tlen = 0U, ulen = 0U;
+    uint16_t tpid = 0U, vid = 0U;
+    uint8_t pcp = 0U;
+    check(mb_vlan_encap(eth, sizeof(eth), MB_VLAN_TPID_8021Q, 100U, 3U, tagged, sizeof(tagged),
+                        &tlen) &&
+              tlen == sizeof(eth) + 4U,
+          "vlan 802.1Q encap");
+    check(mb_vlan_decap(tagged, tlen, &tpid, &vid, &pcp, untagged, sizeof(untagged), &ulen) &&
+              tpid == MB_VLAN_TPID_8021Q && vid == 100U && pcp == 3U && ulen == sizeof(eth) &&
+              memcmp(untagged, eth, sizeof(eth)) == 0,
+          "vlan 802.1Q decap round-trip");
+
+    /* 8. lagg failover, roundrobin, and loadbalance port selection */
+    uint32_t ports[2] = { 4U, 5U };
+    uint32_t rr = 0U, chosen = 0U;
+    check(mb_lagg_select_port(MB_LAGG_PROTO_FAILOVER, ports, 2U, eth, sizeof(eth), 7U, &rr,
+                              &chosen) &&
+              chosen == 4U,
+          "lagg failover selects primary port");
+    check(mb_lagg_select_port(MB_LAGG_PROTO_ROUNDROBIN, ports, 2U, eth, sizeof(eth), 7U, &rr,
+                              &chosen) &&
+              chosen == 4U,
+          "lagg RR step 0");
+    check(mb_lagg_select_port(MB_LAGG_PROTO_ROUNDROBIN, ports, 2U, eth, sizeof(eth), 7U, &rr,
+                              &chosen) &&
+              chosen == 5U,
+          "lagg RR step 1");
+    uint32_t c1 = 0U, c2 = 0U;
+    check(mb_lagg_select_port(MB_LAGG_PROTO_LOADBALANCE, ports, 2U, eth, sizeof(eth), 7U, &rr,
+                              &c1) &&
+              mb_lagg_select_port(MB_LAGG_PROTO_LOADBALANCE, ports, 2U, eth, sizeof(eth), 7U, &rr,
+                                  &c2) &&
+              c1 == c2,
+          "lagg loadbalance deterministic per-flow hash");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -2580,6 +2725,7 @@ int main(void) {
     test_i915();
     test_jail();
     test_security();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security passed\n");
+    test_pf_viface();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface passed\n");
     return 0;
 }

@@ -148,6 +148,8 @@
 #include <net/if_clone.h>
 #include <net/if_gre.h>
 #include <net/if_gif.h>
+#include <netpfil/pf/pf.h>
+#include <netpfil/pf/pf_nl.h>
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>

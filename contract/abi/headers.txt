@@ -184,6 +184,8 @@ net/if_tap.h
 net/if_clone.h
 net/if_gre.h
 net/if_gif.h
+netpfil/pf/pf.h
+netpfil/pf/pf_nl.h
 netinet/in.h
 netinet/in_systm.h
 netinet/ip.h

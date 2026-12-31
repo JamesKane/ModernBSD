@@ -901,6 +901,32 @@ mb_errno_t mb_vfs_open_at(mb_vnode_t *MB_NULLABLE start_dir, const char *MB_NONN
         f = mb_file_alloc_auditpipe(ap, vp, flags);
         mb_auditpipe_release(ap);
     }
+    if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->is_pf != nullptr &&
+        vp->ops->is_pf(vp)) {
+        mb_netstack_t *ns = (g_proc_netstack_cb != nullptr) ? g_proc_netstack_cb() : nullptr;
+        if (ns == nullptr) {
+            ns = mb_netstack_default();
+        }
+        f = mb_file_alloc_pf(ns, vp, flags);
+    }
+    if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->get_tuntap_dev != nullptr) {
+        bool is_tap = false;
+        int unit = -1;
+        if (vp->ops->get_tuntap_dev(vp, &is_tap, &unit)) {
+            mb_netstack_t *ns = (g_proc_netstack_cb != nullptr) ? g_proc_netstack_cb() : nullptr;
+            if (ns == nullptr) {
+                ns = mb_netstack_default();
+            }
+            mb_tuntap_dev_t *tt = nullptr;
+            mb_errno_t terr = mb_tuntap_open(ns, is_tap, unit, &tt);
+            if (mb_is_err(terr) || tt == nullptr) {
+                mb_vnode_release(vp);
+                return mb_is_err(terr) ? terr : MB_ENOMEM;
+            }
+            f = mb_file_alloc_tuntap(tt, vp, flags);
+            mb_tuntap_release(tt);
+        }
+    }
     if (f == nullptr && vp->vtype == MB_VCHR && vp->ops->get_accel_dev != nullptr) {
         uint8_t akind = 0U;
         uint32_t aminor = 0U;

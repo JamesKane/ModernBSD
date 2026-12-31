@@ -881,7 +881,8 @@ mb_errno_t mb_sock_send(mb_socket_t *MB_NONNULL so, const void *MB_NULLABLE data
     }
     if (so->domain == MB_AF_NETLINK) {
         if (data != nullptr && len > 0U) {
-            mb_net_handle_netlink_msg(so->ns, (const uint8_t *)data, len, ctrl_reply_cb, so);
+            mb_net_handle_netlink_msg(so->ns, so->protocol, (const uint8_t *)data, len,
+                                      ctrl_reply_cb, so);
             mb_kq_notify_io();
         }
         *out_sent = len;

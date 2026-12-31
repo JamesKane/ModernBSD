@@ -91,5 +91,9 @@ bool mb_sys_bpf_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
                       mb_errno_t *MB_NONNULL out_err);
 bool mb_sys_auditpipe_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
                             mb_errno_t *MB_NONNULL out_err);
+bool mb_sys_pf_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
+                     mb_errno_t *MB_NONNULL out_err);
+bool mb_sys_tuntap_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
+                         mb_errno_t *MB_NONNULL out_err);
 
 #endif /* MB_CONTRACT_SYSCALL_PRIV_H */

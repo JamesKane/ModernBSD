@@ -282,6 +282,36 @@ mb_file_t *MB_NULLABLE mb_file_alloc_auditpipe(mb_auditpipe_t *MB_NONNULL ap,
     return f;
 }
 
+mb_file_t *MB_NULLABLE mb_file_alloc_pf(mb_netstack_t *MB_NONNULL ns, mb_vnode_t *MB_NULLABLE vp,
+                                        uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_PF, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_netstack_retain(ns);
+    f->pf_ns = ns;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
+mb_file_t *MB_NULLABLE mb_file_alloc_tuntap(mb_tuntap_dev_t *MB_NONNULL tt,
+                                            mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags) {
+    mb_file_t *f = file_alloc_common(MB_FILE_TUNTAP, open_flags);
+    if (f == nullptr) {
+        return nullptr;
+    }
+    mb_tuntap_retain(tt);
+    f->tuntap = tt;
+    if (vp != nullptr) {
+        mb_vnode_retain(vp);
+        f->vnode = vp;
+    }
+    return f;
+}
+
 void mb_file_retain(mb_file_t *MB_NONNULL f) {
     mb_ref_acquire(&f->refs);
 }
@@ -386,6 +416,19 @@ void mb_file_release(mb_file_t *MB_NONNULL f) {
             f->auditpipe = nullptr;
         }
         break;
+    case MB_FILE_PF:
+        if (f->pf_ns != nullptr) {
+            mb_netstack_release(f->pf_ns);
+            f->pf_ns = nullptr;
+        }
+        break;
+    case MB_FILE_TUNTAP:
+        if (f->tuntap != nullptr) {
+            mb_tuntap_close_fd(f->tuntap);
+            mb_tuntap_release(f->tuntap);
+            f->tuntap = nullptr;
+        }
+        break;
     case MB_FILE_TTY:
         if (f->tty != nullptr) {
             mb_pty_slave_close(f->tty);
@@ -427,6 +470,9 @@ mb_errno_t mb_file_read(mb_file_t *MB_NONNULL f, void *MB_NONNULL buf, size_t le
     }
     if (f->kind == MB_FILE_AUDITPIPE && f->auditpipe != nullptr) {
         return mb_auditpipe_read(f->auditpipe, buf, len, nonblock, out_read, ctx);
+    }
+    if (f->kind == MB_FILE_TUNTAP && f->tuntap != nullptr) {
+        return mb_tuntap_read(f->tuntap, buf, len, nonblock, out_read, ctx);
     }
     if (f->kind == MB_FILE_DSP && f->dsp != nullptr) {
         return mb_dsp_read(f->dsp, buf, len, nonblock, out_read, ctx);
@@ -506,6 +552,9 @@ mb_errno_t mb_file_write(mb_file_t *MB_NONNULL f, const void *MB_NONNULL buf, si
     if (f->kind == MB_FILE_BPF && f->bpf != nullptr) {
         return mb_bpf_write(f->bpf, buf, len, out_written);
     }
+    if (f->kind == MB_FILE_TUNTAP && f->tuntap != nullptr) {
+        return mb_tuntap_write(f->tuntap, buf, len, out_written);
+    }
     if (f->kind == MB_FILE_DSP && f->dsp != nullptr) {
         return mb_dsp_write(f->dsp, buf, len, nonblock, out_written, ctx);
     }
@@ -578,6 +627,7 @@ mb_errno_t mb_file_lseek(mb_file_t *MB_NONNULL f, int64_t offset, enum mb_seek_w
     if (f->kind == MB_FILE_PIPE || f->kind == MB_FILE_TTY || f->kind == MB_FILE_PTY_MASTER ||
         f->kind == MB_FILE_SOCKET || f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY ||
         f->kind == MB_FILE_PROCDESC || f->kind == MB_FILE_JAIL || f->kind == MB_FILE_AUDITPIPE ||
+        f->kind == MB_FILE_PF || f->kind == MB_FILE_TUNTAP ||
         f->kind == MB_FILE_BPF || f->kind == MB_FILE_DRM ||
         f->kind == MB_FILE_SYNC_FILE || f->kind == MB_FILE_MEDIA || f->kind == MB_FILE_NPU ||
         f->kind == MB_FILE_EVDEV || f->kind == MB_FILE_DSP || f->kind == MB_FILE_MIXER) {
@@ -672,7 +722,8 @@ mb_errno_t mb_file_stat(mb_file_t *MB_NONNULL f, mb_vattr_t *MB_NONNULL out) {
         return MB_OK;
     }
     if (f->kind == MB_FILE_KQUEUE || f->kind == MB_FILE_INOTIFY || f->kind == MB_FILE_PROCDESC ||
-        f->kind == MB_FILE_JAIL || f->kind == MB_FILE_AUDITPIPE || f->kind == MB_FILE_BPF ||
+        f->kind == MB_FILE_JAIL || f->kind == MB_FILE_AUDITPIPE || f->kind == MB_FILE_PF ||
+        f->kind == MB_FILE_TUNTAP || f->kind == MB_FILE_BPF ||
         f->kind == MB_FILE_DRM || f->kind == MB_FILE_MEDIA ||
         f->kind == MB_FILE_NPU || f->kind == MB_FILE_EVDEV || f->kind == MB_FILE_DSP ||
         f->kind == MB_FILE_MIXER) {
@@ -725,6 +776,10 @@ uint16_t mb_file_poll(mb_file_t *MB_NONNULL f, uint16_t events) {
         return 0U;
     case MB_FILE_AUDITPIPE:
         return (f->auditpipe != nullptr) ? mb_auditpipe_poll(f->auditpipe, events) : 0U;
+    case MB_FILE_PF:
+        return (uint16_t)(events & (MB_POLLIN | MB_POLLOUT));
+    case MB_FILE_TUNTAP:
+        return (f->tuntap != nullptr) ? mb_tuntap_poll(f->tuntap, events) : MB_POLLHUP;
     case MB_FILE_SHM:
     case MB_FILE_DMABUF:
     case MB_FILE_DRM:

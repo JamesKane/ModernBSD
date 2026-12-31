@@ -4301,6 +4301,252 @@ static bool run_m43_rctl_remove_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 44 (Track C3): pf Transactional Ruleset Commit vs Packet Eval
+ * =========================================================================
+ * Packet evaluation holds pf->lock while inspecting active_rs[1]; PFNL_CMD_COMMIT
+ * swaps active_rs[1] under pf->lock and frees old ruleset only after releasing
+ * pf->lock. Planted bug frees old ruleset without taking pf->lock -> UAF!
+ */
+static bool g_m44_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_active_gen;
+    uint32_t w_gen0_freed;
+    uint32_t w_uaf;
+} m44_pf_t;
+
+static void m44_init(chk_engine_t *eng, void *raw) {
+    m44_pf_t *c = (m44_pf_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_active_gen = chk_word_alloc(eng, 0ULL);
+    c->w_gen0_freed = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m44_eval(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m44_pf_t *c = (m44_pf_t *)raw;
+    if (!g_m44_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    uint64_t gen = chk_word_load(eng, c->w_active_gen, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    if (gen == 0ULL && chk_word_load(eng, c->w_gen0_freed, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+    if (!g_m44_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+}
+
+static void m44_commit(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m44_pf_t *c = (m44_pf_t *)raw;
+    if (!g_m44_bug) {
+        m21_lock(eng, c->w_lock);
+    }
+    chk_word_store(eng, c->w_active_gen, 1ULL, CHK_MO_SEQ_CST);
+    if (!g_m44_bug) {
+        m21_unlock(eng, c->w_lock);
+    }
+    chk_yield(eng);
+    chk_word_store(eng, c->w_gen0_freed, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m44_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m44_pf_t *c = (m44_pf_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "pf packet eval read freed ruleset during commit");
+}
+
+static bool run_m44_pf_commit_model(bool bug) {
+    g_m44_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "pf-eval", .fn = m44_eval, .cpu = 0U, .is_irq = false },
+        { .name = "pf-commit", .fn = m44_commit, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "pf-ruleset-commit-vs-packet-eval",
+        .state_size = sizeof(m44_pf_t),
+        .init_fn = m44_init,
+        .invariant_fn = m44_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 45 (Track C3): Bridge FDB Forward vs Member Removal (delm)
+ * =========================================================================
+ * Bridge delm removes member port and flushes its FDB entries atomically
+ * under stack_lock so ingress lookup never forwards to a removed port.
+ * Planted bug flushes FDB outside stack_lock -> stale port forwarding!
+ */
+static bool g_m45_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_member_present;
+    uint32_t w_fdb_valid;
+    uint32_t w_stale_fwd;
+} m45_bridge_t;
+
+static void m45_init(chk_engine_t *eng, void *raw) {
+    m45_bridge_t *c = (m45_bridge_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_member_present = chk_word_alloc(eng, 1ULL);
+    c->w_fdb_valid = chk_word_alloc(eng, 1ULL);
+    c->w_stale_fwd = chk_word_alloc(eng, 0ULL);
+}
+
+static void m45_rx(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m45_bridge_t *c = (m45_bridge_t *)raw;
+    m21_lock(eng, c->w_lock);
+    uint64_t fdb = chk_word_load(eng, c->w_fdb_valid, CHK_MO_SEQ_CST);
+    uint64_t mem = chk_word_load(eng, c->w_member_present, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+    if (fdb != 0ULL && mem == 0ULL) {
+        chk_word_store(eng, c->w_stale_fwd, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m45_delm(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m45_bridge_t *c = (m45_bridge_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_member_present, 0ULL, CHK_MO_SEQ_CST);
+    if (!g_m45_bug) {
+        chk_word_store(eng, c->w_fdb_valid, 0ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+    if (g_m45_bug) {
+        chk_yield(eng);
+        chk_word_store(eng, c->w_fdb_valid, 0ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m45_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m45_bridge_t *c = (m45_bridge_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_stale_fwd) == 0ULL,
+               "bridge FDB pointed at removed member port");
+}
+
+static bool run_m45_bridge_delm_model(bool bug) {
+    g_m45_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "bridge-rx", .fn = m45_rx, .cpu = 0U, .is_irq = false },
+        { .name = "bridge-delm", .fn = m45_delm, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "bridge-fdb-update-vs-delm",
+        .state_size = sizeof(m45_bridge_t),
+        .init_fn = m45_init,
+        .invariant_fn = m45_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 46 (Track C3): /dev/tun RX Enqueue vs Concurrent fd Close
+ * =========================================================================
+ * Stack TX retains mb_tuntap_dev_t under stack_lock and re-checks is_open
+ * under dev->lock before queuing a packet, so close never leaks packets.
+ * Planted bug skips the is_open re-check under dev->lock -> leaked packet!
+ */
+static bool g_m46_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_is_open;
+    uint32_t w_q_count;
+    uint32_t w_closed_done;
+    uint32_t w_leak;
+} m46_tuntap_t;
+
+static void m46_init(chk_engine_t *eng, void *raw) {
+    m46_tuntap_t *c = (m46_tuntap_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_is_open = chk_word_alloc(eng, 1ULL);
+    c->w_q_count = chk_word_alloc(eng, 0ULL);
+    c->w_closed_done = chk_word_alloc(eng, 0ULL);
+    c->w_leak = chk_word_alloc(eng, 0ULL);
+}
+
+static void m46_tx_enqueue(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m46_tuntap_t *c = (m46_tuntap_t *)raw;
+    m21_lock(eng, c->w_lock);
+    uint64_t open1 = chk_word_load(eng, c->w_is_open, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+    if (open1 == 0ULL) {
+        return;
+    }
+    chk_yield(eng); /* packet allocation outside dev->lock */
+    m21_lock(eng, c->w_lock);
+    if (g_m46_bug || chk_word_load(eng, c->w_is_open, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_fetch_add(eng, c->w_q_count, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m46_close(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m46_tuntap_t *c = (m46_tuntap_t *)raw;
+    m21_lock(eng, c->w_lock);
+    chk_word_store(eng, c->w_is_open, 0ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_q_count, 0ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_closed_done, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m46_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    m46_tuntap_t *c = (m46_tuntap_t *)raw;
+    if (at_end && chk_word_peek(eng, c->w_closed_done) != 0ULL) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_q_count) == 0ULL,
+                   "tuntap packet enqueued after fd close leaked");
+    }
+}
+
+static bool run_m46_tuntap_close_model(bool bug) {
+    g_m46_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "tuntap-tx", .fn = m46_tx_enqueue, .cpu = 0U, .is_irq = false },
+        { .name = "tuntap-close", .fn = m46_close, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "tuntap-rx-enqueue-vs-close",
+        .state_size = sizeof(m46_tuntap_t),
+        .init_fn = m46_init,
+        .invariant_fn = m46_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 48U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -4478,6 +4724,18 @@ int main(void) {
     must(run_m43_rctl_remove_model(false), "clean rctl enforce vs remove must pass");
     must(!run_m43_rctl_remove_model(true), "planted bug: zeroed amount on active rctl rule must be caught");
 
-    printf("test_models: 43 kernel models passed, 47/47 planted bugs caught by check/\n");
+    /* 44. Track C3 pf transactional ruleset commit vs concurrent packet eval */
+    must(run_m44_pf_commit_model(false), "clean pf ruleset commit vs eval must pass");
+    must(!run_m44_pf_commit_model(true), "planted bug: pf ruleset UAF during commit must be caught");
+
+    /* 45. Track C3 bridge FDB lookup vs concurrent member delm */
+    must(run_m45_bridge_delm_model(false), "clean bridge FDB vs delm must pass");
+    must(!run_m45_bridge_delm_model(true), "planted bug: bridge FDB pointing to removed member must be caught");
+
+    /* 46. Track C3 /dev/tun RX enqueue vs concurrent fd close */
+    must(run_m46_tuntap_close_model(false), "clean tuntap enqueue vs close must pass");
+    must(!run_m46_tuntap_close_model(true), "planted bug: tuntap packet leaked after close must be caught");
+
+    printf("test_models: 46 kernel models passed, 50/50 planted bugs caught by check/\n");
     return 0;
 }

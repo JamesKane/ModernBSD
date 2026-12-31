@@ -87,7 +87,7 @@ void mb_pkt_get_stats(mb_pkt_stats_t *MB_NONNULL out);
 
 typedef struct mb_netstack mb_netstack_t;
 
-constexpr size_t MB_NET_MAX_IFACES = 8U;
+constexpr size_t MB_NET_MAX_IFACES = 32U;
 constexpr size_t MB_NET_MAX_ADDRS = 8U;
 constexpr size_t MB_NET_MAX_ROUTES = 64U;
 constexpr size_t MB_NET_MAX_NEIGH = 64U;
@@ -95,6 +95,17 @@ constexpr size_t MB_NET_MAX_NEIGH = 64U;
 enum mb_if_kind : uint8_t {
     MB_IF_LOOPBACK = 0,
     MB_IF_ETHERNET = 1,
+    MB_IF_TUN = 2,
+};
+
+enum mb_viface_type : uint8_t {
+    MB_VIF_NONE = 0,
+    MB_VIF_EPAIR = 1,
+    MB_VIF_BRIDGE = 2,
+    MB_VIF_VLAN = 3,
+    MB_VIF_TUN = 4,
+    MB_VIF_TAP = 5,
+    MB_VIF_LAGG = 6,
 };
 
 typedef struct {
@@ -112,6 +123,7 @@ typedef struct {
 typedef struct mb_iface_info {
     uint32_t index; /* 1-based */
     enum mb_if_kind kind;
+    enum mb_viface_type vif_type;
     char name[16];
     uint8_t mac[6];
     uint32_t flags;
@@ -170,6 +182,10 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
 [[nodiscard]] mb_errno_t mb_netstack_create_epair(mb_netstack_t *MB_NONNULL ns,
                                                   char *MB_NONNULL out_a_name, size_t a_cap,
                                                   char *MB_NULLABLE out_b_name, size_t b_cap);
+[[nodiscard]] mb_errno_t mb_netstack_create_cloned_iface(mb_netstack_t *MB_NONNULL ns,
+                                                         const char *MB_NONNULL req_name,
+                                                         char *MB_NONNULL out_name,
+                                                         size_t out_cap);
 [[nodiscard]] mb_errno_t mb_netstack_destroy_iface(mb_netstack_t *MB_NONNULL ns,
                                                    const char *MB_NONNULL name);
 [[nodiscard]] mb_errno_t mb_netstack_move_iface(mb_netstack_t *MB_NONNULL src_ns,
@@ -177,6 +193,15 @@ void mb_netstack_attach_nic(mb_netstack_t *MB_NONNULL ns, mb_nic_dev_t *MB_NONNU
                                                 mb_netstack_t *MB_NONNULL dst_ns);
 void mb_netstack_return_ifaces(mb_netstack_t *MB_NONNULL ns);
 void mb_netstack_timer_tick(void);
+struct mb_pf_inst *MB_NULLABLE mb_netstack_pf(mb_netstack_t *MB_NONNULL ns);
+bool mb_netstack_get_forwarding(mb_netstack_t *MB_NONNULL ns);
+void mb_netstack_set_forwarding(mb_netstack_t *MB_NONNULL ns, bool enable);
+[[nodiscard]] bool mb_net_ifname_has_addr(mb_netstack_t *MB_NONNULL ns,
+                                          const char *MB_NONNULL ifname, uint8_t af,
+                                          const uint8_t addr[MB_NONNULL static 16]);
+[[nodiscard]] bool mb_net_ifname_first_addr4(mb_netstack_t *MB_NONNULL ns,
+                                             const char *MB_NONNULL ifname,
+                                             uint32_t *MB_NONNULL out_ip_be);
 uint64_t mb_net_now_ms(void);
 uint64_t mb_net_now_us(void);
 [[nodiscard]] mb_errno_t mb_net_force_unbind_nic(mb_netstack_t *MB_NONNULL ns,
@@ -312,5 +337,141 @@ void mb_bpf_flush(mb_bpf_desc_t *MB_NONNULL b);
 void mb_bpf_get_stats(mb_bpf_desc_t *MB_NONNULL b, uint32_t *MB_NONNULL out_recv,
                       uint32_t *MB_NONNULL out_drop);
 size_t mb_bpf_bytes_available(mb_bpf_desc_t *MB_NONNULL b);
+
+/* ---------------- Track C3 Virtual Interfaces: Bridge, VLAN, LAGG, TUN/TAP ---------------- */
+
+typedef struct {
+    char name[16];
+    uint32_t flags;
+    uint32_t ifindex;
+    uint8_t portno;
+} mb_bridge_member_info_t;
+
+typedef struct {
+    char ifname[16];
+    uint8_t mac[6];
+    uint64_t expire_sec;
+    bool is_static;
+} mb_bridge_fdb_info_t;
+
+[[nodiscard]] mb_errno_t mb_net_bridge_addm(mb_netstack_t *MB_NONNULL ns,
+                                            const char *MB_NONNULL br_name,
+                                            const char *MB_NONNULL mem_name);
+[[nodiscard]] mb_errno_t mb_net_bridge_delm(mb_netstack_t *MB_NONNULL ns,
+                                            const char *MB_NONNULL br_name,
+                                            const char *MB_NONNULL mem_name);
+[[nodiscard]] mb_errno_t mb_net_bridge_list_members(mb_netstack_t *MB_NONNULL ns,
+                                                    const char *MB_NONNULL br_name,
+                                                    mb_bridge_member_info_t *MB_NULLABLE out,
+                                                    size_t max_out, size_t *MB_NONNULL out_count);
+[[nodiscard]] mb_errno_t mb_net_bridge_list_fdb(mb_netstack_t *MB_NONNULL ns,
+                                                const char *MB_NONNULL br_name,
+                                                mb_bridge_fdb_info_t *MB_NULLABLE out,
+                                                size_t max_out, size_t *MB_NONNULL out_count);
+[[nodiscard]] mb_errno_t mb_net_bridge_flush(mb_netstack_t *MB_NONNULL ns,
+                                             const char *MB_NONNULL br_name, bool flush_all);
+[[nodiscard]] mb_errno_t mb_net_bridge_set_addr(mb_netstack_t *MB_NONNULL ns,
+                                                const char *MB_NONNULL br_name,
+                                                const char *MB_NONNULL mem_name,
+                                                const uint8_t mac[MB_NONNULL static 6]);
+[[nodiscard]] mb_errno_t mb_net_bridge_del_addr(mb_netstack_t *MB_NONNULL ns,
+                                                const char *MB_NONNULL br_name,
+                                                const uint8_t mac[MB_NONNULL static 6]);
+[[nodiscard]] mb_errno_t mb_net_bridge_get_params(mb_netstack_t *MB_NONNULL ns,
+                                                  const char *MB_NONNULL br_name,
+                                                  uint32_t *MB_NONNULL out_max_entries,
+                                                  uint32_t *MB_NONNULL out_timeout_sec,
+                                                  uint32_t *MB_NONNULL out_flags,
+                                                  uint16_t *MB_NONNULL out_defpvid);
+[[nodiscard]] mb_errno_t mb_net_bridge_set_params(mb_netstack_t *MB_NONNULL ns,
+                                                  const char *MB_NONNULL br_name,
+                                                  uint32_t max_entries, bool set_max,
+                                                  uint32_t timeout_sec, bool set_timeout,
+                                                  uint32_t flags, bool set_flags, uint16_t defpvid,
+                                                  bool set_defpvid);
+
+[[nodiscard]] mb_errno_t mb_net_vlan_set(mb_netstack_t *MB_NONNULL ns,
+                                         const char *MB_NONNULL vlan_name,
+                                         const char *MB_NONNULL parent_name, uint16_t tag,
+                                         uint16_t proto);
+[[nodiscard]] mb_errno_t mb_net_vlan_get(mb_netstack_t *MB_NONNULL ns,
+                                         const char *MB_NONNULL vlan_name,
+                                         char *MB_NONNULL out_parent, size_t parent_cap,
+                                         uint16_t *MB_NONNULL out_tag,
+                                         uint16_t *MB_NONNULL out_proto);
+[[nodiscard]] mb_errno_t mb_net_vlan_set_pcp(mb_netstack_t *MB_NONNULL ns,
+                                             const char *MB_NONNULL vlan_name, uint8_t pcp);
+[[nodiscard]] mb_errno_t mb_net_vlan_get_pcp(mb_netstack_t *MB_NONNULL ns,
+                                             const char *MB_NONNULL vlan_name,
+                                             uint8_t *MB_NONNULL out_pcp);
+
+typedef struct {
+    char portname[16];
+    uint32_t prio;
+    uint32_t flags;
+} mb_lagg_port_info_t;
+
+[[nodiscard]] mb_errno_t mb_net_lagg_set_proto(mb_netstack_t *MB_NONNULL ns,
+                                               const char *MB_NONNULL lagg_name, uint32_t proto);
+[[nodiscard]] mb_errno_t mb_net_lagg_add_port(mb_netstack_t *MB_NONNULL ns,
+                                              const char *MB_NONNULL lagg_name,
+                                              const char *MB_NONNULL port_name);
+[[nodiscard]] mb_errno_t mb_net_lagg_del_port(mb_netstack_t *MB_NONNULL ns,
+                                              const char *MB_NONNULL lagg_name,
+                                              const char *MB_NONNULL port_name);
+[[nodiscard]] mb_errno_t mb_net_lagg_get_all(mb_netstack_t *MB_NONNULL ns,
+                                             const char *MB_NONNULL lagg_name,
+                                             uint32_t *MB_NONNULL out_proto,
+                                             mb_lagg_port_info_t *MB_NULLABLE out_ports,
+                                             size_t max_ports, size_t *MB_NONNULL out_count);
+[[nodiscard]] mb_errno_t mb_net_lagg_get_port(mb_netstack_t *MB_NONNULL ns,
+                                              const char *MB_NONNULL port_name,
+                                              char *MB_NONNULL out_lagg_name, size_t cap,
+                                              mb_lagg_port_info_t *MB_NONNULL out_info);
+[[nodiscard]] mb_errno_t mb_net_lagg_set_hash(mb_netstack_t *MB_NONNULL ns,
+                                              const char *MB_NONNULL lagg_name,
+                                              uint32_t hash_flags);
+[[nodiscard]] mb_errno_t mb_net_lagg_get_flags(mb_netstack_t *MB_NONNULL ns,
+                                               const char *MB_NONNULL lagg_name,
+                                               uint32_t *MB_NONNULL out_flags);
+[[nodiscard]] mb_errno_t mb_net_lagg_set_opts(mb_netstack_t *MB_NONNULL ns,
+                                              const char *MB_NONNULL lagg_name, int opts);
+[[nodiscard]] mb_errno_t mb_net_lagg_get_opts(mb_netstack_t *MB_NONNULL ns,
+                                              const char *MB_NONNULL lagg_name,
+                                              int *MB_NONNULL out_opts,
+                                              uint32_t *MB_NONNULL out_count,
+                                              uint32_t *MB_NONNULL out_active);
+
+/* Clonable /dev/tun & /dev/tap endpoints */
+typedef struct mb_tuntap_dev mb_tuntap_dev_t;
+
+[[nodiscard]] mb_errno_t mb_tuntap_open(mb_netstack_t *MB_NONNULL ns, bool is_tap, int unit,
+                                        mb_tuntap_dev_t *MB_NULLABLE *MB_NONNULL out);
+void mb_tuntap_retain(mb_tuntap_dev_t *MB_NONNULL dev);
+void mb_tuntap_release(mb_tuntap_dev_t *MB_NONNULL dev);
+void mb_tuntap_close_fd(mb_tuntap_dev_t *MB_NONNULL dev);
+void mb_tuntap_enqueue_rx(mb_tuntap_dev_t *MB_NONNULL dev, const uint8_t *MB_NONNULL data,
+                          size_t len, bool is_v6);
+[[nodiscard]] mb_errno_t mb_tuntap_read(mb_tuntap_dev_t *MB_NONNULL dev, void *MB_NONNULL dst,
+                                        size_t len, bool nonblock, size_t *MB_NONNULL out_read,
+                                        mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t mb_tuntap_write(mb_tuntap_dev_t *MB_NONNULL dev,
+                                         const void *MB_NONNULL src, size_t len,
+                                         size_t *MB_NONNULL out_written);
+uint16_t mb_tuntap_poll(mb_tuntap_dev_t *MB_NONNULL dev, uint16_t events);
+size_t mb_tuntap_bytes_available(mb_tuntap_dev_t *MB_NONNULL dev);
+void mb_tuntap_get_ifname(mb_tuntap_dev_t *MB_NONNULL dev, char *MB_NONNULL out, size_t cap);
+void mb_tuntap_set_ifhead(mb_tuntap_dev_t *MB_NONNULL dev, bool enable);
+bool mb_tuntap_get_ifhead(mb_tuntap_dev_t *MB_NONNULL dev);
+void mb_tuntap_set_debug(mb_tuntap_dev_t *MB_NONNULL dev, int dbg);
+int mb_tuntap_get_debug(mb_tuntap_dev_t *MB_NONNULL dev);
+void mb_tuntap_get_info(mb_tuntap_dev_t *MB_NONNULL dev, uint32_t *MB_NONNULL out_mtu,
+                        uint8_t *MB_NONNULL out_type);
+
+/* Internal netstack hooks used by tuntap.c */
+[[nodiscard]] mb_errno_t mb_netstack_bind_tuntap(mb_netstack_t *MB_NONNULL ns, bool is_tap,
+                                                 int unit, mb_tuntap_dev_t *MB_NONNULL *MB_NONNULL inout_dev);
+void mb_net_rx_from_tuntap(mb_netstack_t *MB_NONNULL ns, uint32_t ifindex, bool is_tap,
+                           const uint8_t *MB_NONNULL data, size_t len, bool is_v6);
 
 #endif /* MB_SERVICES_NETSTACK_H */

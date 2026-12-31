@@ -56,8 +56,9 @@ typedef void (*mb_ctrl_reply_fn_t)(void *MB_NONNULL ctx, const uint8_t *MB_NONNU
 void mb_net_handle_route_msg(mb_netstack_t *MB_NONNULL ns, const uint8_t *MB_NONNULL req,
                              size_t len, mb_ctrl_reply_fn_t MB_NONNULL reply_fn,
                              void *MB_NONNULL reply_ctx);
-void mb_net_handle_netlink_msg(mb_netstack_t *MB_NONNULL ns, const uint8_t *MB_NONNULL req,
-                               size_t len, mb_ctrl_reply_fn_t MB_NONNULL reply_fn,
+void mb_net_handle_netlink_msg(mb_netstack_t *MB_NONNULL ns, int protocol,
+                               const uint8_t *MB_NONNULL req, size_t len,
+                               mb_ctrl_reply_fn_t MB_NONNULL reply_fn,
                                void *MB_NONNULL reply_ctx);
 
 #endif /* MB_SERVICES_NET_SOCK_PRIV_H */

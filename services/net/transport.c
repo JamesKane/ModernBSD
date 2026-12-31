@@ -18,6 +18,7 @@
 #include <mb/c23.h>
 #include <mb/mem.h>
 #include <services/event.h>
+#include <services/pf.h>
 #include <stdatomic.h>
 
 constexpr size_t INET_MAX_PCBS = 128U;
@@ -2338,10 +2339,119 @@ static uint32_t plen_to_mask4(uint8_t plen) {
     return tr_bswap32(~0U << (32U - plen));
 }
 
-void mb_net_handle_netlink_msg(mb_netstack_t *MB_NONNULL ns, const uint8_t *MB_NONNULL req,
-                               size_t len, mb_ctrl_reply_fn_t MB_NONNULL reply_fn,
+typedef struct {
+    mb_ctrl_reply_fn_t MB_NONNULL fn;
+    void *MB_NONNULL ctx;
+} pf_nl_bridge_t;
+
+static void pf_nl_bridge_cb(void *MB_NONNULL vctx, const void *MB_NONNULL data, size_t len) {
+    pf_nl_bridge_t *b = (pf_nl_bridge_t *)vctx;
+    b->fn(b->ctx, (const uint8_t *)data, len);
+}
+
+static void netlink_handle_generic(mb_netstack_t *MB_NONNULL ns, const uint8_t *MB_NONNULL req,
+                                   size_t len, mb_ctrl_reply_fn_t MB_NONNULL reply_fn,
+                                   void *MB_NONNULL reply_ctx) {
+    if (len < 20U) {
+        return;
+    }
+    uint16_t nlmsg_type = 0U;
+    uint32_t nlmsg_seq = 0U;
+    uint32_t nlmsg_pid = 0U;
+    memcpy(&nlmsg_type, req + 4U, 2U);
+    memcpy(&nlmsg_seq, req + 8U, 4U);
+    memcpy(&nlmsg_pid, req + 12U, 4U);
+
+    if (nlmsg_type == 16U /* GENL_ID_CTRL */) {
+        uint8_t cmd = req[16];
+        if (cmd == 3U /* CTRL_CMD_GETFAMILY */) {
+            char fam_name[32] = {};
+            size_t roff = 20U;
+            while (roff + 4U <= len) {
+                uint16_t alen = 0U, atype = 0U;
+                memcpy(&alen, req + roff, 2U);
+                memcpy(&atype, req + roff + 2U, 2U);
+                if (alen < 4U || roff + alen > len) {
+                    break;
+                }
+                if ((atype & 0x3FFFU) == 2U /* CTRL_ATTR_FAMILY_NAME */ && alen > 4U) {
+                    size_t sl = (size_t)alen - 4U;
+                    if (sl >= sizeof(fam_name)) {
+                        sl = sizeof(fam_name) - 1U;
+                    }
+                    memcpy(fam_name, req + roff + 4U, sl);
+                    fam_name[sl] = '\0';
+                }
+                roff += ((size_t)alen + 3U) & ~3U;
+            }
+            if (strcmp(fam_name, "pfctl") == 0) {
+                uint8_t rep[128] = {};
+                uint16_t rtype = 16U; /* GENL_ID_CTRL */
+                uint16_t rflags = 0U;
+                memcpy(rep + 4U, &rtype, 2U);
+                memcpy(rep + 6U, &rflags, 2U);
+                memcpy(rep + 8U, &nlmsg_seq, 4U);
+                memcpy(rep + 12U, &nlmsg_pid, 4U);
+                rep[16] = 1U; /* CTRL_CMD_NEWFAMILY */
+                rep[17] = 2U; /* version */
+                size_t off = 20U;
+                uint16_t fid = MB_PFNL_FAMILY_ID;
+                uint32_t fver = 1U;
+                uint32_t fhdr = 0U;
+                uint32_t fmax = 90U;
+                off = nl_put_nla(rep, off, 1U /* CTRL_ATTR_FAMILY_ID */, &fid, sizeof(fid));
+                off = nl_put_nla(rep, off, 2U /* CTRL_ATTR_FAMILY_NAME */, "pfctl", 6U);
+                off = nl_put_nla(rep, off, 3U /* CTRL_ATTR_VERSION */, &fver, sizeof(fver));
+                off = nl_put_nla(rep, off, 4U /* CTRL_ATTR_HDRSIZE */, &fhdr, sizeof(fhdr));
+                off = nl_put_nla(rep, off, 5U /* CTRL_ATTR_MAXATTR */, &fmax, sizeof(fmax));
+                uint32_t tot = (uint32_t)off;
+                memcpy(rep, &tot, 4U);
+                reply_fn(reply_ctx, rep, off);
+                return;
+            }
+        }
+        uint8_t ack[36] = {};
+        uint32_t alen = 36U;
+        uint16_t atype = 2U; /* NLMSG_ERROR */
+        int32_t err = -(int32_t)MB_ENOENT.code;
+        memcpy(ack + 0U, &alen, 4U);
+        memcpy(ack + 4U, &atype, 2U);
+        memcpy(ack + 8U, &nlmsg_seq, 4U);
+        memcpy(ack + 12U, &nlmsg_pid, 4U);
+        memcpy(ack + 16U, &err, 4U);
+        memcpy(ack + 20U, req, 16U);
+        reply_fn(reply_ctx, ack, sizeof(ack));
+        return;
+    }
+
+    if (nlmsg_type == MB_PFNL_FAMILY_ID) {
+        pf_nl_bridge_t br = { .fn = reply_fn, .ctx = reply_ctx };
+        mb_pf_nl_handle(ns, req, len, pf_nl_bridge_cb, &br);
+        return;
+    }
+
+    uint8_t ack[36] = {};
+    uint32_t alen = 36U;
+    uint16_t atype = 2U; /* NLMSG_ERROR */
+    int32_t err = -(int32_t)MB_ENOENT.code;
+    memcpy(ack + 0U, &alen, 4U);
+    memcpy(ack + 4U, &atype, 2U);
+    memcpy(ack + 8U, &nlmsg_seq, 4U);
+    memcpy(ack + 12U, &nlmsg_pid, 4U);
+    memcpy(ack + 16U, &err, 4U);
+    memcpy(ack + 20U, req, 16U);
+    reply_fn(reply_ctx, ack, sizeof(ack));
+}
+
+void mb_net_handle_netlink_msg(mb_netstack_t *MB_NONNULL ns, int protocol,
+                               const uint8_t *MB_NONNULL req, size_t len,
+                               mb_ctrl_reply_fn_t MB_NONNULL reply_fn,
                                void *MB_NONNULL reply_ctx) {
     if (len < 16U) {
+        return;
+    }
+    if (protocol == 16 /* NETLINK_GENERIC */) {
+        netlink_handle_generic(ns, req, len, reply_fn, reply_ctx);
         return;
     }
     uint16_t nlmsg_type = 0U;

@@ -56,6 +56,9 @@ enum devfs_kind : uint8_t {
     DEV_SNDSTAT = 30,
     DEV_CDEV = 31,
     DEV_AUDITPIPE = 32,
+    DEV_PF = 33,
+    DEV_TUN = 34,
+    DEV_TAP = 35,
 };
 
 typedef struct {
@@ -83,6 +86,17 @@ static const devfs_entry_t g_devfs_entries[] = {
     { "bpf", DEV_BPF, 22ULL, 0600U, 0U },
     { "bpf0", DEV_BPF, 23ULL, 0600U, 0U },
     { "auditpipe", DEV_AUDITPIPE, 29ULL, 0600U, 0U },
+    { "pf", DEV_PF, 40ULL, 0600U, 0U },
+    { "tun", DEV_TUN, 41ULL, 0600U, UINT32_MAX },
+    { "tun0", DEV_TUN, 42ULL, 0600U, 0U },
+    { "tun1", DEV_TUN, 43ULL, 0600U, 1U },
+    { "tun2", DEV_TUN, 44ULL, 0600U, 2U },
+    { "tun3", DEV_TUN, 45ULL, 0600U, 3U },
+    { "tap", DEV_TAP, 46ULL, 0600U, UINT32_MAX },
+    { "tap0", DEV_TAP, 47ULL, 0600U, 0U },
+    { "tap1", DEV_TAP, 48ULL, 0600U, 1U },
+    { "tap2", DEV_TAP, 49ULL, 0600U, 2U },
+    { "tap3", DEV_TAP, 50ULL, 0600U, 3U },
     { "ukbd0", DEV_UKBD, 24ULL, 0444U, 0U },
     { "acpi", DEV_ACPI, 25ULL, 0644U, 0U },
     { "sndstat", DEV_SNDSTAT, 26ULL, 0444U, 0U },
@@ -1133,6 +1147,33 @@ static bool devfs_is_auditpipe(mb_vnode_t *MB_NONNULL vp) {
     return pr->kind == DEV_AUDITPIPE;
 }
 
+static bool devfs_is_pf(mb_vnode_t *MB_NONNULL vp) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    return pr->kind == DEV_PF;
+}
+
+static bool devfs_get_tuntap_dev(mb_vnode_t *MB_NONNULL vp, bool *MB_NONNULL out_is_tap,
+                                 int *MB_NONNULL out_unit) {
+    if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
+        return false;
+    }
+    const devfs_priv_t *pr = (const devfs_priv_t *)vp->priv;
+    if (pr->kind == DEV_TUN) {
+        *out_is_tap = false;
+        *out_unit = (pr->unit == UINT32_MAX) ? -1 : (int)pr->unit;
+        return true;
+    }
+    if (pr->kind == DEV_TAP) {
+        *out_is_tap = true;
+        *out_unit = (pr->unit == UINT32_MAX) ? -1 : (int)pr->unit;
+        return true;
+    }
+    return false;
+}
+
 static bool devfs_get_accel_dev(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
                                 uint32_t *MB_NONNULL out_minor) {
     if (vp->vtype != MB_VCHR || vp->priv == nullptr) {
@@ -1211,6 +1252,8 @@ static const mb_vops_t g_devfs_vops = {
     .get_tty = devfs_get_tty,
     .is_bpf = devfs_is_bpf,
     .is_auditpipe = devfs_is_auditpipe,
+    .is_pf = devfs_is_pf,
+    .get_tuntap_dev = devfs_get_tuntap_dev,
     .get_accel_dev = devfs_get_accel_dev,
     .get_av_dev = devfs_get_av_dev,
     .poll = devfs_poll,

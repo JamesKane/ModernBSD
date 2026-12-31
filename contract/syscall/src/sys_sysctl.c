@@ -348,6 +348,8 @@ static const sysctl_name_entry_t g_sysctl_names[] = {
       MB_CTLTYPE_STRING | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "A", "Default TCP congestion control algorithm" },
     { "net.inet.tcp.cc.available", { CTL_NET, 9088 }, 2U, MB_CTLTYPE_STRING | MB_CTLFLAG_RD, "A",
       "Available TCP congestion control algorithms" },
+    { "net.inet.ip.forwarding", { CTL_NET, PF_INET, IPPROTO_IP, IPCTL_FORWARDING }, 4U,
+      MB_CTLTYPE_INT | MB_CTLFLAG_RD | MB_CTLFLAG_WR, "I", "Enable IPv4 packet forwarding" },
     { "net.link.generic.system.ifcount", { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_SYSTEM,
       IFMIB_IFCOUNT }, 5U, MB_CTLTYPE_INT | MB_CTLFLAG_RD, "I", "Number of network interfaces" },
     { "net.link.generic.ifdata", { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA }, 4U,
@@ -907,6 +909,14 @@ static bool kp_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx) {
             kf->kf_type = KF_TYPE_VNODE;
             memcpy(pathbuf, "/dev/auditpipe", 15U);
             break;
+        case MB_FILE_PF:
+            kf->kf_type = KF_TYPE_VNODE;
+            memcpy(pathbuf, "/dev/pf", 8U);
+            break;
+        case MB_FILE_TUNTAP:
+            kf->kf_type = KF_TYPE_VNODE;
+            memcpy(pathbuf, "/dev/tun", 9U);
+            break;
         case MB_FILE_SHM:
             kf->kf_type = KF_TYPE_SHM;
             break;
@@ -1247,6 +1257,8 @@ static bool xfile_collect_cb(mb_proc_t *MB_NONNULL proc, void *MB_NULLABLE vctx)
             xf->xf_type = DTYPE_JAILDESC;
             break;
         case MB_FILE_AUDITPIPE:
+        case MB_FILE_PF:
+        case MB_FILE_TUNTAP:
             xf->xf_type = DTYPE_VNODE;
             break;
         case MB_FILE_SHM:
@@ -2576,6 +2588,25 @@ static mb_errno_t sysctl_eval_oid(mb_proc_t *MB_NONNULL cur, const int32_t *MB_N
         }
         if (oid[1] == 9088) {
             return sysctl_out_str(oldp, oldlenp, "cubic newreno");
+        }
+        if (oidlen >= 4U && oid[1] == PF_INET && oid[2] == IPPROTO_IP &&
+            oid[3] == IPCTL_FORWARDING) {
+            mb_cred_t *cr = mb_proc_get_cred(cur);
+            mb_netstack_t *ns = mb_jail_proc_netstack(cr);
+            mb_cred_release(cr);
+            int32_t cur_v = mb_netstack_get_forwarding(ns) ? 1 : 0;
+            mb_errno_t oerr = sysctl_out_i32(oldp, oldlenp, cur_v);
+            if (newp != 0ULL && newlen >= sizeof(int)) {
+                int nv = 0;
+                mb_errno_t err = arch_copyin(newp, &nv, sizeof(nv));
+                if (mb_is_ok(err)) {
+                    mb_netstack_set_forwarding(ns, nv != 0);
+                } else {
+                    oerr = err;
+                }
+            }
+            mb_netstack_release(ns);
+            return oerr;
         }
         return MB_ENOENT;
     }

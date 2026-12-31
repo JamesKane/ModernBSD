@@ -27,5 +27,6 @@ mb_c_module(lib_core
     src/i915.c
     src/jail.c
     src/security.c
+    src/pf.c
   DEPS foundation
 )

@@ -96,6 +96,7 @@ static void print_help(void) {
            "  ./mb i915test [isa...]           Run Track G8 Intel Gen 9.5 i915 1.6 UAPI, BCS checker, PPGTT, KMS/CRC, hang/ban, i915kms.ko & fuzz_g8\n"
            "  ./mb jailtest [isa...]           Run Track C1 hierarchical jails, per-jail VNET, epair, stock jail/jls/jexec/ifconfig/ping & fuzz_c1\n"
            "  ./mb sectest [isa...]            Run Track C2 BSM audit (praudit/auditreduce), MAC (biba/ugidfw/seeotheruids/portacl), rctl/racct & fuzz_c2\n"
+           "  ./mb pftest [isa...]             Run Track C3 pf (pfctl), bridge, vlan, tun/tap, lagg & fuzz_c3\n"
            "  ./mb bench [--enforce] [isa...]  Run interleaved benchmarks vs stock FreeBSD (Charter D12)\n"
            "  ./mb metalimg [isa...]           Build flashable UEFI GPT images for bare metal\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
@@ -171,6 +172,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "sectest") == 0) {
         return cmd_sectest(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "pftest") == 0) {
+        return cmd_pftest(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "bench") == 0) {
         return cmd_bench(argc - 2, argv + 2);

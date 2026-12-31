@@ -16,6 +16,8 @@ mb_c_module(services
     event/devctl.c
     net/packet.c
     net/netstack.c
+    net/tuntap.c
+    net/pf.c
     net/bpf.c
     net/transport.c
     net/socket.c

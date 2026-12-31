@@ -11,12 +11,18 @@
 #include <mb/mem.h>
 #include <net/bpf.h>
 #include <net/if.h>
+#include <net/if_bridgevar.h>
+#include <net/if_lagg.h>
 #include <net/if_media.h>
+#include <net/if_tap.h>
+#include <net/if_tun.h>
+#include <net/if_vlan_var.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <services/jail.h>
 #include <services/net.h>
 #include <services/netstack.h>
+#include <services/pf.h>
 #include <services/security.h>
 #include <sys/un.h>
 
@@ -774,14 +780,25 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
         return true;
     }
     case SIOCIFGCLONERS: {
+        static const char *const cloners[] = { "epair", "bridge", "vlan", "lagg", "tun", "tap" };
         struct if_clonereq cr = {};
         mb_errno_t err = arch_copyin(arg_ua, &cr, sizeof(cr));
         if (mb_is_ok(err)) {
-            cr.ifcr_total = 1;
-            if (cr.ifcr_count >= 1 && cr.ifcr_buffer != nullptr) {
-                char name[IFNAMSIZ] = {};
-                memcpy(name, "epair", 6U);
-                err = arch_copyout(name, (uint64_t)(uintptr_t)cr.ifcr_buffer, IFNAMSIZ);
+            cr.ifcr_total = (int)MB_ARRAY_LEN(cloners);
+            if (cr.ifcr_count > 0 && cr.ifcr_buffer != nullptr) {
+                int to_copy = cr.ifcr_count;
+                if (to_copy > cr.ifcr_total) {
+                    to_copy = cr.ifcr_total;
+                }
+                for (int i = 0; i < to_copy && mb_is_ok(err); i++) {
+                    char name[IFNAMSIZ] = {};
+                    size_t nl = strlen(cloners[i]);
+                    memcpy(name, cloners[i], nl + 1U);
+                    err = arch_copyout(name,
+                                       (uint64_t)(uintptr_t)cr.ifcr_buffer +
+                                           (uint64_t)i * (uint64_t)IFNAMSIZ,
+                                       IFNAMSIZ);
+                }
             }
             if (mb_is_ok(err)) {
                 err = arch_copyout(&cr, arg_ua, sizeof(cr));
@@ -809,17 +826,47 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
             return true;
         }
         ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
-        if (strncmp(ifr.ifr_name, "epair", 5U) == 0) {
-            char out_a[IFNAMSIZ] = {};
-            err = mb_netstack_create_epair(ns, out_a, sizeof(out_a), nullptr, 0U);
+        char out_name[IFNAMSIZ] = {};
+        err = mb_netstack_create_cloned_iface(ns, ifr.ifr_name, out_name, sizeof(out_name));
+        if (mb_is_ok(err)) {
+            if (cmd == SIOCIFCREATE2 && ifr.ifr_data != nullptr &&
+                strncmp(out_name, "vlan", 4U) == 0) {
+                struct vlanreq vlr = {};
+                if (mb_is_ok(arch_copyin((uint64_t)(uintptr_t)ifr.ifr_data, &vlr, sizeof(vlr))) &&
+                    vlr.vlr_parent[0] != '\0' && vlr.vlr_tag != 0U) {
+                    vlr.vlr_parent[sizeof(vlr.vlr_parent) - 1U] = '\0';
+                    err = mb_net_vlan_set(ns, out_name, vlr.vlr_parent, vlr.vlr_tag,
+                                          vlr.vlr_proto);
+                }
+            }
             if (mb_is_ok(err)) {
-                memcpy(ifr.ifr_name, out_a, sizeof(ifr.ifr_name));
+                memcpy(ifr.ifr_name, out_name, sizeof(ifr.ifr_name));
                 err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
             }
-        } else {
-            err = MB_EINVAL;
         }
         *out_err = err;
+        return true;
+    }
+    case SIOCGIFGROUP: {
+        struct ifgroupreq ifgr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifgr, sizeof(ifgr));
+        if (mb_is_ok(err)) {
+            ifgr.ifgr_name[sizeof(ifgr.ifgr_name) - 1U] = '\0';
+            mb_iface_info_t info = {};
+            if (!mb_net_get_iface_by_name(ns, ifgr.ifgr_name, &info)) {
+                err = MB_ENXIO;
+            } else {
+                ifgr.ifgr_len = 0U;
+                err = arch_copyout(&ifgr, arg_ua, sizeof(ifgr));
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCGIFGMEMB: {
+        struct ifgroupreq ifgr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifgr, sizeof(ifgr));
+        *out_err = mb_is_err(err) ? err : MB_ENOENT;
         return true;
     }
     case SIOCIFDESTROY: {
@@ -886,6 +933,681 @@ bool mb_sys_socket_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
         *out_err = err;
         return true;
     }
+    case SIOCSETVLAN:
+    case SIOCGETVLAN: {
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_err(err) || ifr.ifr_data == nullptr) {
+            *out_err = mb_is_err(err) ? err : MB_EINVAL;
+            return true;
+        }
+        ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+        struct vlanreq vlr = {};
+        if (cmd == SIOCSETVLAN) {
+            err = arch_copyin((uint64_t)(uintptr_t)ifr.ifr_data, &vlr, sizeof(vlr));
+            if (mb_is_ok(err)) {
+                vlr.vlr_parent[sizeof(vlr.vlr_parent) - 1U] = '\0';
+                err = mb_net_vlan_set(ns, ifr.ifr_name, vlr.vlr_parent, vlr.vlr_tag,
+                                      vlr.vlr_proto);
+            }
+        } else {
+            uint16_t tag = 0U, proto = 0U;
+            err = mb_net_vlan_get(ns, ifr.ifr_name, vlr.vlr_parent, sizeof(vlr.vlr_parent), &tag,
+                                  &proto);
+            if (mb_is_ok(err)) {
+                vlr.vlr_tag = tag;
+                vlr.vlr_proto = proto;
+                err = arch_copyout(&vlr, (uint64_t)(uintptr_t)ifr.ifr_data, sizeof(vlr));
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSVLANPCP:
+    case SIOCGVLANPCP: {
+        struct ifreq ifr = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifr, sizeof(ifr));
+        if (mb_is_ok(err)) {
+            ifr.ifr_name[sizeof(ifr.ifr_name) - 1U] = '\0';
+            if (cmd == SIOCSVLANPCP) {
+                err = mb_net_vlan_set_pcp(ns, ifr.ifr_name, (uint8_t)ifr.ifr_lan_pcp);
+            } else {
+                uint8_t pcp = 0U;
+                err = mb_net_vlan_get_pcp(ns, ifr.ifr_name, &pcp);
+                if (mb_is_ok(err)) {
+                    ifr.ifr_lan_pcp = pcp;
+                    err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
+                }
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSLAGG:
+    case SIOCGLAGG: {
+        struct lagg_reqall ra = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ra, sizeof(ra));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ra.ra_ifname[sizeof(ra.ra_ifname) - 1U] = '\0';
+        if (cmd == SIOCSLAGG) {
+            err = mb_net_lagg_set_proto(ns, ra.ra_ifname, ra.ra_proto);
+        } else {
+            mb_lagg_port_info_t ports[8] = {};
+            uint32_t proto = 0U;
+            size_t count = 0U;
+            err = mb_net_lagg_get_all(ns, ra.ra_ifname, &proto, ports, 8U, &count);
+            if (mb_is_ok(err)) {
+                ra.ra_proto = proto;
+                ra.ra_ports = (int)count;
+                size_t max_u = (ra.ra_port != nullptr) ? (ra.ra_size / sizeof(struct lagg_reqport))
+                                                       : 0U;
+                size_t to_copy = (count < max_u) ? count : max_u;
+                for (size_t i = 0U; i < to_copy && mb_is_ok(err); i++) {
+                    struct lagg_reqport rp = {};
+                    memcpy(rp.rp_ifname, ra.ra_ifname, sizeof(rp.rp_ifname));
+                    memcpy(rp.rp_portname, ports[i].portname, sizeof(rp.rp_portname));
+                    rp.rp_prio = ports[i].prio;
+                    rp.rp_flags = ports[i].flags;
+                    err = arch_copyout(&rp,
+                                       (uint64_t)(uintptr_t)ra.ra_port +
+                                           i * sizeof(struct lagg_reqport),
+                                       sizeof(rp));
+                }
+                if (mb_is_ok(err)) {
+                    err = arch_copyout(&ra, arg_ua, sizeof(ra));
+                }
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSLAGGPORT:
+    case SIOCSLAGGDELPORT:
+    case SIOCGLAGGPORT: {
+        struct lagg_reqport rp = {};
+        mb_errno_t err = arch_copyin(arg_ua, &rp, sizeof(rp));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        rp.rp_ifname[sizeof(rp.rp_ifname) - 1U] = '\0';
+        rp.rp_portname[sizeof(rp.rp_portname) - 1U] = '\0';
+        if (cmd == SIOCSLAGGPORT) {
+            err = mb_net_lagg_add_port(ns, rp.rp_ifname, rp.rp_portname);
+        } else if (cmd == SIOCSLAGGDELPORT) {
+            err = mb_net_lagg_del_port(ns, rp.rp_ifname, rp.rp_portname);
+        } else {
+            mb_lagg_port_info_t info = {};
+            const char *qport = (rp.rp_portname[0] != '\0') ? rp.rp_portname : rp.rp_ifname;
+            err = mb_net_lagg_get_port(ns, qport, rp.rp_ifname, sizeof(rp.rp_ifname), &info);
+            if (mb_is_ok(err)) {
+                memcpy(rp.rp_portname, info.portname, sizeof(rp.rp_portname));
+                rp.rp_prio = info.prio;
+                rp.rp_flags = info.flags;
+                err = arch_copyout(&rp, arg_ua, sizeof(rp));
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSLAGGHASH:
+    case SIOCGLAGGFLAGS: {
+        struct lagg_reqflags rf = {};
+        mb_errno_t err = arch_copyin(arg_ua, &rf, sizeof(rf));
+        if (mb_is_ok(err)) {
+            rf.rf_ifname[sizeof(rf.rf_ifname) - 1U] = '\0';
+            if (cmd == SIOCSLAGGHASH) {
+                err = mb_net_lagg_set_hash(ns, rf.rf_ifname, rf.rf_flags);
+            } else {
+                uint32_t fl = 0U;
+                err = mb_net_lagg_get_flags(ns, rf.rf_ifname, &fl);
+                if (mb_is_ok(err)) {
+                    rf.rf_flags = fl;
+                    err = arch_copyout(&rf, arg_ua, sizeof(rf));
+                }
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSLAGGOPTS:
+    case SIOCGLAGGOPTS: {
+        struct lagg_reqopts ro = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ro, sizeof(ro));
+        if (mb_is_ok(err)) {
+            ro.ro_ifname[sizeof(ro.ro_ifname) - 1U] = '\0';
+            if (cmd == SIOCSLAGGOPTS) {
+                err = mb_net_lagg_set_opts(ns, ro.ro_ifname, ro.ro_opts);
+            } else {
+                int opts = 0;
+                uint32_t cnt = 0U, act = 0U;
+                err = mb_net_lagg_get_opts(ns, ro.ro_ifname, &opts, &cnt, &act);
+                if (mb_is_ok(err)) {
+                    ro.ro_opts = opts;
+                    ro.ro_count = cnt;
+                    ro.ro_active = act;
+                    ro.ro_bkt = 1U;
+                    err = arch_copyout(&ro, arg_ua, sizeof(ro));
+                }
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case SIOCSDRVSPEC:
+    case SIOCGDRVSPEC: {
+        struct ifdrv ifd = {};
+        mb_errno_t err = arch_copyin(arg_ua, &ifd, sizeof(ifd));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        ifd.ifd_name[sizeof(ifd.ifd_name) - 1U] = '\0';
+        mb_iface_info_t binfo = {};
+        if (!mb_net_get_iface_by_name(ns, ifd.ifd_name, &binfo) ||
+            binfo.vif_type != MB_VIF_BRIDGE) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        uint64_t data_ua = (uint64_t)(uintptr_t)ifd.ifd_data;
+        switch (ifd.ifd_cmd) {
+        case BRDGADD:
+        case BRDGDEL: {
+            struct ifbreq req = {};
+            err = arch_copyin(data_ua, &req, sizeof(req));
+            if (mb_is_ok(err)) {
+                req.ifbr_ifsname[sizeof(req.ifbr_ifsname) - 1U] = '\0';
+                err = (ifd.ifd_cmd == BRDGADD)
+                          ? mb_net_bridge_addm(ns, ifd.ifd_name, req.ifbr_ifsname)
+                          : mb_net_bridge_delm(ns, ifd.ifd_name, req.ifbr_ifsname);
+            }
+            break;
+        }
+        case BRDGGIFS: {
+            struct ifbifconf conf = {};
+            err = arch_copyin(data_ua, &conf, sizeof(conf));
+            if (mb_is_ok(err)) {
+                mb_bridge_member_info_t mems[16] = {};
+                size_t cnt = 0U;
+                err = mb_net_bridge_list_members(ns, ifd.ifd_name, mems, 16U, &cnt);
+                if (mb_is_ok(err)) {
+                    size_t needed = cnt * sizeof(struct ifbreq);
+                    if (conf.ifbic_len == 0U || conf.ifbic_req == nullptr) {
+                        conf.ifbic_len = (uint32_t)needed;
+                    } else {
+                        size_t max_u = conf.ifbic_len / sizeof(struct ifbreq);
+                        size_t tc = (cnt < max_u) ? cnt : max_u;
+                        for (size_t i = 0U; i < tc && mb_is_ok(err); i++) {
+                            struct ifbreq brq = {};
+                            memcpy(brq.ifbr_ifsname, mems[i].name, sizeof(brq.ifbr_ifsname));
+                            brq.ifbr_ifsflags = mems[i].flags;
+                            brq.ifbr_portno = mems[i].portno;
+                            brq.ifbr_pvid = 1U;
+                            err = arch_copyout(&brq,
+                                               (uint64_t)(uintptr_t)conf.ifbic_req +
+                                                   i * sizeof(struct ifbreq),
+                                               sizeof(brq));
+                        }
+                        conf.ifbic_len = (uint32_t)(tc * sizeof(struct ifbreq));
+                    }
+                    if (mb_is_ok(err)) {
+                        err = arch_copyout(&conf, data_ua, sizeof(conf));
+                    }
+                }
+            }
+            break;
+        }
+        case BRDGRTS: {
+            struct ifbaconf conf = {};
+            err = arch_copyin(data_ua, &conf, sizeof(conf));
+            if (mb_is_ok(err)) {
+                mb_bridge_fdb_info_t *fdbs = (mb_bridge_fdb_info_t *)mb_kmalloc(
+                    64U * sizeof(mb_bridge_fdb_info_t), alignof(mb_bridge_fdb_info_t));
+                if (fdbs == nullptr) {
+                    err = MB_ENOMEM;
+                } else {
+                    size_t cnt = 0U;
+                    err = mb_net_bridge_list_fdb(ns, ifd.ifd_name, fdbs, 64U, &cnt);
+                    if (mb_is_ok(err)) {
+                        size_t needed = cnt * sizeof(struct ifbareq);
+                        if (conf.ifbac_len == 0U || conf.ifbac_req == nullptr) {
+                            conf.ifbac_len = (uint32_t)needed;
+                        } else {
+                            size_t max_u = conf.ifbac_len / sizeof(struct ifbareq);
+                            size_t tc = (cnt < max_u) ? cnt : max_u;
+                            for (size_t i = 0U; i < tc && mb_is_ok(err); i++) {
+                                struct ifbareq ba = {};
+                                memcpy(ba.ifba_ifsname, fdbs[i].ifname, sizeof(ba.ifba_ifsname));
+                                memcpy(ba.ifba_dst, fdbs[i].mac, 6U);
+                                ba.ifba_expire = (unsigned long)fdbs[i].expire_sec;
+                                ba.ifba_flags = fdbs[i].is_static ? IFBAF_STATIC : IFBAF_DYNAMIC;
+                                ba.ifba_vlan = 1U;
+                                err = arch_copyout(&ba,
+                                                   (uint64_t)(uintptr_t)conf.ifbac_req +
+                                                       i * sizeof(struct ifbareq),
+                                                   sizeof(ba));
+                            }
+                            conf.ifbac_len = (uint32_t)(tc * sizeof(struct ifbareq));
+                        }
+                        if (mb_is_ok(err)) {
+                            err = arch_copyout(&conf, data_ua, sizeof(conf));
+                        }
+                    }
+                    mb_kfree(fdbs, 64U * sizeof(mb_bridge_fdb_info_t),
+                             alignof(mb_bridge_fdb_info_t));
+                }
+            }
+            break;
+        }
+        case BRDGFLUSH: {
+            struct ifbreq req = {};
+            err = arch_copyin(data_ua, &req, sizeof(req));
+            if (mb_is_ok(err)) {
+                err = mb_net_bridge_flush(ns, ifd.ifd_name, req.ifbr_ifsflags == IFBF_FLUSHALL);
+            }
+            break;
+        }
+        case BRDGSADDR:
+        case BRDGDADDR: {
+            struct ifbareq ba = {};
+            err = arch_copyin(data_ua, &ba, sizeof(ba));
+            if (mb_is_ok(err)) {
+                ba.ifba_ifsname[sizeof(ba.ifba_ifsname) - 1U] = '\0';
+                err = (ifd.ifd_cmd == BRDGSADDR)
+                          ? mb_net_bridge_set_addr(ns, ifd.ifd_name, ba.ifba_ifsname, ba.ifba_dst)
+                          : mb_net_bridge_del_addr(ns, ifd.ifd_name, ba.ifba_dst);
+            }
+            break;
+        }
+        case BRDGGCACHE:
+        case BRDGGTO:
+        case BRDGGFLAGS:
+        case BRDGGDEFPVID: {
+            uint32_t csz = 0U, cto = 0U, fl = 0U;
+            uint16_t dpvid = 1U;
+            err = mb_net_bridge_get_params(ns, ifd.ifd_name, &csz, &cto, &fl, &dpvid);
+            if (mb_is_ok(err)) {
+                struct ifbrparam bp = {};
+                if (ifd.ifd_cmd == BRDGGCACHE) {
+                    bp.ifbrp_csize = csz;
+                } else if (ifd.ifd_cmd == BRDGGTO) {
+                    bp.ifbrp_ctime = cto;
+                } else if (ifd.ifd_cmd == BRDGGFLAGS) {
+                    bp.ifbrp_flags = fl;
+                } else {
+                    bp.ifbrp_defpvid = dpvid;
+                }
+                err = arch_copyout(&bp, data_ua, sizeof(bp));
+            }
+            break;
+        }
+        case BRDGSCACHE:
+        case BRDGSTO:
+        case BRDGSFLAGS:
+        case BRDGSDEFPVID: {
+            struct ifbrparam bp = {};
+            err = arch_copyin(data_ua, &bp, sizeof(bp));
+            if (mb_is_ok(err)) {
+                err = mb_net_bridge_set_params(
+                    ns, ifd.ifd_name, bp.ifbrp_csize, ifd.ifd_cmd == BRDGSCACHE, bp.ifbrp_ctime,
+                    ifd.ifd_cmd == BRDGSTO, bp.ifbrp_flags, ifd.ifd_cmd == BRDGSFLAGS,
+                    bp.ifbrp_defpvid, ifd.ifd_cmd == BRDGSDEFPVID);
+            }
+            break;
+        }
+        case BRDGPARAM: {
+            struct ifbropreq op = {};
+            op.ifbop_maxage = 20U;
+            op.ifbop_hellotime = 2U;
+            op.ifbop_fwddelay = 15U;
+            op.ifbop_priority = 32768U;
+            op.ifbop_protocol = 2U;
+            err = arch_copyout(&op, data_ua, sizeof(op));
+            break;
+        }
+        case BRDGGIFVLANSET: {
+            if (ifd.ifd_len >= sizeof(struct ifbif_vlan_req)) {
+                struct ifbif_vlan_req *vr = (struct ifbif_vlan_req *)mb_kmalloc(
+                    sizeof(struct ifbif_vlan_req), alignof(struct ifbif_vlan_req));
+                if (vr == nullptr) {
+                    err = MB_ENOMEM;
+                } else {
+                    memset(vr, 0, sizeof(*vr));
+                    err = arch_copyin(data_ua, vr, sizeof(*vr));
+                    if (mb_is_ok(err)) {
+                        err = arch_copyout(vr, data_ua, sizeof(*vr));
+                    }
+                    mb_kfree(vr, sizeof(struct ifbif_vlan_req), alignof(struct ifbif_vlan_req));
+                }
+            }
+            break;
+        }
+        case BRDGSIFFLGS:
+            err = MB_OK;
+            break;
+        default:
+            err = MB_EOPNOTSUPP;
+            break;
+        }
+        *out_err = err;
+        return true;
+    }
+    default:
+        *out_err = MB_ENOTTY;
+        return true;
+    }
+}
+
+static size_t pf_nv_put_pair(uint8_t *MB_NONNULL dst, size_t off, uint8_t type,
+                             const char *MB_NONNULL name, const void *MB_NONNULL val,
+                             size_t vlen) {
+    uint16_t nsz = (uint16_t)(strlen(name) + 1U);
+    uint64_t dsz = (uint64_t)vlen;
+    uint64_t nitems = 0ULL;
+    dst[off] = type;
+    memcpy(dst + off + 1U, &nsz, 2U);
+    memcpy(dst + off + 3U, &dsz, 8U);
+    memcpy(dst + off + 11U, &nitems, 8U);
+    off += 19U;
+    memcpy(dst + off, name, nsz);
+    off += nsz;
+    memcpy(dst + off, val, vlen);
+    off += vlen;
+    return off;
+}
+
+bool mb_sys_pf_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
+                     mb_errno_t *MB_NONNULL out_err) {
+    if (f->kind != MB_FILE_PF || f->pf_ns == nullptr) {
+        return false;
+    }
+    uint8_t grp = (uint8_t)((cmd >> 8) & 0xFFU);
+    uint8_t nr = (uint8_t)(cmd & 0xFFU);
+    if (grp == (uint8_t)'D' && nr == 63U /* DIOCRGETTABLES (struct pfioc_table) */) {
+        typedef struct {
+            char pfrt_anchor[1024];
+            char pfrt_name[32];
+            uint32_t pfrt_flags;
+            uint8_t pfrt_fback;
+            uint8_t pad[3];
+        } pfr_tbl_wire_t;
+        typedef struct {
+            pfr_tbl_wire_t pfrio_table;
+            void *MB_NULLABLE pfrio_buffer;
+            int pfrio_esize;
+            int pfrio_size;
+            int pfrio_size2;
+            int pfrio_nadd;
+            int pfrio_ndel;
+            int pfrio_nchange;
+            int pfrio_flags;
+            uint32_t pfrio_ticket;
+        } pfioc_tbl_wire_t;
+
+        pfioc_tbl_wire_t *pio =
+            (pfioc_tbl_wire_t *)mb_kmalloc(sizeof(pfioc_tbl_wire_t), alignof(pfioc_tbl_wire_t));
+        pfr_tbl_wire_t *elem =
+            (pfr_tbl_wire_t *)mb_kmalloc(sizeof(pfr_tbl_wire_t), alignof(pfr_tbl_wire_t));
+        mb_pf_table_info_t *tbls =
+            (mb_pf_table_info_t *)mb_kmalloc(16U * sizeof(mb_pf_table_info_t),
+                                             alignof(mb_pf_table_info_t));
+        if (pio == nullptr || elem == nullptr || tbls == nullptr) {
+            if (pio != nullptr) {
+                mb_kfree(pio, sizeof(pfioc_tbl_wire_t), alignof(pfioc_tbl_wire_t));
+            }
+            if (elem != nullptr) {
+                mb_kfree(elem, sizeof(pfr_tbl_wire_t), alignof(pfr_tbl_wire_t));
+            }
+            if (tbls != nullptr) {
+                mb_kfree(tbls, 16U * sizeof(mb_pf_table_info_t), alignof(mb_pf_table_info_t));
+            }
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        mb_errno_t err = arch_copyin(arg_ua, pio, sizeof(*pio));
+        if (mb_is_ok(err)) {
+            size_t nt = mb_pf_list_tables(f->pf_ns, tbls, 16U);
+            int esz = (pio->pfrio_esize > 0) ? pio->pfrio_esize : (int)sizeof(*elem);
+            for (size_t i = 0U; i < nt && mb_is_ok(err); i++) {
+                if ((int)i < pio->pfrio_size && pio->pfrio_buffer != nullptr) {
+                    memset(elem, 0, sizeof(*elem));
+                    memcpy(elem->pfrt_anchor, tbls[i].anchor, sizeof(tbls[i].anchor));
+                    memcpy(elem->pfrt_name, tbls[i].name, sizeof(tbls[i].name));
+                    elem->pfrt_flags = tbls[i].flags;
+                    size_t cp = ((size_t)esz < sizeof(*elem)) ? (size_t)esz : sizeof(*elem);
+                    err = arch_copyout(elem,
+                                       (uint64_t)(uintptr_t)pio->pfrio_buffer +
+                                           (uint64_t)i * (uint64_t)esz,
+                                       cp);
+                }
+            }
+            if (mb_is_ok(err)) {
+                pio->pfrio_size = (int)nt;
+                err = arch_copyout(pio, arg_ua, sizeof(*pio));
+            }
+        }
+        mb_kfree(tbls, 16U * sizeof(mb_pf_table_info_t), alignof(mb_pf_table_info_t));
+        mb_kfree(elem, sizeof(pfr_tbl_wire_t), alignof(pfr_tbl_wire_t));
+        mb_kfree(pio, sizeof(pfioc_tbl_wire_t), alignof(pfioc_tbl_wire_t));
+        *out_err = err;
+        return true;
+    }
+    if (grp == (uint8_t)'D' && nr == 87U /* DIOCIGETIFACES (struct pfioc_iface) */) {
+        struct {
+            char pfiio_name[IFNAMSIZ];
+            void *MB_NULLABLE pfiio_buffer;
+            int pfiio_esize;
+            int pfiio_size;
+            int pfiio_nzero;
+            int pfiio_flags;
+        } pif = {};
+        mb_errno_t err = arch_copyin(arg_ua, &pif, sizeof(pif));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        pif.pfiio_name[IFNAMSIZ - 1U] = '\0';
+        if (pif.pfiio_esize < (int)IFNAMSIZ || pif.pfiio_esize > 4096) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        mb_iface_info_t *ifs = (mb_iface_info_t *)mb_kmalloc(
+            MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+        uint8_t *ebuf = (uint8_t *)mb_kmalloc((size_t)pif.pfiio_esize, 16U);
+        if (ifs == nullptr || ebuf == nullptr) {
+            if (ifs != nullptr) {
+                mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+            }
+            if (ebuf != nullptr) {
+                mb_kfree(ebuf, (size_t)pif.pfiio_esize, 16U);
+            }
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        size_t n = mb_net_list_ifaces(f->pf_ns, ifs, MB_NET_MAX_IFACES);
+        int matched = 0;
+        for (size_t i = 0U; i < n && mb_is_ok(err); i++) {
+            if (pif.pfiio_name[0] != '\0' && strcmp(pif.pfiio_name, ifs[i].name) != 0) {
+                continue;
+            }
+            if (matched < pif.pfiio_size && pif.pfiio_buffer != nullptr) {
+                memset(ebuf, 0, (size_t)pif.pfiio_esize);
+                memcpy(ebuf, ifs[i].name, IFNAMSIZ);
+                err = arch_copyout(ebuf,
+                                   (uint64_t)(uintptr_t)pif.pfiio_buffer +
+                                       (uint64_t)matched * (uint64_t)pif.pfiio_esize,
+                                   (size_t)pif.pfiio_esize);
+            }
+            matched++;
+        }
+        mb_kfree(ebuf, (size_t)pif.pfiio_esize, 16U);
+        mb_kfree(ifs, MB_NET_MAX_IFACES * sizeof(*ifs), alignof(mb_iface_info_t));
+        if (mb_is_ok(err)) {
+            pif.pfiio_size = matched;
+            err = arch_copyout(&pif, arg_ua, sizeof(pif));
+        }
+        *out_err = err;
+        return true;
+    }
+    if (grp == (uint8_t)'D' && nr == 94U /* DIOCGETSYNCOOKIES (struct pfioc_nv) */) {
+        struct {
+            void *MB_NULLABLE data;
+            size_t len;
+            size_t size;
+        } pnv = {};
+        mb_errno_t cerr = arch_copyin(arg_ua, &pnv, sizeof(pnv));
+        if (mb_is_err(cerr)) {
+            *out_err = cerr;
+            return true;
+        }
+        uint8_t nvbuf[256] = {};
+        size_t off = 19U;
+        uint8_t b0 = 0U;
+        uint64_t z64 = 0ULL;
+        off = pf_nv_put_pair(nvbuf, off, 2U /* NV_TYPE_BOOL */, "enabled", &b0, 1U);
+        off = pf_nv_put_pair(nvbuf, off, 2U /* NV_TYPE_BOOL */, "adaptive", &b0, 1U);
+        off = pf_nv_put_pair(nvbuf, off, 3U /* NV_TYPE_NUMBER */, "highwater", &z64, 8U);
+        off = pf_nv_put_pair(nvbuf, off, 3U /* NV_TYPE_NUMBER */, "lowwater", &z64, 8U);
+        off = pf_nv_put_pair(nvbuf, off, 3U /* NV_TYPE_NUMBER */, "halfopen_states", &z64, 8U);
+        uint64_t payload_sz = (uint64_t)(off - 19U);
+        uint64_t ndesc = 0ULL;
+        nvbuf[0] = 0x6cU; /* NVLIST_HEADER_MAGIC */
+        nvbuf[1] = 0x00U; /* NVLIST_HEADER_VERSION */
+        nvbuf[2] = 0x00U; /* little-endian */
+        memcpy(nvbuf + 3U, &ndesc, 8U);
+        memcpy(nvbuf + 11U, &payload_sz, 8U);
+        if (pnv.size < off) {
+            pnv.size = off;
+            (void)arch_copyout(&pnv, arg_ua, sizeof(pnv));
+            *out_err = MB_ENOSPC;
+            return true;
+        }
+        mb_errno_t err = MB_OK;
+        if (pnv.data != nullptr) {
+            err = arch_copyout(nvbuf, (uint64_t)(uintptr_t)pnv.data, off);
+        }
+        if (mb_is_ok(err)) {
+            pnv.len = off;
+            err = arch_copyout(&pnv, arg_ua, sizeof(pnv));
+        }
+        *out_err = err;
+        return true;
+    }
+
+    size_t ulen = (size_t)((cmd >> 16) & 0x1FFFU);
+    bool dir_in = (cmd & 0x80000000ULL) != 0ULL;
+    bool dir_out = (cmd & 0x40000000ULL) != 0ULL;
+    if (ulen > 4096U) {
+        *out_err = MB_EINVAL;
+        return true;
+    }
+    uint8_t kbuf_stack[256] = {};
+    uint8_t *kbuf = kbuf_stack;
+    if (ulen > sizeof(kbuf_stack)) {
+        kbuf = (uint8_t *)mb_kmalloc(ulen, 16U);
+        if (kbuf == nullptr) {
+            *out_err = MB_ENOMEM;
+            return true;
+        }
+        memset(kbuf, 0, ulen);
+    }
+    mb_errno_t err = MB_OK;
+    if (dir_in && ulen > 0U && arg_ua != 0ULL) {
+        err = arch_copyin(arg_ua, kbuf, ulen);
+    }
+    if (mb_is_ok(err)) {
+        err = mb_pf_dev_ioctl(f->pf_ns, cmd, (ulen > 0U) ? kbuf : nullptr, ulen);
+    }
+    if (mb_is_ok(err) && dir_out && ulen > 0U && arg_ua != 0ULL) {
+        err = arch_copyout(kbuf, arg_ua, ulen);
+    }
+    if (kbuf != kbuf_stack) {
+        mb_kfree(kbuf, ulen, 16U);
+    }
+    *out_err = err;
+    return true;
+}
+
+bool mb_sys_tuntap_ioctl(mb_file_t *MB_NONNULL f, uint64_t cmd, uint64_t arg_ua,
+                         mb_errno_t *MB_NONNULL out_err) {
+    if (f->kind != MB_FILE_TUNTAP || f->tuntap == nullptr) {
+        return false;
+    }
+    mb_tuntap_dev_t *tt = f->tuntap;
+    switch (cmd) {
+    case FIONBIO: {
+        int val = 0;
+        mb_errno_t err = arch_copyin(arg_ua, &val, sizeof(val));
+        if (mb_is_ok(err)) {
+            if (val != 0) {
+                f->open_flags |= MB_O_NONBLOCK;
+            } else {
+                f->open_flags &= ~MB_O_NONBLOCK;
+            }
+        }
+        *out_err = err;
+        return true;
+    }
+    case FIONREAD: {
+        int avail = (int)mb_tuntap_bytes_available(tt);
+        *out_err = arch_copyout(&avail, arg_ua, sizeof(avail));
+        return true;
+    }
+    case TUNSIFHEAD: {
+        int val = 0;
+        mb_errno_t err = arch_copyin(arg_ua, &val, sizeof(val));
+        if (mb_is_ok(err)) {
+            mb_tuntap_set_ifhead(tt, val != 0);
+        }
+        *out_err = err;
+        return true;
+    }
+    case TUNGIFHEAD: {
+        int val = mb_tuntap_get_ifhead(tt) ? 1 : 0;
+        *out_err = arch_copyout(&val, arg_ua, sizeof(val));
+        return true;
+    }
+    case TUNGIFNAME: {
+        struct ifreq ifr = {};
+        mb_tuntap_get_ifname(tt, ifr.ifr_name, sizeof(ifr.ifr_name));
+        *out_err = arch_copyout(&ifr, arg_ua, sizeof(ifr));
+        return true;
+    }
+    case TUNSDEBUG: {
+        int val = 0;
+        mb_errno_t err = arch_copyin(arg_ua, &val, sizeof(val));
+        if (mb_is_ok(err)) {
+            mb_tuntap_set_debug(tt, val);
+        }
+        *out_err = err;
+        return true;
+    }
+    case TUNGDEBUG: {
+        int val = mb_tuntap_get_debug(tt);
+        *out_err = arch_copyout(&val, arg_ua, sizeof(val));
+        return true;
+    }
+    case TUNGIFINFO: {
+        struct tuninfo ti = {};
+        uint32_t mtu = 1500U;
+        uint8_t type = 6U;
+        mb_tuntap_get_info(tt, &mtu, &type);
+        ti.mtu = (unsigned short)mtu;
+        ti.type = type;
+        ti.baudrate = 10000000;
+        *out_err = arch_copyout(&ti, arg_ua, sizeof(ti));
+        return true;
+    }
+    case TUNSIFINFO:
+    case TUNSIFMODE:
+    case TUNSLMODE:
+    case TUNSIFPID:
+    case TUNSTRANSIENT:
+        *out_err = MB_OK;
+        return true;
     default:
         *out_err = MB_ENOTTY;
         return true;
@@ -906,7 +1628,8 @@ bool mb_sys_dispatch_net(mb_proc_t *MB_NONNULL p, uint32_t num,
         uint32_t fflags = ((raw_type & SOCK_CLOEXEC) != 0) ? MB_FD_CLOEXEC : 0U;
 
         mb_cred_t *cr = mb_proc_get_cred(p);
-        if (base_type == SOCK_RAW && !mb_jail_allow_raw_sockets(cr->jail_id)) {
+        if (base_type == SOCK_RAW && (domain == AF_INET || domain == AF_INET6) &&
+            !mb_jail_allow_raw_sockets(cr->jail_id)) {
             mb_cred_release(cr);
             *out_err = MB_EPERM;
             return true;

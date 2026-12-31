@@ -144,6 +144,8 @@ contract/abi/freebsd/sys/netlink/route/interface.h	freebsd-src	sys/netlink/route
 contract/abi/freebsd/sys/netlink/route/neigh.h	freebsd-src	sys/netlink/route/neigh.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/netlink/route/nexthop.h	freebsd-src	sys/netlink/route/nexthop.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/netlink/route/route.h	freebsd-src	sys/netlink/route/route.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
+contract/abi/freebsd/sys/netpfil/pf/pf.h	freebsd-src	sys/netpfil/pf/pf.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
+contract/abi/freebsd/sys/netpfil/pf/pf_nl.h	freebsd-src	sys/netpfil/pf/pf_nl.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/riscv/include/_bus.h	freebsd-src	sys/riscv/include/_bus.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause
 contract/abi/freebsd/sys/riscv/include/_limits.h	freebsd-src	sys/riscv/include/_limits.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)
 contract/abi/freebsd/sys/riscv/include/_stdint.h	freebsd-src	sys/riscv/include/_stdint.h	4ae5cb639ea414eaaeb52a31046da9b980a4ff73	BSD-2-Clause (by text)

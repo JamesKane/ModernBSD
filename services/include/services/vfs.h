@@ -154,6 +154,7 @@ typedef struct mb_evdev_client mb_evdev_client_t;
 typedef struct mb_dsp_client mb_dsp_client_t;
 typedef struct mb_netstack mb_netstack_t;
 typedef struct mb_auditpipe mb_auditpipe_t;
+typedef struct mb_tuntap_dev mb_tuntap_dev_t;
 
 typedef struct mb_vops {
     mb_errno_t (*MB_NULLABLE lookup)(mb_vnode_t *MB_NONNULL dir, const char *MB_NONNULL name,
@@ -195,6 +196,9 @@ typedef struct mb_vops {
     mb_tty_t *MB_NULLABLE (*MB_NULLABLE get_tty)(mb_vnode_t *MB_NONNULL vp);
     bool (*MB_NULLABLE is_bpf)(mb_vnode_t *MB_NONNULL vp);
     bool (*MB_NULLABLE is_auditpipe)(mb_vnode_t *MB_NONNULL vp);
+    bool (*MB_NULLABLE is_pf)(mb_vnode_t *MB_NONNULL vp);
+    bool (*MB_NULLABLE get_tuntap_dev)(mb_vnode_t *MB_NONNULL vp, bool *MB_NONNULL out_is_tap,
+                                       int *MB_NONNULL out_unit);
     bool (*MB_NULLABLE get_accel_dev)(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
                                       uint32_t *MB_NONNULL out_minor);
     bool (*MB_NULLABLE get_av_dev)(mb_vnode_t *MB_NONNULL vp, uint8_t *MB_NONNULL out_kind,
@@ -291,6 +295,8 @@ enum mb_file_kind : uint8_t {
     MB_FILE_MIXER = 17,
     MB_FILE_JAIL = 18,
     MB_FILE_AUDITPIPE = 19,
+    MB_FILE_PF = 20,
+    MB_FILE_TUNTAP = 21,
 };
 
 typedef struct mb_file {
@@ -322,6 +328,8 @@ typedef struct mb_file {
     uint32_t jail_desc_jid;
     bool jail_desc_owning;
     mb_auditpipe_t *MB_NULLABLE auditpipe;
+    mb_netstack_t *MB_NULLABLE pf_ns;
+    mb_tuntap_dev_t *MB_NULLABLE tuntap;
 } mb_file_t;
 
 constexpr size_t MB_MAX_FDS = 256U;
@@ -477,6 +485,10 @@ mb_file_t *MB_NULLABLE mb_file_alloc_procdesc(int32_t child_pid, bool is_daemon,
 mb_file_t *MB_NULLABLE mb_file_alloc_jail(uint32_t jid, bool owning);
 mb_file_t *MB_NULLABLE mb_file_alloc_auditpipe(mb_auditpipe_t *MB_NONNULL ap,
                                                mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_pf(mb_netstack_t *MB_NONNULL ns, mb_vnode_t *MB_NULLABLE vp,
+                                        uint32_t open_flags);
+mb_file_t *MB_NULLABLE mb_file_alloc_tuntap(mb_tuntap_dev_t *MB_NONNULL tt,
+                                            mb_vnode_t *MB_NULLABLE vp, uint32_t open_flags);
 void mb_file_retain(mb_file_t *MB_NONNULL f);
 void mb_file_release(mb_file_t *MB_NONNULL f);
 
