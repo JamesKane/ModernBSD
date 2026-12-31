@@ -129,6 +129,7 @@ add_executable(test_models
   "${PROJECT_SOURCE_DIR}/lib/src/kld.c"
   "${PROJECT_SOURCE_DIR}/lib/src/panthor.c"
   "${PROJECT_SOURCE_DIR}/lib/src/radeon.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/i915.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/log.c"
 )
@@ -172,6 +173,7 @@ add_executable(test_lib
   "${PROJECT_SOURCE_DIR}/lib/src/kld.c"
   "${PROJECT_SOURCE_DIR}/lib/src/panthor.c"
   "${PROJECT_SOURCE_DIR}/lib/src/radeon.c"
+  "${PROJECT_SOURCE_DIR}/lib/src/i915.c"
   "${PROJECT_SOURCE_DIR}/foundation/src/sync.c"
 )
 target_include_directories(test_lib PRIVATE

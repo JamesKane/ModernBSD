@@ -43,3 +43,9 @@ mb_c_kmodule(amdgpu
   SOURCES amdgpu/amdgpu.c
   DEPS foundation core drivers
 )
+
+mb_c_kmodule(i915kms
+  LAYER 4
+  SOURCES i915kms/i915kms.c
+  DEPS foundation core drivers
+)

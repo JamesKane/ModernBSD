@@ -229,7 +229,7 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 - **C5:** Remaining `GENERIC` items (NFS, FUSE, extra GEOM classes, SCTP) — built or finalized on omission list.
 - **C6:** **The guarantee:** full `/usr/tests` matches oracle baseline minus omissions; FreeBSD builds itself on ModernBSD.
 
-### Track G: Graphics (G1–G5 done 2026-12-30; G6–G8 upcoming)
+### Track G: Graphics (G1–G5, G8 done 2026-12-30; G6–G7 upcoming)
 - **G1:** Native DRM display core + UEFI firmware framebuffer + `vt(4)` hand-over — ✎ [**`drm-core`**](lld/drm-core.md) (I) — **Done (2026-12-30)**.
 - **G2:** Buffers, fences, syncobjs, `dma-buf`, `sync_file`, virtio-gpu (2D + 3D/Venus) — ✎ [**`drm-buffers`**](lld/drm-buffers.md) (I, C) — **Done (2026-12-30)**.
 - **G3:** Sky1 display chain (DPU + DP TX + PHY + panel + backlight) — ✎ [**`display-chain`**](lld/display-chain.md) (I, C) — **Done (2026-12-30)**.
@@ -237,7 +237,7 @@ D1–D5, D6 (first half: UFS2 first), D7 (native C23 AML), D8–D14 (including D
 - **G5:** Radeon RDNA2 (Raphael `1002:164e`, Navi 22 `1002:73df`) & Southern Islands (Tahiti XT / Mac Pro 6,1 FirePro D700 `1002:6798`), native `amdgpu` 3.64.0 UAPI, 4-level/2-level GPUVM, Near/Far VRAM allocator, PM4/SDMA5/SI-DMA, `amdsync` syncobj/sync_file/timeline, ring & chip reset recovery, Mac Pro 6,1 `plimit` DPM clamping, `amdgpu.ko`, and Layer 3 dynamic lease-backed sysctl registry (`core/exec/sysctl.c`) — ✎ [**`radeon`**](lld/radeon.md) (D) — **Done (2026-12-30)** (verified via `./mb radtest` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_g5` runs, 36 `check/` models / 40 planted bugs, full RDNA2 + SI + `amdsync` + `amdhang` + `plimit` suite + dynamic `amdgpu.ko` load/unload; report in [`docs/bringup/track-g5-radeon.md`](bringup/track-g5-radeon.md)).
 - **G6:** Adreno 690 (`msm`) & SC8280XP display — ✎ **`adreno`** (C).
 - **G7:** NVIDIA Ada (RTX 4070) via `nvidia-nova` spec only (D15) — ✎ **`nvidia`** (D).
-- **G8:** Intel Gen 9.5 (`i915`, UHD 630) ported from AbyssBSD-v2 — ✎ **`i915`** (C, P).
+- **G8:** Intel Gen 9.5 (`i915`, UHD Graphics 630 `8086:3e91`, Coffee Lake / Kaby Lake Gen 9.5), native `i915` 1.6.0 UAPI, GGTT handover, 4-level 48-bit PPGTT, OpRegion/VBT parser, Skylake/Gen 9.5 892-block watermarks & HDMI WRPLL, strict BCS copy-engine command checker & immutable shadow batch, 4-engine execlist priority queue (`RCS0`/`BCS0`/`VCS0`/`VECS0`), RPS governor, manual RC6 sleep, HDA audio bridge, hang recovery & 3-hang context ban, dynamic lease-backed `dev.drmn.*` sysctls, and `i915kms.ko` — ✎ [**`i915`**](lld/i915.md) (C, P) — **Done (2026-12-30)** (verified via `./mb i915test` on `amd64`, `arm64`, `riscv64`: 50,000 `fuzz_g8` runs, 38 `check/` models / 42 planted bugs, full `i915` UAPI + BCS checker + KMS/CRC + hang/ban suite + dynamic `i915kms.ko` load/unload; report in [`docs/bringup/track-g8-i915.md`](bringup/track-g8-i915.md)).
 
 ### Track H: Input and sound (Done 2026-12-30)
 - **H1:** `/dev/input` + virtio keyboard/pointer (`virtio-keyboard`, `virtio-mouse`, `virtio-tablet`, `virtio-multitouch`) — ✎ [**`input`**](lld/input.md) (I, C) — **Done (2026-12-30)**.

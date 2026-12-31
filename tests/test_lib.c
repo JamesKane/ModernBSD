@@ -11,6 +11,7 @@
 #include <lib/kld.h>
 #include <lib/panthor.h>
 #include <lib/radeon.h>
+#include <lib/i915.h>
 #include <lib/sound.h>
 #include <lib/aml.h>
 #include <lib/archive.h>
@@ -2075,6 +2076,279 @@ static void test_radeon(void) {
     free(pt);
 }
 
+static bool i915_t_ggtt_read(void *MB_NULLABLE ctx, uint32_t idx, uint64_t *MB_NONNULL out) {
+    const uint64_t *base = (const uint64_t *)ctx;
+    if (base == nullptr) {
+        return false;
+    }
+    return mb_i915_ggtt_entry(*base + (uint64_t)idx * MB_I915_PAGE, out);
+}
+
+typedef struct {
+    uint64_t tables[16][512];
+    size_t count;
+    size_t limit;
+} i915_t_pt_t;
+
+static mb_errno_t i915_t_pt_alloc(void *MB_NULLABLE ctx, uint64_t *MB_NONNULL out_pa) {
+    i915_t_pt_t *p = (i915_t_pt_t *)ctx;
+    if (p == nullptr || p->count >= p->limit || p->count >= 16U) {
+        return MB_ENOMEM;
+    }
+    size_t idx = p->count++;
+    memset(p->tables[idx], 0, sizeof(p->tables[idx]));
+    *out_pa = ((uint64_t)(idx + 1U)) * MB_I915_PAGE;
+    return MB_OK;
+}
+
+static uint64_t i915_t_pt_read(void *MB_NULLABLE ctx, uint64_t pa, uint32_t idx) {
+    const i915_t_pt_t *p = (const i915_t_pt_t *)ctx;
+    size_t t = (size_t)(pa / MB_I915_PAGE);
+    if (p == nullptr || t == 0U || t > p->count || idx >= 512U) {
+        return 0ULL;
+    }
+    return p->tables[t - 1U][idx];
+}
+
+static void i915_t_pt_write(void *MB_NULLABLE ctx, uint64_t pa, uint32_t idx, uint64_t v) {
+    i915_t_pt_t *p = (i915_t_pt_t *)ctx;
+    size_t t = (size_t)(pa / MB_I915_PAGE);
+    if (p == nullptr || t == 0U || t > p->count || idx >= 512U) {
+        return;
+    }
+    p->tables[t - 1U][idx] = v;
+}
+
+static void test_i915(void) {
+    /* 1. PCI matching & engine helpers */
+    enum mb_i915_chip chip = MB_I915_CHIP_KBL_S_GT2;
+    check(mb_i915_match_pci(0x8086U, 0x3e91U, &chip) && chip == MB_I915_CHIP_CFL_S_GT2,
+          "i915 match OptiPlex 3060 8086:3e91");
+    check(mb_i915_match_pci(0x8086U, 0x5912U, &chip) && chip == MB_I915_CHIP_KBL_S_GT2,
+          "i915 match KBL-S GT2 8086:5912");
+    check(!mb_i915_match_pci(0x1002U, 0x3e91U, nullptr), "i915 reject non-Intel vendor");
+    check(mb_i915_engine_mmio_base(MB_I915_ENG_RENDER) == 0x2000U &&
+              mb_i915_engine_mmio_base(MB_I915_ENG_COPY) == 0x22000U &&
+              mb_i915_engine_lrc_pages(MB_I915_ENG_RENDER) == 22U,
+          "i915 engine MMIO bases & LRC pages");
+
+    /* 2. GGTT GMCH_CTRL, stolen handover, and run-length compression */
+    check(mb_i915_ggtt_entries(0x01c1U) == (1U << 20), "i915 OptiPlex 1M GGTT entries");
+    check(mb_i915_ggtt_stolen_bytes(0x01c1U) == (32ULL << 20), "i915 OptiPlex 32 MiB stolen");
+    check(mb_i915_ggtt_stolen_bytes(0xf000U) == (4ULL << 20), "i915 4 MiB stolen encoding");
+    uint64_t stolen_base = 0xbd800000ULL;
+    mb_i915_fw_plane_t fwp = { .surface_offset = 0U, .pitch = 7680U, .height = 1080U };
+    mb_i915_ggtt_handover_t ho = {};
+    check(mb_is_ok(mb_i915_ggtt_handover(&fwp, 1U, stolen_base, stolen_base + (32ULL << 20),
+                                         i915_t_ggtt_read, &stolen_base, &ho)),
+          "i915 GGTT handover 1920x1080");
+    check(ho.keep_start == 0U && ho.keep_end == 2025U &&
+              ho.scratch_pa == stolen_base + 2025ULL * MB_I915_PAGE,
+          "i915 GGTT handover keeps 2025 pages + scratch immediately after");
+    uint64_t ggtt_s[9] = { 0x5001ULL, 0x6001ULL, 0x7001ULL, 0x9001ULL, 0x9001ULL,
+                           0x9001ULL, 0ULL,      0ULL,      0x1001ULL };
+    mb_i915_ggtt_run_t runs[8] = {};
+    bool all_runs = false;
+    size_t nr = mb_i915_ggtt_runs(ggtt_s, 9U, runs, 8U, &all_runs);
+    check(all_runs && nr == 4U && runs[0].target == MB_I915_GGTT_RANGE && runs[0].count == 3U &&
+              runs[1].target == MB_I915_GGTT_PAGE && runs[1].count == 3U &&
+              runs[2].target == MB_I915_GGTT_INVALID && runs[2].count == 2U,
+          "i915 GGTT run-length compression");
+
+    /* 3. 4-level 48-bit PPGTT: nowhere, map, unmap, all-or-nothing OOM rollback */
+    i915_t_pt_t *pt = (i915_t_pt_t *)calloc(1U, sizeof(i915_t_pt_t));
+    check(pt != nullptr, "i915 pt alloc");
+    pt->limit = 16U;
+    mb_i915_tbl_ops_t ops = {
+        .ctx = pt,
+        .alloc_table = i915_t_pt_alloc,
+        .read_entry = i915_t_pt_read,
+        .write_entry = i915_t_pt_write,
+    };
+    mb_i915_nowhere_t nowh = {};
+    uint64_t root = 0ULL;
+    check(mb_is_ok(mb_i915_ppgtt_init_nowhere(&ops, 0x77777000ULL, &nowh)), "i915 ppgtt nowhere");
+    check(mb_is_ok(mb_i915_ppgtt_create(&ops, &nowh, &root)), "i915 ppgtt root");
+    uint64_t zero_pte = 0x77777000ULL | MB_I915_PTE_PRESENT | MB_I915_PTE_CACHED;
+    check(mb_i915_ppgtt_walk(&ops, root, 0ULL) == zero_pte, "i915 unmapped walks to RO zeroes");
+    uint64_t high_va = 0x7f123fffe000ULL;
+    uint64_t pas[5] = { 0x100000000ULL, 0x100003000ULL, 0x100006000ULL, 0x100009000ULL,
+                        0x10000c000ULL };
+    mb_i915_ppgtt_access_t rw_c = { .writable = true, .cached = true };
+    check(mb_is_ok(mb_i915_ppgtt_map(&ops, &nowh, root, high_va, pas, 5U, rw_c)),
+          "i915 ppgtt map across two leaf tables");
+    check(mb_i915_ppgtt_walk(&ops, root, high_va) == (pas[0] | 0x83ULL) &&
+              mb_i915_ppgtt_walk(&ops, root, high_va + 4ULL * MB_I915_PAGE) == (pas[4] | 0x83ULL),
+          "i915 ppgtt walk high 48-bit VA");
+    mb_i915_ppgtt_unmap(&ops, &nowh, root, high_va + MB_I915_PAGE, 3U);
+    check(mb_i915_ppgtt_walk(&ops, root, high_va + MB_I915_PAGE) == zero_pte &&
+              mb_i915_ppgtt_walk(&ops, root, high_va + 4ULL * MB_I915_PAGE) == (pas[4] | 0x83ULL),
+          "i915 ppgtt partial unmap restores zeroes");
+    /* OOM rollback across boundary */
+    pt->limit = pt->count + 3U; /* enough for first table (3 levels) but not second leaf */
+    uint64_t two_pas[2] = { 0x1000ULL, 0x2000ULL };
+    check(mb_is_err(mb_i915_ppgtt_map(&ops, &nowh, root, 511ULL * MB_I915_PAGE, two_pas, 2U, rw_c)),
+          "i915 ppgtt OOM returns error");
+    check(mb_i915_ppgtt_walk(&ops, root, 511ULL * MB_I915_PAGE) == zero_pte,
+          "i915 ppgtt OOM rolls back first mapped page");
+    free(pt);
+
+    /* 4. OpRegion & VBT v212 (OptiPlex 3060) */
+    uint8_t *opreg = (uint8_t *)calloc(1U, MB_I915_OPREGION_LEN);
+    check(opreg != nullptr && mb_i915_vbt_build_optiplex(opreg, MB_I915_OPREGION_LEN) == MB_I915_OPREGION_LEN,
+          "i915 build OptiPlex OpRegion");
+    mb_i915_vbt_t vbt = {};
+    check(mb_is_ok(mb_i915_vbt_from_opregion(opreg, MB_I915_OPREGION_LEN, &vbt)),
+          "i915 parse OptiPlex VBT");
+    check(vbt.version == 212U && vbt.output_count == 4U && vbt.outputs[1].port == MB_I915_PORT_B &&
+              vbt.outputs[1].hdmi && !vbt.outputs[1].display_port && vbt.outputs[1].ddc_pin == 1U &&
+              vbt.outputs[3].port == MB_I915_PORT_D && vbt.outputs[3].ddc_pin == 4U &&
+              vbt.outputs[3].hdmi_boost == 7U,
+          "i915 VBT OptiPlex ports + CNP pin 3->4 + port D boost");
+    free(opreg);
+
+    /* 5. CDCLK, HDMI WRPLL (148.5 MHz exact bitmatch), Watermarks & Audio */
+    check(mb_i915_cdclk_most(false, 0U) == 675000U &&
+              mb_i915_cdclk_enough(false, 148500U) == 337500U &&
+              mb_i915_cdclk_enough(false, 594000U) == 675000U,
+          "i915 CDCLK choices");
+    mb_i915_wrpll_t pll = {};
+    check(mb_i915_wrpll_hdmi(148500U, &pll) && pll.cfgcr1 == 0x80400173U &&
+              pll.cfgcr2 == 0x000003a5U,
+          "i915 HDMI WRPLL 148.5 MHz exact firmware bitmatch (0x80400173 / 0x000003a5)");
+    uint64_t made = mb_i915_wrpll_freq_hz(pll);
+    check(made >= 148498000ULL && made <= 148502000ULL, "i915 HDMI WRPLL decoded freq ~148.5 MHz");
+    check(!mb_i915_wrpll_hdmi(0U, &pll) && !mb_i915_wrpll_hdmi(1000000U, &pll),
+          "i915 HDMI WRPLL rejects out-of-range clocks");
+    uint32_t widths[3] = { 1920U, 0U, 1920U };
+    uint32_t ddb_s[3] = {}, ddb_e[3] = {};
+    mb_i915_ddb_split(widths, 3U, ddb_s, ddb_e);
+    check(ddb_s[0] == 0U && ddb_e[0] == 446U && ddb_s[1] == 0U && ddb_e[1] == 0U &&
+              ddb_s[2] == 446U && ddb_e[2] == 892U,
+          "i915 DDB 892-block split across dual 1080p pipes");
+    mb_i915_wm_timing_t t1080 = { .pixel_khz = 148500U, .htotal = 2200U, .vblank = 45U };
+    uint32_t lat[8] = { 2U, 19U, 19U, 19U, 19U, 19U, 19U, 19U };
+    mb_i915_wm_load_t pload[1] = {
+        { .active = true, .width = 1920U, .height = 1080U, .bytes_per_pixel = 4U,
+          .tiling = MB_I915_TILING_Y_CCS },
+    };
+    mb_i915_wm_result_t wmr = {};
+    check(mb_i915_wm_share(0U, 892U, true, &t1080, lat, pload, 1U, nullptr, &wmr) &&
+              wmr.planes[0].levels[0].enabled && wmr.cursor.end == 892U,
+          "i915 Skylake Y-CCS 1080p watermark allocation");
+    check(mb_i915_sound_clock_reg(false, 148500U) == (9U << 16) &&
+              mb_i915_sound_clock_reg(false, 297000U) ==
+                  ((1U << 16) | (1U << 28) | (1U << 20) | (0x400U << 4)) &&
+              mb_i915_sound_clock_reg(true, 0U) == (1U << 29),
+          "i915 HDMI/DP HDA sound clock & N encoding");
+
+    /* 6. Gen 9.5 BCS Command Checker */
+    uint32_t bcs_ok[4] = { MB_I915_MI_LOAD_REGISTER_IMM | 1U, 0x22600U, 0x1234U,
+                           MB_I915_MI_BATCH_BUFFER_END };
+    uint32_t bcs_dst[16] = {};
+    mb_i915_bcs_checked_t chk = {};
+    check(mb_i915_bcs_check(bcs_ok, 4U, 0x10000ULL, bcs_dst, 16U, &chk) == MB_I915_CHECK_OK &&
+              chk.word_count == 4U,
+          "i915 BCS checker allows BCS GPR 0x22600");
+    uint32_t bcs_bad_reg[4] = { MB_I915_MI_LOAD_REGISTER_IMM | 1U, 0x2209cU, 0x7U,
+                                MB_I915_MI_BATCH_BUFFER_END };
+    check(mb_i915_bcs_check(bcs_bad_reg, 4U, 0x10000ULL, bcs_dst, 16U, &chk) ==
+              MB_I915_CHECK_FORBIDDEN,
+          "i915 BCS checker refuses privileged ring register 0x2209c");
+    uint32_t bcs_bad_len[5] = { (0x29U << 23) | 4U, 0x22600U, 0x1000U, 0U,
+                                MB_I915_MI_BATCH_BUFFER_END };
+    check(mb_i915_bcs_check(bcs_bad_len, 5U, 0x10000ULL, bcs_dst, 16U, &chk) ==
+              MB_I915_CHECK_BROKEN,
+          "i915 BCS checker refuses non-canonical command length");
+    uint32_t bcs_jmp[6] = { MB_I915_MI_LOAD_REGISTER_IMM | 1U, 0x22600U, 7U,
+                            MB_I915_MI_BATCH_BUFFER_START | MB_I915_MI_BATCH_PPGTT, 0x10000U, 0U };
+    check(mb_i915_bcs_check(bcs_jmp, 6U, 0x10000ULL, bcs_dst, 16U, &chk) == MB_I915_CHECK_OK &&
+              chk.has_back_jump,
+          "i915 BCS checker allows backward PPGTT jump to verified command boundary");
+    mb_i915_bcs_settle(bcs_dst, &chk, 0x123450000ULL);
+    check(bcs_dst[4] == 0x23450000U && bcs_dst[5] == 1U,
+          "i915 BCS settle relocates backward jump into shadow VA");
+
+    /* 7. SSEU topology, LRC image, Execlist 2-slot priority queue, RPS & RC6 */
+    mb_i915_shape_t sh = {};
+    uint32_t eu_dis[3] = { 0x00000100U, 0U, 0U };
+    check(mb_i915_shape_decode((1U << 25) | (1U << 23), eu_dis, &sh) &&
+              mb_i915_shape_eu_count(&sh) == 23U && mb_i915_shape_power_rpcs(&sh) == 0x80000088U,
+          "i915 OptiPlex i3-8100/UHD 630 23 EUs & RPCS 0x80000088");
+    check(mb_i915_lrc_descriptor(0x123000U, 7U, false) == 0x700123119ULL &&
+              mb_i915_lrc_descriptor(0x123000U, 7U, true) == 0x70012311dULL,
+          "i915 LRC execlist descriptors");
+    mb_i915_queue_t q = {};
+    mb_i915_queue_init(&q);
+    uint32_t s0 = 0U, s1 = 0U;
+    check(mb_is_ok(mb_i915_queue_add(&q, 1U, 0, &s0)) &&
+              mb_is_ok(mb_i915_queue_add(&q, 2U, 0, &s1)),
+          "i915 queue add two equal-prio contexts");
+    mb_i915_queue_fill(&q, s0, 1U, 64U, 72U);
+    mb_i915_queue_fill(&q, s1, 1U, 64U, 72U);
+    mb_i915_told_t tl[2] = {};
+    check(mb_i915_queue_next_list(&q, tl) && tl[0].present && tl[0].slot == s0 && tl[1].present &&
+              tl[1].slot == s1,
+          "i915 queue picks s0 then s1");
+    check(mb_is_ok(mb_i915_queue_event(&q, MB_I915_CSB_WAS_IDLE)), "i915 CSB WAS_IDLE");
+    check(mb_i915_queue_turn_over(&q) && mb_i915_queue_next_list(&q, tl) && tl[0].slot == s1 &&
+              tl[1].slot == s0 && tl[1].tail == 72U,
+          "i915 timeslice turn_over rotates s1 ahead of s0 with WaIdleLiteRestore spare tail");
+    check(mb_is_ok(mb_i915_queue_event(&q, MB_I915_CSB_PREEMPTED)), "i915 CSB PREEMPTED");
+
+    mb_i915_rps_t rps = {};
+    mb_i915_rps_init(&rps, (mb_i915_rps_limits_t){ 21U, 21U, 21U, 66U });
+    uint64_t b0[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    uint8_t spd = 0U;
+    check(mb_i915_rps_look(&rps, 5000000ULL, b0, true, false, &spd) && spd == 21U &&
+              mb_i915_rps_mhz(21U) == 350U && mb_i915_rps_mhz(66U) == 1100U,
+          "i915 RPS wakes at 350 MHz and maps 66 -> 1100 MHz");
+    check(mb_i915_rps_look(&rps, 5500000ULL, b0, true, true, &spd) && spd == 66U,
+          "i915 RPS wait-boost jumps to 1100 MHz");
+    mb_i915_rc6_t rc6 = {};
+    mb_i915_rc6_init(&rc6, 0U);
+    check(rc6.spoilt && !mb_i915_rc6_enter(&rc6, true), "i915 RC6 refuses sleep when KEPT==0");
+    mb_i915_rc6_init(&rc6, 0xbd900000U);
+    check(!rc6.spoilt && !mb_i915_rc6_enter(&rc6, false) && mb_i915_rc6_enter(&rc6, true),
+          "i915 RC6 enters only when idle and unspoilt");
+
+    /* 8. Gen 9.5 Hardware Simulator (MI_STORE_DATA_IMM, XY_COLOR_BLT, hang detection) */
+    mb_i915_sim_t *sim = (mb_i915_sim_t *)calloc(1U, sizeof(mb_i915_sim_t));
+    check(sim != nullptr, "i915 sim alloc");
+    mb_i915_sim_init(sim, MB_I915_CHIP_CFL_S_GT2);
+    mb_i915_tbl_ops_t sops = {};
+    mb_i915_sim_tbl_ops(sim, &sops);
+    uint64_t sroot = 0ULL;
+    check(mb_is_ok(mb_i915_ppgtt_create(&sops, &sim->nowhere, &sroot)), "i915 sim vm");
+    uint64_t spa[2] = { MB_I915_SIM_MEM_BASE + MB_I915_PAGE,
+                        MB_I915_SIM_MEM_BASE + 2ULL * MB_I915_PAGE };
+    check(mb_is_ok(mb_i915_ppgtt_map(&sops, &sim->nowhere, sroot, 0x20000ULL, spa, 2U, rw_c)),
+          "i915 sim map batch + target");
+    check(mb_i915_sim_write_va(sim, sroot, 0x20000ULL, MB_I915_MI_STORE_DATA_IMM) &&
+              mb_i915_sim_write_va(sim, sroot, 0x20004ULL, 0x21000U) &&
+              mb_i915_sim_write_va(sim, sroot, 0x20008ULL, 0U) &&
+              mb_i915_sim_write_va(sim, sroot, 0x2000cULL, 0x0630c0deU) &&
+              mb_i915_sim_write_va(sim, sroot, 0x20010ULL, MB_I915_MI_BATCH_BUFFER_END),
+          "i915 sim write batch");
+    bool hung = false;
+    check(mb_is_ok(mb_i915_sim_exec_batch(sim, MB_I915_ENG_RENDER, sroot, 0x20000ULL, 64U, &hung)) &&
+              !hung,
+          "i915 sim exec MI_STORE_DATA_IMM");
+    uint32_t outv = 0U;
+    check(mb_i915_sim_read_va(sim, sroot, 0x21000ULL, &outv) && outv == 0x0630c0deU,
+          "i915 sim verified 4-level PPGTT store");
+    /* Endless loop hang */
+    check(mb_i915_sim_write_va(sim, sroot, 0x20000ULL,
+                               MB_I915_MI_BATCH_BUFFER_START | MB_I915_MI_BATCH_PPGTT) &&
+              mb_i915_sim_write_va(sim, sroot, 0x20004ULL, 0x20000U) &&
+              mb_i915_sim_write_va(sim, sroot, 0x20008ULL, 0U),
+          "i915 sim write endless hang batch");
+    check(mb_is_err(mb_i915_sim_exec_batch(sim, MB_I915_ENG_RENDER, sroot, 0x20000ULL, 64U, &hung)) &&
+              hung,
+          "i915 sim detects endless loop hang");
+    free(sim);
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -2096,6 +2370,7 @@ int main(void) {
     test_kld();
     test_panthor();
     test_radeon();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon passed\n");
+    test_i915();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915 passed\n");
     return 0;
 }

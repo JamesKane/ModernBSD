@@ -25,6 +25,7 @@ enum mb_drm_dev_kind : uint8_t {
     MB_DRM_DEV_DISPLAY = 2,
     MB_DRM_DEV_RENDER = 3,
     MB_DRM_DEV_RADEON = 4,
+    MB_DRM_DEV_I915 = 5,
 };
 
 constexpr uint32_t MB_DRM_CAP_MODESET = 1U << 0;
@@ -59,6 +60,8 @@ typedef struct {
                                            uint32_t *MB_NONNULL out_handle);
     mb_errno_t (*MB_NONNULL install_sync_fd)(void *MB_NONNULL opaque, mb_fence_t *MB_NONNULL fence,
                                              int *MB_NONNULL out_fd);
+    mb_errno_t (*MB_NONNULL lookup_sync_fd)(void *MB_NONNULL opaque, int fd,
+                                            mb_fence_t *MB_NULLABLE *MB_NONNULL out_fence);
 } mb_drm_ioctl_ctx_t;
 
 typedef struct {
@@ -239,6 +242,9 @@ void mb_panthor_init(const mb_graph_t *MB_NONNULL g);
 /* Track G5 Radeon (RDNA2 + Southern Islands) loadable driver hooks. */
 [[nodiscard]] mb_errno_t mb_radeon_module_load(mb_lease_t *MB_NONNULL mod_lease);
 [[nodiscard]] mb_errno_t mb_radeon_module_unload(uint32_t *MB_NONNULL out_ledger_rem);
+/* Track G8 Intel Gen 9.5 (i915 / UHD 630) loadable driver hooks. */
+[[nodiscard]] mb_errno_t mb_i915_module_load(mb_lease_t *MB_NONNULL mod_lease);
+[[nodiscard]] mb_errno_t mb_i915_module_unload(uint32_t *MB_NONNULL out_ledger_rem);
 void mb_sky1_media_init(const mb_graph_t *MB_NONNULL g);
 [[nodiscard]] mb_errno_t mb_sky1_vpu_unbind(uint32_t *MB_NONNULL out_ledger_rem);
 [[nodiscard]] mb_errno_t mb_sky1_npu_unbind(uint32_t *MB_NONNULL out_ledger_rem);

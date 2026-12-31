@@ -3730,6 +3730,171 @@ static bool run_m36_radeon_plimit_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 37 (Track G8): Intel i915 Execlist Submit vs Concurrent Engine Reset
+ * =========================================================================
+ * Actor 0 submits an execlist descriptor under reset_lock; Actor 1 resets the
+ * engine on hang. Planted bug drops reset_lock around ELSP submission, allowing
+ * an ELSP write while the engine is mid-reset (w_resetting == 1).
+ */
+static bool g_m37_bug = false;
+
+typedef struct {
+    uint32_t w_reset_lock;
+    uint32_t w_resetting;
+    uint32_t w_elsp_writes;
+    uint32_t w_viol;
+} m37_i915_rst_t;
+
+static void m37_init(chk_engine_t *eng, void *raw) {
+    m37_i915_rst_t *c = (m37_i915_rst_t *)raw;
+    c->w_reset_lock = chk_word_alloc(eng, 0ULL);
+    c->w_resetting = chk_word_alloc(eng, 0ULL);
+    c->w_elsp_writes = chk_word_alloc(eng, 0ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m37_submitter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m37_i915_rst_t *c = (m37_i915_rst_t *)raw;
+    if (!g_m37_bug) {
+        m21_lock(eng, c->w_reset_lock);
+    }
+    if (chk_word_load(eng, c->w_resetting, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+    chk_word_fetch_add(eng, c->w_elsp_writes, 1ULL, CHK_MO_SEQ_CST);
+    if (!g_m37_bug) {
+        m21_unlock(eng, c->w_reset_lock);
+    }
+}
+
+static void m37_resetter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m37_i915_rst_t *c = (m37_i915_rst_t *)raw;
+    m21_lock(eng, c->w_reset_lock);
+    chk_word_store(eng, c->w_resetting, 1ULL, CHK_MO_SEQ_CST);
+    chk_yield(eng);
+    chk_word_store(eng, c->w_resetting, 0ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_reset_lock);
+}
+
+static void m37_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m37_i915_rst_t *c = (m37_i915_rst_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "i915 ELSP execlist write raced with active engine reset");
+}
+
+static bool run_m37_i915_reset_model(bool bug) {
+    g_m37_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "i915-submit", .fn = m37_submitter, .cpu = 0U, .is_irq = false },
+        { .name = "i915-reset", .fn = m37_resetter, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "i915-execlist-preempt-vs-reset",
+        .state_size = sizeof(m37_i915_rst_t),
+        .init_fn = m37_init,
+        .invariant_fn = m37_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 38 (Track G8): Intel i915 Manual RC6 Sleep vs Concurrent Submit Wake
+ * =========================================================================
+ * Gen 9.5 manual RC6 must ONLY be entered when all 4 engines are idle under
+ * queue_lock; a concurrent submitter waking the GT and activating an engine
+ * must never observe rc6_sleeping == 1 while active. Planted bug peeks idle
+ * outside queue_lock and enters RC6 without re-checking under lock!
+ */
+static bool g_m38_bug = false;
+
+typedef struct {
+    uint32_t w_qlock;
+    uint32_t w_active_jobs;
+    uint32_t w_rc6_sleeping;
+    uint32_t w_viol;
+} m38_i915_rc6_t;
+
+static void m38_init(chk_engine_t *eng, void *raw) {
+    m38_i915_rc6_t *c = (m38_i915_rc6_t *)raw;
+    c->w_qlock = chk_word_alloc(eng, 0ULL);
+    c->w_active_jobs = chk_word_alloc(eng, 0ULL);
+    c->w_rc6_sleeping = chk_word_alloc(eng, 0ULL);
+    c->w_viol = chk_word_alloc(eng, 0ULL);
+}
+
+static void m38_submit_wake(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m38_i915_rc6_t *c = (m38_i915_rc6_t *)raw;
+    m21_lock(eng, c->w_qlock);
+    chk_word_store(eng, c->w_rc6_sleeping, 0ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_active_jobs, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_qlock);
+
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_rc6_sleeping, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_word_store(eng, c->w_viol, 1ULL, CHK_MO_SEQ_CST);
+    }
+
+    m21_lock(eng, c->w_qlock);
+    chk_word_store(eng, c->w_active_jobs, 0ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_qlock);
+}
+
+static void m38_rc6_worker(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m38_i915_rc6_t *c = (m38_i915_rc6_t *)raw;
+    uint64_t pre_active = chk_word_load(eng, c->w_active_jobs, CHK_MO_RELAXED);
+    chk_yield(eng);
+    m21_lock(eng, c->w_qlock);
+    bool idle_ok = g_m38_bug
+                       ? (pre_active == 0ULL)
+                       : (chk_word_load(eng, c->w_active_jobs, CHK_MO_SEQ_CST) == 0ULL);
+    if (idle_ok) {
+        chk_word_store(eng, c->w_rc6_sleeping, 1ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_qlock);
+}
+
+static void m38_inv(chk_engine_t *eng, void *raw, bool at_end) {
+    (void)at_end;
+    m38_i915_rc6_t *c = (m38_i915_rc6_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_viol) == 0ULL,
+               "i915 manual RC6 sleep entered while engine job active");
+}
+
+static bool run_m38_i915_rc6_model(bool bug) {
+    g_m38_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "i915-submit-wake", .fn = m38_submit_wake, .cpu = 0U, .is_irq = false },
+        { .name = "i915-rc6-worker", .fn = m38_rc6_worker, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "i915-rc6-vs-submit-wake",
+        .state_size = sizeof(m38_i915_rc6_t),
+        .init_fn = m38_init,
+        .invariant_fn = m38_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -3879,6 +4044,14 @@ int main(void) {
     must(run_m36_radeon_plimit_model(false), "clean radeon SI persistent plimit clamp must pass");
     must(!run_m36_radeon_plimit_model(true), "planted bug: stale pre-lock plimit check raising clock while limited must be caught");
 
-    printf("test_models: 36 kernel models passed, 40/40 planted bugs caught by check/\n");
+    /* 37. Track G8 Intel i915 execlist submit vs concurrent engine reset serialization */
+    must(run_m37_i915_reset_model(false), "clean i915 execlist reset-vs-submit must pass");
+    must(!run_m37_i915_reset_model(true), "planted bug: ELSP submit during active engine reset must be caught");
+
+    /* 38. Track G8 Intel i915 manual RC6 sleep vs concurrent submit wake race */
+    must(run_m38_i915_rc6_model(false), "clean i915 manual RC6 idle re-check must pass");
+    must(!run_m38_i915_rc6_model(true), "planted bug: entering RC6 while engine active must be caught");
+
+    printf("test_models: 38 kernel models passed, 42/42 planted bugs caught by check/\n");
     return 0;
 }

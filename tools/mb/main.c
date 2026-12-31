@@ -93,6 +93,7 @@ static void print_help(void) {
            "  ./mb modtest [isa...]            Run Track K native C23 .ko ELF64 linker, loader.efi preload, driver+FS load/unload & fuzz_k\n"
            "  ./mb panthtest [isa...]          Run Track G4 Mali-G720 CSF panthor UAPI, pt_job, fault/idle/hang/limit/share, panthor.ko & fuzz_g4\n"
            "  ./mb radtest [isa...]            Run Track G5 AMD Radeon RDNA2 + SI amdgpu 3.64 UAPI, amdsync, amdhang, plimit, amdgpu.ko & fuzz_g5\n"
+           "  ./mb i915test [isa...]           Run Track G8 Intel Gen 9.5 i915 1.6 UAPI, BCS checker, PPGTT, KMS/CRC, hang/ban, i915kms.ko & fuzz_g8\n"
            "  ./mb bench [--enforce] [isa...]  Run interleaved benchmarks vs stock FreeBSD (Charter D12)\n"
            "  ./mb metalimg [isa...]           Build flashable UEFI GPT images for bare metal\n"
            "  ./mb measure [--local] [isa...]  Trace stock FreeBSD contract with DTrace in QEMU\n"
@@ -159,6 +160,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "radtest") == 0) {
         return cmd_radtest(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "i915test") == 0) {
+        return cmd_i915test(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "bench") == 0) {
         return cmd_bench(argc - 2, argv + 2);

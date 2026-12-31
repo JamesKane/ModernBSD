@@ -94,6 +94,7 @@ int cmd_avtest(int argc, char **argv);
 int cmd_modtest(int argc, char **argv);
 int cmd_panthtest(int argc, char **argv);
 int cmd_radtest(int argc, char **argv);
+int cmd_i915test(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
 int cmd_metalimg(int argc, char **argv);
 

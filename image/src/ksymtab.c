@@ -134,6 +134,8 @@ MB_EXPORT_SYMBOL(mb_panthor_rebind);
 MB_EXPORT_SYMBOL(mb_panthor_unbind);
 MB_EXPORT_SYMBOL(mb_radeon_module_load);
 MB_EXPORT_SYMBOL(mb_radeon_module_unload);
+MB_EXPORT_SYMBOL(mb_i915_module_load);
+MB_EXPORT_SYMBOL(mb_i915_module_unload);
 MB_EXPORT_SYMBOL(mb_input_register);
 MB_EXPORT_SYMBOL(mb_input_unregister);
 MB_EXPORT_SYMBOL(mb_input_push_event);

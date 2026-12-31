@@ -508,6 +508,8 @@ static mb_errno_t icx_alloc_syncobj(void *MB_NONNULL opaque, mb_fence_t *MB_NULL
     return MB_ENOSPC;
 }
 
+static mb_errno_t lookup_sync_fd(mb_fdtable_t *MB_NONNULL fdt, int fd,
+                                 mb_fence_t *MB_NULLABLE *MB_NONNULL out_fence);
 static mb_errno_t install_sync_fd(mb_fdtable_t *MB_NONNULL fdt, mb_fence_t *MB_NONNULL fence,
                                   int *MB_NONNULL out_fd);
 
@@ -515,6 +517,12 @@ static mb_errno_t icx_install_sync_fd(void *MB_NONNULL opaque, mb_fence_t *MB_NO
                                       int *MB_NONNULL out_fd) {
     drm_icx_env_t *env = (drm_icx_env_t *)opaque;
     return install_sync_fd(env->fdt, fence, out_fd);
+}
+
+static mb_errno_t icx_lookup_sync_fd(void *MB_NONNULL opaque, int fd,
+                                     mb_fence_t *MB_NULLABLE *MB_NONNULL out_fence) {
+    drm_icx_env_t *env = (drm_icx_env_t *)opaque;
+    return lookup_sync_fd(env->fdt, fd, out_fence);
 }
 
 static mb_errno_t lookup_dmabuf_fd(mb_fdtable_t *MB_NONNULL fdt, int fd,
@@ -589,8 +597,10 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
         return MB_ENXIO;
     }
 
-    /* Dispatch driver-private ioctls (0x40..0x9f, excluding M8 composite 0x5f) to driver. */
-    if (nr >= MB_DRM_COMMAND_BASE && nr < MB_DRM_COMMAND_END && nr != MB_DRM_NR_MB_COMPOSITE &&
+    /* Dispatch driver-private ioctls (0x40..0x9f) to driver; reserve 0x5f for M8 composite only
+     * on drivers that implement gpu_submit (so i915's 0x5f GEM_SET_DOMAIN routes cleanly). */
+    bool is_m8_composite = (nr == MB_DRM_NR_MB_COMPOSITE && dev->ops->gpu_submit != nullptr);
+    if (nr >= MB_DRM_COMMAND_BASE && nr < MB_DRM_COMMAND_END && !is_m8_composite &&
         dev->ops->driver_ioctl != nullptr) {
         drm_icx_env_t env = { .cl = cl, .fdt = fdt };
         mb_drm_ioctl_ctx_t icx = {
@@ -605,6 +615,7 @@ mb_errno_t mb_drm_ioctl(mb_drm_client_t *MB_NONNULL cl, mb_fdtable_t *MB_NONNULL
             .signal_syncobj = icx_signal_syncobj,
             .alloc_syncobj = icx_alloc_syncobj,
             .install_sync_fd = icx_install_sync_fd,
+            .lookup_sync_fd = icx_lookup_sync_fd,
         };
         return dev->ops->driver_ioctl(dev, &icx, nr, data, user_len, ctx);
     }
