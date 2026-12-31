@@ -244,6 +244,10 @@ static mb_errno_t ahci_blk_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op,
     }
 
     mb_errno_t err = MB_OK;
+    if (op == MB_BLK_DISCARD) {
+        mb_lease_leave(a->lease);
+        return MB_ENOTSUP;
+    }
     if (op == MB_BLK_FLUSH) {
         mb_spin_lock(&a->lock);
         err = ahci_exec_cmd(a, 0xeaU /* FLUSH CACHE EXT */, 0ULL, 0U, false, 0U);

@@ -21,4 +21,10 @@
                                         const char *MB_NONNULL mountpoint, bool read_only,
                                         mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt);
 
+void mb_zfs_init(void);
+[[nodiscard]] mb_errno_t mb_zfs_mount_ro(const char *MB_NONNULL from,
+                                         mb_vnode_t *MB_NULLABLE covered,
+                                         const char *MB_NONNULL mountpoint, bool read_only,
+                                         mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt);
+
 #endif /* MB_SERVICES_FS_H */

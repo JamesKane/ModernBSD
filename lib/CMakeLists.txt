@@ -13,6 +13,9 @@ mb_c_module(lib_core
     src/geom.c
     src/ufs.c
     src/msdos.c
+    src/nvlist.c
+    src/zfs.c
+    src/zfs_zstd.c
     src/netparse.c
     src/tcp.c
     src/aml.c

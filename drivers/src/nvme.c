@@ -426,6 +426,87 @@ static mb_errno_t nvme_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, uin
     if (op == MB_BLK_FLUSH) {
         return nvme_io_chunk(nv, MB_BLK_FLUSH, 0ULL, nullptr, 0U, ctx);
     }
+    if (op == MB_BLK_DISCARD) {
+        uint64_t smask = (uint64_t)nv->sector_size - 1ULL;
+        if (len == 0U || (byte_off & smask) != 0ULL || ((uint64_t)len & smask) != 0ULL ||
+            byte_off + len > dev->media_size || nv->io_fast_dma.cpu_va == nullptr) {
+            return MB_ENOTSUP;
+        }
+        /* Dataset Management Deallocate (NVMe opcode 0x09) single-range descriptor. */
+        uint8_t dsm[16] = {};
+        uint32_t nlb = (uint32_t)(len / (size_t)nv->sector_size);
+        uint64_t slba = byte_off / (uint64_t)nv->sector_size;
+        dsm[4] = (uint8_t)(nlb & 0xffU);
+        dsm[5] = (uint8_t)((nlb >> 8) & 0xffU);
+        dsm[6] = (uint8_t)((nlb >> 16) & 0xffU);
+        dsm[7] = (uint8_t)((nlb >> 24) & 0xffU);
+        for (size_t i = 0U; i < 8U; i++) {
+            dsm[8U + i] = (uint8_t)((slba >> (i * 8U)) & 0xffU);
+        }
+        mb_errno_t gerr = mb_lease_enter(nv->lease);
+        if (mb_is_err(gerr)) {
+            return gerr;
+        }
+        size_t slot = NVME_MAX_SLOTS;
+        mb_spin_lock(&nv->io_lock);
+        for (;;) {
+            if (nv->stopped) {
+                mb_spin_unlock(&nv->io_lock);
+                mb_lease_leave(nv->lease);
+                return MB_ENXIO;
+            }
+            for (size_t i = 0U; i < NVME_MAX_SLOTS; i++) {
+                if (!nv->slots[i].in_use) {
+                    slot = i;
+                    nv->slots[i].in_use = true;
+                    nv->slots[i].done = false;
+                    nv->slots[i].err = MB_OK;
+                    nv->next_cid++;
+                    if (nv->next_cid == 0U) {
+                        nv->next_cid = 1U;
+                    }
+                    nv->slots[i].cid = nv->next_cid;
+                    break;
+                }
+            }
+            if (slot < NVME_MAX_SLOTS) {
+                break;
+            }
+            mb_wait_sleep(&nv->io_lock, &nv->io_waiters, 0ULL, ctx);
+        }
+        uint8_t *fbuf = (uint8_t *)nv->io_fast_dma.cpu_va + slot * 4096U;
+        memcpy(fbuf, dsm, sizeof(dsm));
+        nvme_sqe_t *sq = (nvme_sqe_t *)nv->iosq_dma.cpu_va;
+        nvme_sqe_t cmd = {};
+        cmd.cdw0 = 0x09U | ((uint32_t)nv->slots[slot].cid << 16);
+        cmd.nsid = nv->nsid;
+        cmd.prp1 = nv->io_fast_dma.bus_addr.raw + (uint64_t)slot * 4096ULL;
+        cmd.cdw10 = 0U;        /* NR = 1 range (0-based) */
+        cmd.cdw11 = 1U << 2;   /* AD = Deallocate */
+        sq[nv->iosq_tail] = cmd;
+        atomic_thread_fence(memory_order_seq_cst);
+        nv->iosq_tail = (uint16_t)((nv->iosq_tail + 1U) % NVME_IO_QSIZE);
+        nvme_write_db(nv, nvme_sq_db_off(nv, 1U), nv->iosq_tail);
+        for (uint32_t sp = 0U; sp < 400U && !nv->slots[slot].done && !nv->stopped; sp++) {
+            if (nvme_poll_iocq_locked(nv) && nv->slots[slot].done) {
+                break;
+            }
+            mb_platform_cpu_relax();
+        }
+        while (!nv->slots[slot].done && !nv->stopped) {
+            if (nvme_poll_iocq_locked(nv) && nv->slots[slot].done) {
+                break;
+            }
+            mb_wait_sleep(&nv->io_lock, &nv->io_waiters, arch_ticks_now() + 10000ULL, ctx);
+        }
+        mb_errno_t io_err = nv->slots[slot].done ? nv->slots[slot].err : MB_ENXIO;
+        nv->slots[slot].in_use = false;
+        nv->slots[slot].done = false;
+        mb_wait_wake_all(&nv->io_waiters);
+        mb_spin_unlock(&nv->io_lock);
+        mb_lease_leave(nv->lease);
+        return io_err;
+    }
     uint64_t smask = (uint64_t)nv->sector_size - 1ULL;
     if (buf == nullptr || len == 0U || (byte_off & smask) != 0ULL ||
         ((uint64_t)len & smask) != 0ULL || byte_off + len > dev->media_size) {

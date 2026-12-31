@@ -27,6 +27,7 @@ enum mb_bio_cmd : uint8_t {
     MB_BIO_READ = 0,
     MB_BIO_WRITE = 1,
     MB_BIO_FLUSH = 2,
+    MB_BIO_DELETE = 3,
 };
 
 typedef struct mb_geom_provider {
@@ -52,6 +53,7 @@ typedef struct mb_geom_provider {
 void mb_geom_init(void);
 mb_geom_provider_t *MB_NULLABLE mb_geom_find(const char *MB_NONNULL name);
 mb_geom_provider_t *MB_NULLABLE mb_geom_find_by_kind(enum mb_part_kind kind);
+size_t mb_geom_list_providers(mb_geom_provider_t *MB_NULLABLE *MB_NONNULL out, size_t max_out);
 [[nodiscard]] mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd,
                                     uint64_t byte_off, void *MB_NULLABLE buf, size_t len,
                                     mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);

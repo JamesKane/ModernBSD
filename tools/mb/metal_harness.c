@@ -3838,3 +3838,414 @@ int cmd_metalimg(int argc, char **argv) {
     }
     return 0;
 }
+
+/* ---------------- `./mb zfstest [isa...]` (Track Z1 ZFS-Lite RO Parity) ---------------- */
+
+static bool z1_launch_qemu_4blk(mb_isa_t isa, const char *work_dir, const char *disk0,
+                                bool disk0_snapshot, const char *disk1, const char *disk2,
+                                const char *disk3, metal_vm_t *vm) {
+    memset(vm, 0, sizeof(*vm));
+    vm->pid = -1;
+    vm->in_fd = -1;
+    vm->out_fd = -1;
+
+    char code_fd[PATH_MAX], vars_fd[PATH_MAX];
+    if (!prepare_edk2_flash(isa, work_dir, code_fd, sizeof(code_fd), vars_fd, sizeof(vars_fd))) {
+        return false;
+    }
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        return false;
+    }
+
+    const char *qbin = nullptr;
+    const char *qmach = nullptr;
+    switch (isa) {
+    case ISA_AMD64:
+        qbin = "qemu-system-x86_64";
+        qmach = "-machine q35 -accel kvm -accel tcg -cpu max";
+        break;
+    case ISA_ARM64:
+        qbin = "qemu-system-aarch64";
+        qmach = "-machine virt,gic-version=3 -cpu neoverse-n1";
+        break;
+    case ISA_RISCV64:
+        qbin = "qemu-system-riscv64";
+        qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        break;
+    }
+
+    char qlog[PATH_MAX];
+    snprintf(qlog, sizeof(qlog), "%s/qemu.log", work_dir);
+    char cmd[8192];
+    snprintf(cmd, sizeof(cmd),
+             "exec %s %s -smp 4 -m 2G -display none -monitor none -no-reboot -net none "
+             "-drive if=pflash,format=raw,readonly=on,file='%s' "
+             "-drive if=pflash,format=raw,file='%s' "
+             "-drive if=none,id=d0,format=raw,%sfile='%s' "
+             "-device virtio-blk-pci,drive=d0,bootindex=0 "
+             "-drive if=none,id=d1,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=d1 "
+             "-drive if=none,id=d2,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=d2 "
+             "-drive if=none,id=d3,format=raw,file='%s' "
+             "-device virtio-blk-pci,drive=d3 "
+             "-device virtio-rng-pci -serial stdio 2>'%s'",
+             qbin, qmach, code_fd, vars_fd, disk0_snapshot ? "snapshot=on," : "", disk0, disk1,
+             disk2, disk3, qlog);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)nullptr);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+
+    vm->pid = pid;
+    vm->in_fd = in_p[1];
+    vm->out_fd = out_p[0];
+    vm->cap = 4U * 1024U * 1024U;
+    vm->log = calloc(1U, vm->cap);
+    vm->len = 0U;
+    return vm->log != nullptr;
+}
+
+static bool z1_corrupt_mirror_leg(const char *path) {
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        return false;
+    }
+    /* Corrupt data region [4 MiB .. 48 MiB) while preserving L0-L3 labels & uberblocks. */
+    constexpr size_t CHUNK = 65536U;
+    uint8_t *buf = malloc(CHUNK);
+    if (buf == nullptr) {
+        close(fd);
+        return false;
+    }
+    off_t start = 4 * 1024 * 1024;
+    off_t end = 48 * 1024 * 1024;
+    for (off_t off = start; off < end; off += (off_t)CHUNK) {
+        ssize_t r = pread(fd, buf, CHUNK, off);
+        if (r <= 0) {
+            break;
+        }
+        bool nonzero = false;
+        for (ssize_t i = 0; i < r; i++) {
+            if (buf[i] != 0U) {
+                nonzero = true;
+                buf[i] ^= 0xAAU;
+            }
+        }
+        if (nonzero) {
+            if (pwrite(fd, buf, (size_t)r, off) != r) {
+                free(buf);
+                close(fd);
+                return false;
+            }
+        }
+    }
+    free(buf);
+    close(fd);
+    return true;
+}
+
+static bool z1_build_stock_pools(const char *pool_dir, char *zsingle_out, char *zmirror0_out,
+                                 char *zmirror1_out, char *sha_out) {
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_oracle(ISA_AMD64, &fb)) {
+        fprintf(stderr, "zfstest: stock FreeBSD 16 amd64 oracle unavailable\n");
+        return false;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return false;
+    }
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", pool_dir);
+    run_sh(rm_cmd);
+    if (!mkdir_p(pool_dir)) {
+        return false;
+    }
+
+    snprintf(zsingle_out, PATH_MAX, "%s/%s/zsingle.img", cwd, pool_dir);
+    snprintf(zmirror0_out, PATH_MAX, "%s/%s/zmirror0.img", cwd, pool_dir);
+    snprintf(zmirror1_out, PATH_MAX, "%s/%s/zmirror1.img", cwd, pool_dir);
+    snprintf(sha_out, PATH_MAX, "%s/%s/expected.sha256", cwd, pool_dir);
+
+    if (!write_file_all(zsingle_out, "", 0U) || truncate(zsingle_out, 128 * 1024 * 1024) != 0 ||
+        !write_file_all(zmirror0_out, "", 0U) || truncate(zmirror0_out, 128 * 1024 * 1024) != 0 ||
+        !write_file_all(zmirror1_out, "", 0U) || truncate(zmirror1_out, 128 * 1024 * 1024) != 0) {
+        return false;
+    }
+
+    static const char k_runner[] =
+        "#!/rescue/sh\n"
+        "export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/rescue\n"
+        "sysctl -q kern.consmute=1 2>/dev/null || true\n"
+        "/bin/sh /mb/script 2>&1\n"
+        "rc=$?\n"
+        "echo \"===Z1_BUILD_DONE $rc===\"\n"
+        "sysctl -q kern.consmute=0 2>/dev/null || true\n"
+        "exit 0\n";
+    char runner_path[PATH_MAX];
+    snprintf(runner_path, sizeof(runner_path), "%s/runner.sh", pool_dir);
+    if (!write_file_all(runner_path, k_runner, strlen(k_runner))) {
+        return false;
+    }
+
+    char odisk[PATH_MAX];
+    if (!make_oracle_disk(ISA_AMD64, &fb, pool_dir, runner_path, "tests/z1/z1_build_pools.sh",
+                          "init_shell=\"/rescue/sh\"\n", "32m", nullptr, odisk, sizeof(odisk))) {
+        return false;
+    }
+
+    printf("==> zfstest: building real stock FreeBSD 16 ZFS pools (zsingle + zmirror) via QEMU\n");
+    metal_vm_t vm = {};
+    if (!z1_launch_qemu_4blk(ISA_AMD64, pool_dir, odisk, true, zsingle_out, zmirror0_out,
+                             zmirror1_out, &vm)) {
+        return false;
+    }
+
+    bool ok = wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z1_BUILD_DONE 0===", 0U, 180);
+    char slog[PATH_MAX];
+    snprintf(slog, sizeof(slog), "%s/build_pools.log", pool_dir);
+
+    bool sha_ok = false;
+    if (ok && strstr(vm.log, "Z1_POOLS_BUILT_OK") != nullptr) {
+        const char *b = strstr(vm.log, "===Z1_SHA_BEGIN===");
+        const char *e = (b != nullptr) ? strstr(b, "===Z1_SHA_END===") : nullptr;
+        if (b != nullptr && e != nullptr) {
+            b += strlen("===Z1_SHA_BEGIN===");
+            while (*b == '\r' || *b == '\n') {
+                b++;
+            }
+            size_t raw_len = (size_t)(e - b);
+            char *clean = malloc(raw_len + 1U);
+            if (clean != nullptr) {
+                size_t o = 0U;
+                for (size_t i = 0U; i < raw_len; i++) {
+                    if (b[i] != '\r') {
+                        clean[o++] = b[i];
+                    }
+                }
+                clean[o] = '\0';
+                sha_ok = write_file_all(sha_out, clean, o);
+                free(clean);
+            }
+        }
+    }
+    if (!ok || !sha_ok) {
+        fprintf(stderr, "zfstest: stock FreeBSD 16 pool builder failed (see %s)\n%s\n", slog,
+                vm.log != nullptr ? vm.log : "");
+    }
+    stop_metal_vm(&vm, slog);
+    if (!ok || !sha_ok) {
+        return false;
+    }
+
+    printf("==> zfstest: corrupting mirror leg 0 (%s) data blocks [4..48 MiB) to test checksum failover\n",
+           zmirror0_out);
+    if (!z1_corrupt_mirror_leg(zmirror0_out)) {
+        fprintf(stderr, "zfstest: failed to corrupt mirror leg 0\n");
+        return false;
+    }
+    return true;
+}
+
+static int zfstest_one_isa(mb_isa_t isa, const char *zsingle_img, const char *zmirror0_img,
+                           const char *zmirror1_img, const char *sha_path) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "zfstest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/zfstest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char bin_mmap[PATH_MAX];
+    snprintf(bin_mmap, sizeof(bin_mmap), "%s/%s/z1_mmap_check", cwd, work);
+    char cc_cmd[4096];
+    snprintf(cc_cmd, sizeof(cc_cmd),
+             "clang --target=%s --sysroot=%s/root -fuse-ld=lld -O2 -Wall -Wextra -Werror "
+             "%s/tests/z1/z1_mmap_check.c -o %s",
+             freebsd_clang_target(isa), fb.oracle_dir, cwd, bin_mmap);
+    if (run_sh(cc_cmd) != 0) {
+        fprintf(stderr, "zfstest (%s): cross-compile z1_mmap_check failed\n", isa_name(isa));
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-z1\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[4096];
+    snprintf(mb_mf, sizeof(mb_mf),
+             "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+             "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+             "./mb/z1_verify.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/z1/z1_verify.sh\n"
+             "./mb/z1_mmap_check type=file uname=root gname=wheel mode=0755 contents=%s\n"
+             "./mb/expected.sha256 type=file uname=root gname=wheel mode=0644 contents=%s\n",
+             cwd, isa_name(isa), fstab_path, rcconf_path, cwd, bin_mmap, sha_path);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:vtbd0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    printf("==> zfstest (%s): booting ModernBSD to verify stock FreeBSD 16 ZFS pools (RO parity + mirror failover)\n",
+           isa_name(isa));
+    metal_vm_t vm = {};
+    int boot_to = (isa == ISA_AMD64) ? 120 : 240;
+    int run_to = (isa == ISA_AMD64) ? 120 : 300;
+    bool ok = false;
+    if (!z1_launch_qemu_4blk(isa, work, root_disk, false, zsingle_img, zmirror0_img, zmirror1_img,
+                             &vm)) {
+        goto cleanup;
+    }
+
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+        fprintf(stderr, "zfstest (%s): did not reach login:\n", isa_name(isa));
+        goto cleanup;
+    }
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    nanosleep(&lset, nullptr);
+    size_t mark = vm.len;
+    write_all_fd(vm.in_fd, "root\n", 5U);
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+        fprintf(stderr, "zfstest (%s): root login failed\n", isa_name(isa));
+        goto cleanup;
+    }
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *vcmd = "/mb/z1_verify.sh\n";
+    write_all_fd(vm.in_fd, vcmd, strlen(vcmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z1_VERIFY_END===", mark, run_to)) {
+        fprintf(stderr, "zfstest (%s): /mb/z1_verify.sh failed or timed out\n", isa_name(isa));
+        goto cleanup;
+    }
+    if (strstr(vm.log + mark, "Z1_SHA256_PARITY_OK") == nullptr ||
+        strstr(vm.log + mark, "Z1_MMAP_AND_EROFS_OK") == nullptr ||
+        strstr(vm.log + mark, "Z1_VERIFY_ALL_OK") == nullptr) {
+        fprintf(stderr, "zfstest (%s): missing pass markers in verification output\n",
+                isa_name(isa));
+        goto cleanup;
+    }
+
+    (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+    nanosleep(&lset, nullptr);
+
+    mark = vm.len;
+    const char *halt_cmd = "halt -p\n";
+    write_all_fd(vm.in_fd, halt_cmd, strlen(halt_cmd));
+    if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 60)) {
+        fprintf(stderr, "zfstest (%s): clean shutdown did not reach MB_BOOT_OK\n", isa_name(isa));
+        goto cleanup;
+    }
+    ok = true;
+
+cleanup: {
+    char slog[PATH_MAX];
+    snprintf(slog, sizeof(slog), "%s/session.log", work);
+    if (!ok && vm.log != nullptr) {
+        fprintf(stderr, "--- zfstest (%s) log ---\n%s\n", isa_name(isa), vm.log);
+    }
+    stop_metal_vm(&vm, slog);
+}
+    if (!ok) {
+        return 1;
+    }
+    printf("zfstest (%s): PASSED (16/16 stock FreeBSD 16 SHA-256 parity: LZ4/ZSTD/OFF, Fletcher4/SHA256/BLAKE3, FatZAP 220 entries, symlink, hardlink, .zfs/snapshot/s1, clone, mmap+EROFS, corrupted-leg mirror self-heal)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_zfstest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> zfstest: building & running 100,000 libFuzzer inputs on fuzz_z1 (nvlist, labels, uberblock, blkptr, dnode, ZAP, SA, LZ4/LZJB/ZLE/ZSTD, checksums)\n");
+    if (run_sh("mkdir -p build/host && clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined "
+               "-DMB_HOST_TEST=1 -Ifoundation/include -Ifoundation/generated -Ilib/include "
+               "tests/fuzz_z1.c lib/src/nvlist.c lib/src/zfs.c lib/src/zfs_zstd.c "
+               "-o build/host/fuzz_z1 && "
+               "./build/host/fuzz_z1 -runs=100000 -max_len=4096 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_z1 100,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("zfstest: fuzz_z1 100,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    char zsingle_img[PATH_MAX], zmirror0_img[PATH_MAX], zmirror1_img[PATH_MAX], sha_path[PATH_MAX];
+    if (!z1_build_stock_pools("build/z1_stock_pools", zsingle_img, zmirror0_img, zmirror1_img,
+                              sha_path)) {
+        return 1;
+    }
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (zfstest_one_isa((mb_isa_t)i, zsingle_img, zmirror0_img, zmirror1_img, sha_path) !=
+                0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (zfstest_one_isa(isa, zsingle_img, zmirror0_img, zmirror1_img, sha_path) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}

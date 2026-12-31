@@ -365,12 +365,14 @@ mb_errno_t mb_vfs_unmount(const char *MB_NONNULL mountpoint, bool force,
                 (void)m->sync(m, ctx);
             }
             mb_vfs_unregister_mount(m);
+            (void)mb_kern_epoch_poll();
+            (void)mb_kern_epoch_poll();
             mb_vnode_t *root_vp = m->root;
             m->root = nullptr;
             mb_vnode_t *cov_vp = m->covered;
             m->covered = nullptr;
             mb_errno_t err = (m->unmount != nullptr) ? m->unmount(m, force, ctx) : MB_OK;
-            if (m->vnodes_tracked) {
+            if (m->mod_lease != nullptr && m->vnodes_tracked) {
                 revoke_dynamic_mount_vnodes(m);
                 atomic_thread_fence(memory_order_seq_cst);
                 m->mod_lease = nullptr;

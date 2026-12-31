@@ -36,6 +36,8 @@
 #include <lib/signals.h>
 #include <lib/tcp.h>
 #include <lib/ufs.h>
+#include <lib/nvlist.h>
+#include <lib/zfs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3393,6 +3395,180 @@ static void test_g7_nvidia_nova(void) {
     free(nsim);
 }
 
+static void test_z1_zfs_read(void) {
+    /* 1. XDR nvlist encode/decode round-trip (nested nvlist + nvlist_array + truncation). */
+    uint8_t child_buf[256];
+    mb_nvl_enc_t ce = {};
+    mb_nvl_enc_init(&ce, (mb_mut_span_t){ child_buf, sizeof(child_buf) }, false, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_string(&ce, "type", "disk");
+    mb_nvl_enc_add_u64(&ce, "guid", 0x1122334455667788ULL);
+    size_t child_len = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&ce, &child_len)), "encode child nvlist");
+
+    uint8_t tree_buf[512];
+    mb_nvl_enc_t te = {};
+    mb_nvl_enc_init(&te, (mb_mut_span_t){ tree_buf, sizeof(tree_buf) }, false, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_string(&te, "type", "mirror");
+    mb_nvl_enc_add_u64(&te, "id", 0ULL);
+    mb_nvl_enc_add_u64(&te, "ashift", 12ULL);
+    mb_nvl_enc_add_u64(&te, "asize", 128ULL * 1024ULL * 1024ULL);
+    mb_span_t kids[1] = { { child_buf, child_len } };
+    mb_nvl_enc_add_nvlist_array(&te, "children", kids, 1U);
+    size_t tree_len = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&te, &tree_len)), "encode vdev_tree nvlist");
+
+    uint8_t feat_buf[256];
+    mb_nvl_enc_t fe = {};
+    mb_nvl_enc_init(&fe, (mb_mut_span_t){ feat_buf, sizeof(feat_buf) }, false, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_bool(&fe, "com.delphix:hole_birth");
+    mb_nvl_enc_add_bool(&fe, "com.delphix:embedded_data");
+    mb_nvl_enc_add_bool(&fe, "org.freebsd:zstd_compress");
+    mb_nvl_enc_add_bool(&fe, "org.openzfs:blake3");
+    size_t feat_len = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&fe, &feat_len)), "encode features_for_read");
+
+    uint8_t root_buf[1024];
+    mb_nvl_enc_t re = {};
+    mb_nvl_enc_init(&re, (mb_mut_span_t){ root_buf, sizeof(root_buf) }, true, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_u64(&re, "version", MB_ZFS_SPA_VERSION_5000);
+    mb_nvl_enc_add_u64(&re, "state", MB_ZFS_POOL_STATE_ACTIVE);
+    mb_nvl_enc_add_u64(&re, "txg", 42ULL);
+    mb_nvl_enc_add_u64(&re, "pool_guid", 0xaaaa111122223333ULL);
+    mb_nvl_enc_add_u64(&re, "top_guid", 0xbbbb111122223333ULL);
+    mb_nvl_enc_add_u64(&re, "guid", 0x1122334455667788ULL);
+    mb_nvl_enc_add_string(&re, "name", "zdesktop");
+    mb_nvl_enc_add_nvlist_body(&re, "vdev_tree", (mb_span_t){ tree_buf, tree_len });
+    mb_nvl_enc_add_nvlist_body(&re, "features_for_read", (mb_span_t){ feat_buf, feat_len });
+    size_t root_len = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&re, &root_len)), "encode label root nvlist");
+
+    mb_zfs_label_info_t linfo = {};
+    check(mb_is_ok(mb_zfs_parse_label_nvlist((mb_span_t){ root_buf, root_len }, &linfo)) &&
+              strcmp(linfo.pool_name, "zdesktop") == 0 && linfo.txg == 42ULL &&
+              linfo.top_kind == 2U && linfo.ashift == 12ULL && linfo.n_children == 1U &&
+              linfo.child_guids[0] == 0x1122334455667788ULL,
+          "parse ZFS vdev label nvlist");
+
+    /* Truncated nvlist must fail cleanly. */
+    mb_nvl_view_t bad_v = {};
+    check(mb_is_err(mb_nvl_open((mb_span_t){ root_buf, root_len - 12U }, &bad_v)),
+          "reject truncated nvlist");
+
+    /* Unknown active read feature must fail with MB_ENOTSUP. */
+    uint8_t bad_feat[128];
+    mb_nvl_enc_t bfe = {};
+    mb_nvl_enc_init(&bfe, (mb_mut_span_t){ bad_feat, sizeof(bad_feat) }, false, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_bool(&bfe, "org.example:future_incompatible_feature");
+    size_t bf_len = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&bfe, &bf_len)), "encode bad feat");
+    uint8_t bad_root[512];
+    mb_nvl_enc_t bre = {};
+    mb_nvl_enc_init(&bre, (mb_mut_span_t){ bad_root, sizeof(bad_root) }, true, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_nvlist_body(&bre, "features_for_read", (mb_span_t){ bad_feat, bf_len });
+    size_t br_len = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&bre, &br_len)), "encode bad root");
+    mb_nvl_view_t brv = {};
+    check(mb_is_ok(mb_nvl_open((mb_span_t){ bad_root, br_len }, &brv)) &&
+              mb_zfs_check_label_features(&brv).code == MB_ENOTSUP.code,
+          "reject unsupported features_for_read with ENOTSUP");
+
+    /* 2. Checksums: SHA-256 ("abc"), BLAKE3 ("" & "abc"), Fletcher-4, zio_eck_t label. */
+    uint8_t sha_abc[32];
+    mb_zfs_sha256_raw((mb_span_t){ (const uint8_t *)"abc", 3U }, sha_abc);
+    static const uint8_t k_sha256_abc[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
+        0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00,
+        0x15, 0xad,
+    };
+    check(memcmp(sha_abc, k_sha256_abc, 32U) == 0, "SHA-256 FIPS test vector 'abc'");
+
+    /* BLAKE3 official vector for empty input: af1349b9f5f9a1a6 a0404dea36dcc949 9bcb25c9adc112b7 cc9a93cae41f3262 */
+    mb_zfs_cksum_t b3_empty = {};
+    mb_zfs_blake3_cksum((mb_span_t){ (const uint8_t *)"", 0U }, nullptr, &b3_empty);
+    check(b3_empty.word[0] == 0xa6a1f9f5b94913afULL && b3_empty.word[1] == 0x49c9dc36ea4d40a0ULL &&
+              b3_empty.word[2] == 0xb712c1adc925cb9bULL && b3_empty.word[3] == 0x62321fe4ca939accULL,
+          "BLAKE3 official empty vector");
+
+    /* BLAKE3 multi-chunk (> 2048 B) keyed mode determinism + flip sensitivity. */
+    uint8_t big[3072];
+    for (size_t i = 0U; i < sizeof(big); i++) {
+        big[i] = (uint8_t)(i * 37U + 11U);
+    }
+    uint8_t salt[32];
+    for (size_t i = 0U; i < 32U; i++) {
+        salt[i] = (uint8_t)(0xa0U + i);
+    }
+    mb_zfs_cksum_t b3_a = {}, b3_b = {};
+    mb_zfs_blake3_cksum((mb_span_t){ big, sizeof(big) }, salt, &b3_a);
+    big[2500] ^= 0x01U;
+    mb_zfs_blake3_cksum((mb_span_t){ big, sizeof(big) }, salt, &b3_b);
+    check(b3_a.word[0] != b3_b.word[0] || b3_a.word[3] != b3_b.word[3],
+          "BLAKE3 multi-chunk keyed avalanche");
+
+    /* Fletcher-4 sanity */
+    uint8_t f4_in[16] = { 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0 };
+    mb_zfs_cksum_t f4 = {};
+    mb_zfs_fletcher4((mb_span_t){ f4_in, sizeof(f4_in) }, false, &f4);
+    check(f4.word[0] == 10ULL && f4.word[1] == 20ULL && f4.word[2] == 35ULL && f4.word[3] == 56ULL,
+          "Fletcher-4 exact sums");
+
+    /* 3. Decompression: LZ4, ZLE, and ZSTD (raw + RLE frames). */
+    /* LZ4: 4-byte BE csize=10, token=0x50 (5 lits "ABCDE", 0 extra match), then match off=1 len=5 -> "ABCDEEEEEE" */
+    uint8_t lz4_src[12] = { 0, 0, 0, 8, 0x51, 'A', 'B', 'C', 'D', 'E', 1, 0 };
+    uint8_t dec_out[16] = {};
+    check(mb_is_ok(mb_zfs_decompress_lz4((mb_span_t){ lz4_src, sizeof(lz4_src) },
+                                         (mb_mut_span_t){ dec_out, 10U })) &&
+              memcmp(dec_out, "ABCDEEEEEE", 10U) == 0,
+          "LZ4 block decompress");
+
+    /* ZSTD RLE frame: 8-byte ZFS header (csize=10) + magic + FHD(single_seg=1,fcs=1B) + fcs=8 + RLE block(last=1,type=1,sz=8 -> (8<<3)|3=0x43) + byte 'Z' */
+    uint8_t zstd_rle[18] = {
+        0,    0,    0,    10,   0,    0,    0,    0,    /* ZFS ZSTD header */
+        0x28, 0xb5, 0x2f, 0xfd, /* ZSTD magic */
+        0x20, 0x08,             /* FHD: single_seg, 1B FCS = 8 */
+        0x43, 0x00, 0x00, 'Z',  /* Last RLE block of 8 'Z's */
+    };
+    mb_zfs_zstd_ws_t *zws = (mb_zfs_zstd_ws_t *)calloc(1U, sizeof(mb_zfs_zstd_ws_t));
+    check(zws != nullptr, "alloc zstd ws");
+    memset(dec_out, 0, sizeof(dec_out));
+    check(mb_is_ok(mb_zfs_decompress_zstd((mb_span_t){ zstd_rle, sizeof(zstd_rle) },
+                                          (mb_mut_span_t){ dec_out, 8U }, zws)) &&
+              memcmp(dec_out, "ZZZZZZZZ", 8U) == 0,
+          "ZSTD RLE frame decompress");
+    free(zws);
+
+    /* 4. Embedded BP 112-byte payload unpack. */
+    uint8_t raw_bp[128];
+    memset(raw_bp, 0, sizeof(raw_bp));
+    memcpy(raw_bp, "EMBEDDED_OK!", 12U);
+    uint64_t eprop = 11ULL | (11ULL << 25) | ((uint64_t)MB_ZFS_COMP_OFF << 32) | (1ULL << 39) |
+                     (1ULL << 63);
+    for (size_t i = 0U; i < 8U; i++) {
+        raw_bp[48U + i] = (uint8_t)((eprop >> (i * 8U)) & 0xffU);
+    }
+    mb_zfs_blkptr_t ebp = {};
+    uint8_t eb_out[112] = {};
+    size_t eb_len = 0U;
+    check(mb_is_ok(mb_zfs_parse_blkptr((mb_span_t){ raw_bp, sizeof(raw_bp) }, &ebp)) &&
+              ebp.embedded && ebp.lsize == 12U && ebp.psize == 12U &&
+              mb_is_ok(mb_zfs_decode_embedded_bp(&ebp, eb_out, &eb_len)) && eb_len == 12U &&
+              memcmp(eb_out, "EMBEDDED_OK!", 12U) == 0,
+          "embedded blkptr decode");
+
+    /* 5. MicroZAP lookup & iteration. */
+    uint8_t mzap[256];
+    memset(mzap, 0, sizeof(mzap));
+    uint64_t zbt_m = MB_ZFS_ZBT_MICRO;
+    memcpy(mzap, &zbt_m, 8U);
+    uint64_t val_root = 34ULL;
+    memcpy(mzap + 64U, &val_root, 8U);
+    memcpy(mzap + 64U + 14U, "ROOT", 5U);
+    uint64_t got_v = 0ULL;
+    check(mb_is_ok(mb_zfs_mzap_lookup((mb_span_t){ mzap, sizeof(mzap) }, "ROOT", &got_v)) &&
+              got_v == 34ULL,
+          "MicroZAP lookup");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -3423,6 +3599,7 @@ int main(void) {
     test_m11_dev_machine();
     test_g6_adreno_and_mdss();
     test_g7_nvidia_nova();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova passed\n");
+    test_z1_zfs_read();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova, z1_zfs_read passed\n");
     return 0;
 }

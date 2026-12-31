@@ -98,6 +98,19 @@ mb_geom_provider_t *MB_NULLABLE mb_geom_find_by_kind(enum mb_part_kind kind)
     return nullptr;
 }
 
+size_t mb_geom_list_providers(mb_geom_provider_t *MB_NULLABLE *MB_NONNULL out, size_t max_out)
+    MB_REQUIRES(!&g_geom_lock) {
+    size_t n = 0U;
+    mb_spin_lock(&g_geom_lock);
+    for (size_t i = 0U; i < GEOM_MAX_PROVIDERS && n < max_out; i++) {
+        if (g_providers[i].active && !g_providers[i].orphaned) {
+            out[n++] = &g_providers[i];
+        }
+    }
+    mb_spin_unlock(&g_geom_lock);
+    return n;
+}
+
 mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd, uint64_t byte_off,
                       void *MB_NULLABLE buf, size_t len, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
@@ -109,7 +122,7 @@ mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd, ui
         mb_gate_leave(&pp->gate);
         return MB_ENXIO;
     }
-    if (cmd == MB_BIO_WRITE) {
+    if (cmd == MB_BIO_WRITE || cmd == MB_BIO_DELETE) {
         if (pp->read_only || mb_is_err(mb_dev_ro_latch_try_write(&pp->ro_latch))) {
             mb_gate_leave(&pp->gate);
             return MB_EROFS;
@@ -121,9 +134,14 @@ mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd, ui
         mb_gate_leave(&pp->gate);
         return MB_OK;
     }
-    if (cmd != MB_BIO_FLUSH) {
+    if (cmd == MB_BIO_READ || cmd == MB_BIO_WRITE) {
         if (buf == nullptr || len == 0U || byte_off > pp->media_size ||
             len > pp->media_size - byte_off) {
+            mb_gate_leave(&pp->gate);
+            return MB_EINVAL;
+        }
+    } else if (cmd == MB_BIO_DELETE) {
+        if (len == 0U || byte_off > pp->media_size || len > pp->media_size - byte_off) {
             mb_gate_leave(&pp->gate);
             return MB_EINVAL;
         }
@@ -137,9 +155,21 @@ mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd, ui
         }
     } else if (pp->cls == MB_GEOM_DISK) {
         if (pp->bdev != nullptr) {
-            enum mb_blk_op bop = (cmd == MB_BIO_READ)
-                                     ? MB_BLK_READ
-                                     : ((cmd == MB_BIO_WRITE) ? MB_BLK_WRITE : MB_BLK_FLUSH);
+            enum mb_blk_op bop = MB_BLK_READ;
+            switch (cmd) {
+            case MB_BIO_READ:
+                bop = MB_BLK_READ;
+                break;
+            case MB_BIO_WRITE:
+                bop = MB_BLK_WRITE;
+                break;
+            case MB_BIO_FLUSH:
+                bop = MB_BLK_FLUSH;
+                break;
+            case MB_BIO_DELETE:
+                bop = MB_BLK_DISCARD;
+                break;
+            }
             res = pp->bdev->ops->io(pp->bdev, bop, byte_off, buf, len, ctx);
         }
     } else if (pp->cls == MB_GEOM_MD) {
@@ -148,6 +178,8 @@ mb_errno_t mb_geom_io(mb_geom_provider_t *MB_NONNULL pp, enum mb_bio_cmd cmd, ui
                 memcpy(buf, pp->md_data + byte_off, len);
             } else if (cmd == MB_BIO_WRITE) {
                 memcpy(pp->md_data + byte_off, buf, len);
+            } else if (cmd == MB_BIO_DELETE) {
+                memset(pp->md_data + byte_off, 0, len);
             }
             res = MB_OK;
         }

@@ -799,6 +799,10 @@ static mb_errno_t xhci_msd_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op,
         return gerr;
     }
 
+    if (op == MB_BLK_DISCARD) {
+        mb_lease_leave(hc->lease);
+        return MB_ENOTSUP;
+    }
     if (op == MB_BLK_FLUSH) {
         uint8_t cdb[16] = { 0x35U }; /* SYNCHRONIZE CACHE(10) */
         mb_sleeplock_lock(&m->msd_lock, ctx);

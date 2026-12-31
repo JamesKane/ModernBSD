@@ -601,6 +601,7 @@ static void init_pci_and_geom(void) {
     mb_dma_init(&g_machine_graph);
     mb_sched_register_riscv_sysctls(&g_machine_graph);
     mb_geom_init();
+    mb_zfs_init();
     mb_usb_set_kbd_callback(usb_kbd_to_console);
     mb_platform_bus_init(&g_machine_graph);
     mb_accel_service_init();

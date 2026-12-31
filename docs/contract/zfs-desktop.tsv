@@ -1,0 +1,81 @@
+# Measured Stock FreeBSD 16 (4ae5cb639ea4) Desktop ZFS Contract (Track Z0)
+# Recorded live via `./mb measure --zfs amd64` (DTrace contract.d on stock GENERIC + zfs.ko)
+# Format: category	identifier	programs	phase	notes
+device	zfs	bectl,zdb,zfs,zpool	Z3	Control device /dev/zfs (mb_cdev_ops_t in L6 contract/zfs)
+device	vtbd2	zdb,zpool	Z1	Leaf GEOM block providers (single/stripe/mirror)
+device	vtbd3	zdb,zpool	Z1	Leaf GEOM block providers (mirror second leg)
+device	geom.ctl	zpool	Z3	GEOM discovery/tasting
+module	zfs	bectl,kldload,zfs,zpool	Z3	Native C23 zfs.ko (MB_MODULE_DEFINE)
+mount	zfs	zfs,zpool	Z1	mount -t zfs (Z1 RO, Z2 RW)
+ioctl	0x40046480	zpool	Z1	DIOCGSECTORSIZE (already in ModernBSD disk cdev)
+ioctl	0x40086481	zdb,zpool	Z1	DIOCGMEDIASIZE (already in ModernBSD disk cdev)
+ioctl	0xc0185a00	zpool	Z3	/dev/zfs ZFS_IOC 0x00 (pool create)
+ioctl	0xc0185a01	zpool	Z3	/dev/zfs ZFS_IOC 0x01 (pool destroy)
+ioctl	0xc0185a02	zpool	Z3	/dev/zfs ZFS_IOC 0x02 (pool import)
+ioctl	0xc0185a03	zpool	Z3	/dev/zfs ZFS_IOC 0x03 (pool export)
+ioctl	0xc0185a04	zfs,zpool	Z3	/dev/zfs ZFS_IOC 0x04 (pool configs)
+ioctl	0xc0185a05	bectl,zfs,zpool	Z3	/dev/zfs ZFS_IOC 0x05 (pool stats)
+ioctl	0xc0185a06	zpool	Z3	/dev/zfs ZFS_IOC 0x06 (pool tryimport)
+ioctl	0xc0185a0a	zpool	Z3	/dev/zfs ZFS_IOC 0x0a (pool scrub/scan)
+ioctl	0xc0185a0d	zpool	Z3	/dev/zfs ZFS_IOC 0x0d (vdev attach)
+ioctl	0xc0185a0e	zpool	Z3	/dev/zfs ZFS_IOC 0x0e (vdev detach)
+ioctl	0xc0185a0f	zpool	Z3	/dev/zfs ZFS_IOC 0x0f (vdev state online/offline)
+ioctl	0xc0185a12	bectl,zfs,zpool	Z3	/dev/zfs ZFS_IOC 0x12 (objset stats)
+ioctl	0xc0185a13	zfs	Z3	/dev/zfs ZFS_IOC 0x13 (objset zplprops)
+ioctl	0xc0185a14	bectl,zfs	Z3	/dev/zfs ZFS_IOC 0x14 (dataset list next)
+ioctl	0xc0185a15	zfs	Z3	/dev/zfs ZFS_IOC 0x15 (snapshot list next)
+ioctl	0xc0185a16	bectl,zfs	Z3	/dev/zfs ZFS_IOC 0x16 (set prop)
+ioctl	0xc0185a17	zfs	Z3	/dev/zfs ZFS_IOC 0x17 (create dataset/clone)
+ioctl	0xc0185a19	zfs	Z3	/dev/zfs ZFS_IOC 0x19 (rollback / destroy)
+ioctl	0xc0185a1a	zfs	Z3	/dev/zfs ZFS_IOC 0x1a (rename)
+ioctl	0xc0185a22	zfs	Z3	/dev/zfs ZFS_IOC 0x22 (promote)
+ioctl	0xc0185a23	zfs	Z3	/dev/zfs ZFS_IOC 0x23 (snapshot / destroy snaps)
+ioctl	0xc0185a26	bectl,zpool	Z3	/dev/zfs ZFS_IOC 0x26 (pool set props / bootfs)
+ioctl	0xc0185a27	bectl,zdb,zfs,zpool	Z3	/dev/zfs ZFS_IOC 0x27 (pool get props)
+ioctl	0xc0185a3f	bectl,zfs,zpool	Z3	/dev/zfs ZFS_IOC 0x3f (log history)
+ioctl	0xc0185a42	zfs	Z3	/dev/zfs ZFS_IOC 0x42 (core snapshot)
+ioctl	0xc0185a44	zfs	Z3	/dev/zfs ZFS_IOC 0x44 (core clone/rollback)
+ioctl	0xc0185a50	zpool	Z3	/dev/zfs ZFS_IOC 0x50 (pool get history)
+ioctl	0xc0185a53	zpool	Z3	/dev/zfs ZFS_IOC 0x53 (pool trim)
+ioctl	0xc0185a57	zpool	Z3	/dev/zfs ZFS_IOC 0x57 (pool wait)
+ioctl	0xc0185a88	bectl	Z3	/dev/zfs ZFS_IOC 0x88 (bectl query / dataset info)
+sysctl	kstat.zfs.misc.arcstats.size	top	Z3	Projected from ZBC + ZFS vnode page-cache residency
+sysctl	kstat.zfs.misc.arcstats.anon_size	top	Z3	Projected ARC compat counter (dirty staging bytes)
+sysctl	kstat.zfs.misc.arcstats.bonus_size	top	Z3	Projected ARC compat counter (dnode bonus cache)
+sysctl	kstat.zfs.misc.arcstats.compressed_size	top	Z3	Projected ARC compat counter (ZBC compressed bytes)
+sysctl	kstat.zfs.misc.arcstats.dbuf_size	top	Z3	Projected ARC compat counter (ZBC metadata bytes)
+sysctl	kstat.zfs.misc.arcstats.dnode_size	top	Z3	Projected ARC compat counter (cached dnode bytes)
+sysctl	kstat.zfs.misc.arcstats.hdr_size	top	Z3	Projected ARC compat counter (ZBC header bytes)
+sysctl	kstat.zfs.misc.arcstats.l2_hdr_size	top	Z3	Always 0 (no L2ARC in ZFS-Lite)
+sysctl	kstat.zfs.misc.arcstats.mfu_size	top	Z3	Projected ARC compat counter (hot ZBC + page cache)
+sysctl	kstat.zfs.misc.arcstats.mru_size	top	Z3	Projected ARC compat counter (recent ZBC + page cache)
+sysctl	kstat.zfs.misc.arcstats.uncompressed_size	top	Z3	Projected ARC compat counter (uncompressed cached bytes)
+sysctl	vfs.zfs.compressed_arc_enabled	top	Z3	0 (file data lives uncompressed in L3 unified page cache)
+sysctl	vfs.zfs.version.spa	sysctl	Z3	5000
+sysctl	vfs.zfs.version.zpl	sysctl	Z3	5
+sysctl	vfs.zfs.txg.timeout	sysctl	Z3	5
+sysctl	vfs.zfs.dirty_data_max	sysctl	Z3	min(10% RAM, 512 MiB)
+sysctl	vfs.zfs.lite.mode	sysctl	Z1	1 (explicitly identifies ZFS-Lite engine)
+feature_for_read	com.delphix:hole_birth	stock-zpool	Z1	Active by default on FreeBSD 16 zpool create
+feature_for_read	com.delphix:embedded_data	stock-zpool	Z1	Active by default on FreeBSD 16 zpool create
+feature_for_read	com.klarasystems:vdev_zaps_v2	stock-zpool	Z1	Active by default on FreeBSD 16 zpool create
+feature_for_read	org.illumos:lz4_compress	stock-zpool	Z1	Active when lz4 compression used
+feature_for_read	org.freebsd:zstd_compress	stock-zpool	Z1	Active when zstd compression used
+feature_for_read	org.openzfs:blake3	stock-zpool	Z1	Active when blake3 checksum used
+feature_for_read	com.delphix:extensible_dataset	stock-zpool	Z1	Active by default on FreeBSD 16 zpool create
+feature_for_read	com.delphix:head_errlog	stock-zpool	Z1	Active by default on FreeBSD 16 zpool create
+feature_for_read	org.open-zfs:large_blocks	stock-zpool	Z1	Read support required (>128 KiB blocks)
+feature_for_read	org.zfsonlinux:large_dnode	stock-zpool	Z1	Read support required (>512 B dnodes)
+feature_for_read	org.illumos:sha512	stock-zpool	Z1	Optional read support
+feature_for_read	com.delphix:device_removal	stock-zpool	Z1	Recognized in read table
+feature_for_read	com.datto:bookmark_v2	stock-zpool	Z1	Recognized in read table
+feature_for_read	com.delphix:bookmark_written	stock-zpool	Z1	Recognized in read table
+feature_for_read	com.klarasystems:dynamic_gang_header	stock-zpool	Z1	Recognized in read table
+feature_ro_compat	org.illumos:async_destroy	stock-zpool	Z1	Read-only compatible
+feature_ro_compat	org.illumos:empty_bpobj	stock-zpool	Z1	Read-only compatible
+feature_ro_compat	com.delphix:spacemap_histogram	stock-zpool	Z1	Read-only compatible (active default)
+feature_ro_compat	com.delphix:enabled_txg	stock-zpool	Z1	Read-only compatible (active default)
+feature_ro_compat	com.delphix:spacemap_v2	stock-zpool	Z1	Read-only compatible (active default)
+feature_ro_compat	com.delphix:log_spacemap	stock-zpool	Z1	Read-only compatible (active default)
+feature_ro_compat	org.zfsonlinux:userobj_accounting	stock-zpool	Z1	Read-only compatible (active default)
+feature_ro_compat	org.zfsonlinux:project_quota	stock-zpool	Z1	Read-only compatible (active default)

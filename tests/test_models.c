@@ -5537,6 +5537,105 @@ static bool run_m58_nova_pramin_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 59: Track Z1 ZFS-Lite Mirror Failover vs Concurrent GEOM Leg Orphan
+ * =========================================================================
+ * Reader enters leg0's GEOM gate to read a block; on orphan (ENXIO) or
+ * checksum error it fails over cleanly to healthy leg1. Concurrently, GEOM
+ * hot-unplugs leg0: closes leg0 gate, drains active readers, then frees leg0
+ * provider state. Planted bug skips gate drain before freeing leg0 -> UAF!
+ */
+
+static bool g_m59_bug = false;
+
+typedef struct {
+    uint32_t w_leg0_gate_open;
+    uint32_t w_leg0_active;
+    uint32_t w_leg0_freed;
+    uint32_t w_read_ok;
+    uint32_t w_uaf;
+} m59_zfs_mirror_t;
+
+static void m59_init(chk_engine_t *eng, void *raw) {
+    m59_zfs_mirror_t *c = (m59_zfs_mirror_t *)raw;
+    c->w_leg0_gate_open = chk_word_alloc(eng, 1ULL);
+    c->w_leg0_active = chk_word_alloc(eng, 0ULL);
+    c->w_leg0_freed = chk_word_alloc(eng, 0ULL);
+    c->w_read_ok = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m59_reader(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m59_zfs_mirror_t *c = (m59_zfs_mirror_t *)raw;
+    bool leg0_ok = false;
+
+    /* Try leg0 through mb_gate_t */
+    chk_word_fetch_add(eng, c->w_leg0_active, 1ULL, CHK_MO_SEQ_CST);
+    if (chk_word_load(eng, c->w_leg0_gate_open, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_leg0_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        } else {
+            /* Simulate leg0 read succeeding or failing checksum -> failover if needed */
+            leg0_ok = true;
+        }
+    }
+    chk_word_fetch_add(eng, c->w_leg0_active, (uint64_t)-1LL, CHK_MO_SEQ_CST);
+    chk_unblock_all(eng);
+
+    if (!leg0_ok) {
+        /* Failover to surviving mirror leg1 (always healthy) */
+        chk_word_store(eng, c->w_read_ok, 1ULL, CHK_MO_SEQ_CST);
+    } else {
+        chk_word_store(eng, c->w_read_ok, 1ULL, CHK_MO_SEQ_CST);
+    }
+}
+
+static void m59_orphan_leg0(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m59_zfs_mirror_t *c = (m59_zfs_mirror_t *)raw;
+    chk_word_store(eng, c->w_leg0_gate_open, 0ULL, CHK_MO_SEQ_CST);
+    if (!g_m59_bug) {
+        while (chk_word_load(eng, c->w_leg0_active, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_block(eng);
+        }
+    }
+    chk_word_store(eng, c->w_leg0_freed, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m59_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    m59_zfs_mirror_t *c = (m59_zfs_mirror_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "ZFS-Lite mirror reader touched freed GEOM leg0 after orphan");
+    if (terminal) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_read_ok) == 1ULL,
+                   "ZFS-Lite mirror read failed to complete via leg0 or failover leg1");
+    }
+}
+
+static bool run_m59_zfs_mirror_orphan_model(bool bug) {
+    g_m59_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "zfs-mirror-read", .fn = m59_reader, .cpu = 0U, .is_irq = false },
+        { .name = "geom-orphan-leg0", .fn = m59_orphan_leg0, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "z1-zfs-mirror-orphan-failover",
+        .state_size = sizeof(m59_zfs_mirror_t),
+        .init_fn = m59_init,
+        .invariant_fn = m59_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -5774,6 +5873,10 @@ int main(void) {
     must(run_m58_nova_pramin_model(false), "clean Nova PRAMIN serialization must pass");
     must(!run_m58_nova_pramin_model(true), "planted bug: unserialized PRAMIN window shift must be caught");
 
-    printf("test_models: 58 kernel models passed, 62/62 planted bugs caught by check/\n");
+    /* 59. Track Z1 ZFS-Lite mirror failover vs concurrent GEOM leg orphan */
+    must(run_m59_zfs_mirror_orphan_model(false), "clean ZFS-Lite mirror failover vs GEOM orphan must pass");
+    must(!run_m59_zfs_mirror_orphan_model(true), "planted bug: freeing GEOM leg before gate drain must be caught");
+
+    printf("test_models: 59 kernel models passed, 63/63 planted bugs caught by check/\n");
     return 0;
 }

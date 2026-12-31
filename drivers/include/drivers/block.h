@@ -16,6 +16,7 @@ enum mb_blk_op : uint8_t {
     MB_BLK_READ = 0,
     MB_BLK_WRITE = 1,
     MB_BLK_FLUSH = 2,
+    MB_BLK_DISCARD = 3,
 };
 
 typedef struct mb_block_dev mb_block_dev_t;
@@ -32,6 +33,7 @@ struct mb_block_dev {
     uint32_t sector_size;
     bool read_only;
     bool has_flush;
+    bool has_discard;
     mb_lease_t *MB_NONNULL lease;
     const mb_block_ops_t *MB_NONNULL ops;
     void *MB_NULLABLE priv;

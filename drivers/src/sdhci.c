@@ -193,6 +193,9 @@ static mb_errno_t sdhci_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, ui
     if (s == nullptr) {
         return MB_ENXIO;
     }
+    if (op == MB_BLK_DISCARD) {
+        return MB_ENOTSUP;
+    }
     if (op == MB_BLK_FLUSH) {
         return MB_OK;
     }

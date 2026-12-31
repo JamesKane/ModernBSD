@@ -1580,11 +1580,17 @@ int cmd_interactive(int argc, char **argv) {
 
 int cmd_measure(int argc, char **argv) {
     bool local_only = false;
+    bool zfs_mode = false;
     mb_isa_t target_isas[3];
     int n_isas = 0;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--local") == 0) {
+            local_only = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--zfs") == 0) {
+            zfs_mode = true;
             local_only = true;
             continue;
         }
@@ -1607,7 +1613,8 @@ int cmd_measure(int argc, char **argv) {
             return 1;
         }
         char work[PATH_MAX];
-        snprintf(work, sizeof(work), "build/%s/qemu/measure", isa_name(isa));
+        snprintf(work, sizeof(work), "build/%s/qemu/%s", isa_name(isa),
+                 zfs_mode ? "measure-zfs" : "measure");
         char rm_cmd[PATH_MAX + 32];
         snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
         run_sh(rm_cmd);
@@ -1619,6 +1626,8 @@ int cmd_measure(int argc, char **argv) {
         if (getcwd(cwd, sizeof(cwd)) == nullptr) {
             return 1;
         }
+        const char *scen = zfs_mode ? "scenario-zfs.sh"
+                                    : (local_only ? "scenario-local.sh" : "scenario.sh");
         char extra_mf[4096];
         snprintf(extra_mf, sizeof(extra_mf),
                  "./mb/contract.d type=file uname=root gname=wheel mode=0644 contents=%s/tests/measure/contract.d\n"
@@ -1626,7 +1635,7 @@ int cmd_measure(int argc, char **argv) {
                  "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s/tests/measure/rc.conf\n"
                  "./etc/rc.local type=file uname=root gname=wheel mode=0755 contents=%s/tests/measure/rc.local\n"
                  "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s/tests/measure/fstab\n",
-                 cwd, cwd, local_only ? "scenario-local.sh" : "scenario.sh", cwd, cwd, cwd);
+                 cwd, cwd, scen, cwd, cwd, cwd);
 
         char disk[PATH_MAX];
         if (!make_oracle_disk(isa, &fb, work, "tests/measure/start.sh", nullptr,
@@ -1642,14 +1651,31 @@ int cmd_measure(int argc, char **argv) {
 
         char drive[PATH_MAX + 64];
         snprintf(drive, sizeof(drive), "snapshot=on,file='%s'", disk);
-        char extra_q[PATH_MAX + 256];
-        snprintf(extra_q, sizeof(extra_q),
-                 "-drive if=none,id=results,format=raw,file='%s' -device virtio-blk-pci,drive=results%s",
-                 results_tar,
-                 local_only ? "" : " -netdev user,id=net -device virtio-net-pci,netdev=net");
+        char extra_q[PATH_MAX * 3 + 512];
+        if (zfs_mode) {
+            char zdisk0[PATH_MAX];
+            char zdisk1[PATH_MAX];
+            snprintf(zdisk0, sizeof(zdisk0), "%s/%s/zdisk0.img", cwd, work);
+            snprintf(zdisk1, sizeof(zdisk1), "%s/%s/zdisk1.img", cwd, work);
+            if (!write_file_all(zdisk0, "", 0) || truncate(zdisk0, 128 * 1024 * 1024) != 0 ||
+                !write_file_all(zdisk1, "", 0) || truncate(zdisk1, 128 * 1024 * 1024) != 0) {
+                return 1;
+            }
+            snprintf(extra_q, sizeof(extra_q),
+                     "-drive if=none,id=results,format=raw,file='%s' -device virtio-blk-pci,drive=results "
+                     "-drive if=none,id=zd0,format=raw,file='%s' -device virtio-blk-pci,drive=zd0 "
+                     "-drive if=none,id=zd1,format=raw,file='%s' -device virtio-blk-pci,drive=zd1",
+                     results_tar, zdisk0, zdisk1);
+        } else {
+            snprintf(extra_q, sizeof(extra_q),
+                     "-drive if=none,id=results,format=raw,file='%s' -device virtio-blk-pci,drive=results%s",
+                     results_tar,
+                     local_only ? "" : " -netdev user,id=net -device virtio-net-pci,netdev=net");
+        }
 
         printf("==> running DTrace contract measurement on %s (%s)\n", isa_name(isa),
-               local_only ? "local verification" : "full scenario");
+               zfs_mode ? "ZFS-Lite desktop scenario"
+                        : (local_only ? "local verification" : "full scenario"));
         char *serial = nullptr;
         int timeout = (isa == ISA_AMD64) ? 240 : 600;
         bool ok = run_qemu_until(isa, work, drive, extra_q, "===MB_END ", timeout, &serial);

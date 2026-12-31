@@ -6,6 +6,7 @@ mb_c_module(services
   SOURCES
     fs/ufs.c
     fs/msdos.c
+    fs/zfs.c
     accel/accel_svc.c
     input/input_svc.c
     kld/kld_svc.c

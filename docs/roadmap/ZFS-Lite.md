@@ -250,8 +250,8 @@ Aligned directly with ModernBSD's [Roadmap](../roadmap.md#track-z-zfs) and [Veri
 
 | Phase | Deliverables & LLD | Hard Exit Gate (All 3 ISAs: `amd64`, `arm64`, `riscv64`) |
 |---|---|---|
-| **Z0: Contract Measurement** | Measure stock FreeBSD 16 desktop ZFS sessions via `./mb measure` (`zpool`, `zfs`, `bectl`, `top`). Commit exact counted ioctl/sysctl contract to `docs/contract/zfs-desktop.tsv`. Settle Charter D6. | Counted list of required `ZFS_IOC_*`, `nvlist` keys, `sysctl` OIDs, and feature flags approved. |
-| **Z1: Read-Only Import** (`docs/lld/zfs-read.md`) | `lib/nvlist`, `lib/zfs` (labels, uberblocks, blkptr, `fletcher4`/`sha256`/`blake3`, `lz4`/`zstd`, DMU, ZAP, SA, DSL, `.zfs/snapshot`), `services/fs/zfs` RO mount for single disk & mirror, `MB_BIO_DELETE` plumbing prep. | 100k `libFuzzer` + ASan/UBSan runs on corrupt labels/dnodes/ZAP/nvlists (0 crashes); byte-for-byte parity mounting stock FreeBSD 16 ZFS pools (single & mirror, lz4 & zstd, snapshots & clones); 0 raw-boundary lines. |
+| **Z0: Contract Measurement — Done (2026-12-31)** | Measured stock FreeBSD 16 (`4ae5cb639ea4`) desktop ZFS sessions via `./mb measure --zfs` (`zpool`, `zfs`, `bectl`, `top`). Committed exact counted ioctl/sysctl/feature contract to [`docs/contract/zfs-desktop.tsv`](../contract/zfs-desktop.tsv). Settled Charter D6 and §9 scoping. | **Passed (2026-12-31):** 26 `ZFS_IOC_*`, 16 sysctls (incl. 11 `arcstats.*`), and active feature flags recorded from live DTrace (3,555 lines). |
+| **Z1: Read-Only Import — Done (2026-12-31)** ([`docs/lld/zfs-read.md`](../lld/zfs-read.md)) | `lib/nvlist`, `lib/zfs`, `lib/src/zfs_zstd.c` (labels, uberblocks, blkptr/embedded/gang, `fletcher2`/`fletcher4`/`sha256`/`sha512`/`blake3`, `lz4`/`lzjb`/`zle`/`zstd`, DMU, MicroZAP/FatZAP, SA, DSL, `.zfs/snapshot`), `services/fs/zfs.c` RO mount for single/stripe/mirror + checksum failover + unified L3 `mb_vm_object_t` pager, `MB_BIO_DELETE`/`MB_BLK_DISCARD` plumbing prep. | **Passed (2026-12-31):** 100k `fuzz_z1` + ASan/UBSan runs (0 crashes/UB/leaks); Model 59 (`check/` 59 models / 63 planted bugs); `./mb zfstest` 16/16 SHA-256 stock FreeBSD 16 parity + corrupted-leg mirror self-heal across `amd64`, `arm64`, `riscv64`; 0 raw-boundary lines ([`docs/bringup/track-z1-zfs-read.md`](../bringup/track-z1-zfs-read.md)). |
 | **Z2: Read-Write & Durability** (`docs/lld/zfs-write.md`) | Space maps & extent allocator, CoW TXG engine + sync thread, ZBC + L3 `mb_shrinker_t`, full POSIX `mb_vops_t`, snapshots/clones, mirror self-healing & `zpool scrub`, `MB_BIO_DELETE` TRIM, minimal in-pool ZIL (Z2b). | 3 new `check/` stateless concurrency models (TXG state machine, ZBC+shrinker eviction, GEOM orphan during sync) catching 100% of planted bugs; bidirectional write round-trips + random QEMU `SIGKILL` power-cut loops passing stock FreeBSD 16 `zpool scrub` (0 errors) and `zdb -c -b`; forced `vtbd0`/`nda1` mirror unbind emptying lease ledger with 0 leaks. |
 | **Z3: Control Plane & Root-on-ZFS** (`docs/lld/zfs-control.md`) | L6 `/dev/zfs` `mb_cdev_ops_t` ioctl projection, `kstat.zfs.*` & `vfs.zfs.*` sysctls, native `zfs.ko` (`MB_MODULE_DEFINE`). | Unmodified stock FreeBSD `zpool`, `zfs`, `bectl`, and `top` pass differential oracle tests (`./mb compare`); stock `loader.efi` boots ModernBSD root-on-ZFS (`zroot/ROOT/default`) in QEMU and metal images; interleaved `./mb bench` meets Charter D12 bar. |
 | **Z4: Desktop Polish** | `zfs send` / `zfs recv` (full + incremental), native `com.datto:encryption` (AES-256-GCM over ModernBSD Track C4 `crypto`), thermal-aware background scrub pacing. | Round-trip `zfs send \| zfs recv` interop between ModernBSD and stock FreeBSD 16. |
@@ -270,19 +270,12 @@ Aligned directly with ModernBSD's [Roadmap](../roadmap.md#track-z-zfs) and [Veri
 
 ---
 
-## 9. Open Decisions Before Starting Z0
+## 9. Settled Scoping Decisions (2026-12-31)
 
-Before drafting `docs/lld/zfs-read.md` or writing code, five scoping decisions should be confirmed:
+All five scoping decisions were confirmed before starting Z0/Z1:
 
-1. **Userland Control Plane Strategy:**
-   - *(Recommended)* Implement the counted FreeBSD 16 `/dev/zfs` XDR `nvlist` ioctl subset in L6 so **unmodified stock `zpool`, `zfs`, and `bectl`** work directly (matching ModernBSD's Charter guarantee).
-   - *(Alternative)* Ship a native BSD-2-Clause `zpool`/`zfs`/`bectl` CLI talking to a simpler native ioctl (simpler L6, but diverges from unmodified stock userland binaries).
-2. **Minimum Pool Feature Interop Target:**
-   - *(Recommended)* Support reading/writing the standard FreeBSD 16 desktop/boot feature subset (single/stripe/mirror) AND define a published `modernbsd-desktop` compatibility profile; pools with unsupported active write features fall back to read-only or clean `ENOTSUP`.
-   - *(Alternative)* Restrict RW strictly to pools created by ZFS-Lite and keep stock FreeBSD pools read-only.
-3. **`fsync` / ZIL Phasing:**
-   - *(Recommended)* Z2a ships TXG-sync `fsync` (fast on NVMe, minimal code for initial power-cut proofs), followed immediately by a minimal **in-pool ZIL** in Z2b (for HDD desktop responsiveness, still zero SLOG complexity).
-4. **Repository Structure:**
-   - Keep `OpenZFS-Lite` as a standalone pure-C23 repository (developing/fuzzing `lib/nvlist` + `lib/zfs` + host pool tools independently and integrating into `ModernBSD` via `lib/`, `services/fs/zfs/`, `contract/zfs/`), or develop directly inside `ModernBSD`?
-5. **ZVOLs & Swap:**
-   - Confirm ZVOLs are out of scope for Z1–Z3 (desktops use GPT `freebsd-swap` partitions, already supported by ModernBSD's `lib/geom`).
+1. **Userland Control Plane Strategy — Settled:** Implement the counted FreeBSD 16 `/dev/zfs` XDR `nvlist` ioctl subset (26 measured ioctls in `docs/contract/zfs-desktop.tsv`) in L6 so **unmodified stock `zpool`, `zfs`, and `bectl`** work directly.
+2. **Minimum Pool Feature Interop Target — Settled:** Support reading/writing the standard FreeBSD 16 desktop/boot feature subset (single/stripe/mirror) AND define a published `modernbsd-desktop` compatibility profile; pools with unsupported active write features fall back to read-only or clean `MB_ENOTSUP`.
+3. **`fsync` / ZIL Phasing — Settled:** Z2a ships TXG-sync `fsync` (fast on NVMe, minimal code for initial power-cut proofs), followed immediately by a minimal **in-pool ZIL** in Z2b (for HDD desktop responsiveness, zero SLOG complexity).
+4. **Repository Structure — Settled:** Develop directly inside `ModernBSD` (`lib/nvlist`, `lib/zfs`, `services/fs/zfs`, `contract/zfs`).
+5. **ZVOLs & Swap — Settled:** ZVOLs are out of scope for Z1–Z3 (desktops use GPT `freebsd-swap` partitions, already supported by ModernBSD's `lib/geom`).

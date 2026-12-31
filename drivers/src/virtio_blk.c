@@ -224,6 +224,9 @@ static mb_errno_t vblk_io(mb_block_dev_t *MB_NONNULL dev, enum mb_blk_op op, uin
     if (v == nullptr) {
         return MB_ENXIO;
     }
+    if (op == MB_BLK_DISCARD) {
+        return MB_ENOTSUP;
+    }
     if (op == MB_BLK_FLUSH && !v->has_flush) {
         return MB_OK;
     }
