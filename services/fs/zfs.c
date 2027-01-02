@@ -38,6 +38,132 @@ static void zfs_unregister_active_mount(zfs_mount_t *MB_NONNULL zm)
     mb_spin_unlock(&g_zfs_mounts_lock);
 }
 
+void zfs_spa_release(zfs_spa_t *MB_NONNULL spa) {
+    if (!mb_ref_release(&spa->refs)) {
+        return;
+    }
+    zfs_zbc_invalidate_pool(spa->pool_guid);
+    zfs_spa_free_rw(spa);
+    if (spa->zstd_ws != nullptr) {
+        mb_kfree(spa->zstd_ws, sizeof(mb_zfs_zstd_ws_t), alignof(mb_zfs_zstd_ws_t));
+    }
+    mb_kfree(spa, sizeof(zfs_spa_t), alignof(zfs_spa_t));
+}
+
+bool zfs_has_active_mount_for_spa(const zfs_spa_t *MB_NONNULL spa)
+    MB_REQUIRES(!&g_zfs_mounts_lock) {
+    bool found = false;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        if (g_zfs_mounts[i] != nullptr && g_zfs_mounts[i]->spa == spa) {
+            found = true;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+    return found;
+}
+
+bool zfs_has_active_mount_for_ds(const zfs_spa_t *MB_NONNULL spa, uint64_t ds_objnum)
+    MB_REQUIRES(!&g_zfs_mounts_lock) {
+    bool found = false;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        if (g_zfs_mounts[i] != nullptr && g_zfs_mounts[i]->spa == spa &&
+            g_zfs_mounts[i]->main_ds.ds_objnum == ds_objnum) {
+            found = true;
+            break;
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+    return found;
+}
+
+static void zfs_mount_release(zfs_mount_t *MB_NONNULL zm);
+
+void zfs_sync_active_mounts_for_spa(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) MB_REQUIRES(!&g_zfs_mounts_lock) {
+    zfs_mount_t *list[ZFS_MAX_ACTIVE_MOUNTS] = {};
+    size_t cnt = 0U;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        if (g_zfs_mounts[i] != nullptr && g_zfs_mounts[i]->spa == spa &&
+            !g_zfs_mounts[i]->read_only) {
+            mb_ref_acquire(&g_zfs_mounts[i]->refs);
+            list[cnt++] = g_zfs_mounts[i];
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < cnt; i++) {
+        (void)zfs_txg_sync(list[i], ctx);
+        zfs_mount_release(list[i]);
+    }
+}
+
+static void zfs_mount_release(zfs_mount_t *MB_NONNULL zm);
+
+uint64_t zfs_active_vnode_count(void) MB_REQUIRES(!&g_zfs_mounts_lock) {
+    zfs_mount_t *matched[ZFS_MAX_ACTIVE_MOUNTS] = {};
+    size_t n = 0U;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        if (g_zfs_mounts[i] != nullptr) {
+            mb_ref_acquire(&g_zfs_mounts[i]->refs);
+            matched[n++] = g_zfs_mounts[i];
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+
+    uint64_t total = 0ULL;
+    for (size_t i = 0U; i < n; i++) {
+        mb_spin_lock(&matched[i]->vcache_lock);
+        for (size_t j = 0U; j < ZFS_MAX_VNODES; j++) {
+            if (matched[i]->vcache[j] != nullptr) {
+                total++;
+            }
+        }
+        mb_spin_unlock(&matched[i]->vcache_lock);
+        zfs_mount_release(matched[i]);
+    }
+    return total;
+}
+
+uint64_t zfs_active_pagecache_bytes(void) MB_REQUIRES(!&g_zfs_mounts_lock) {
+    zfs_mount_t *matched[ZFS_MAX_ACTIVE_MOUNTS] = {};
+    size_t n = 0U;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        if (g_zfs_mounts[i] != nullptr) {
+            mb_ref_acquire(&g_zfs_mounts[i]->refs);
+            matched[n++] = g_zfs_mounts[i];
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+
+    uint64_t bytes = 0ULL;
+    for (size_t i = 0U; i < n; i++) {
+        mb_vm_object_t *objs[32] = {};
+        size_t nobj = 0U;
+        mb_spin_lock(&matched[i]->vcache_lock);
+        for (size_t j = 0U; j < ZFS_MAX_VNODES && nobj < 32U; j++) {
+            zfs_node_t *zn = matched[i]->vcache[j];
+            if (zn != nullptr && zn->vm_obj != nullptr) {
+                mb_vm_obj_retain(zn->vm_obj);
+                objs[nobj++] = zn->vm_obj;
+            }
+        }
+        mb_spin_unlock(&matched[i]->vcache_lock);
+        for (size_t k = 0U; k < nobj; k++) {
+            mb_spin_lock(&objs[k]->lock);
+            bytes += objs[k]->pages * 4096ULL;
+            mb_spin_unlock(&objs[k]->lock);
+            mb_vm_obj_release(objs[k]);
+        }
+        zfs_mount_release(matched[i]);
+    }
+    return bytes;
+}
+
 static void zfs_mount_release(zfs_mount_t *MB_NONNULL zm) {
     if (!mb_ref_release(&zm->refs)) {
         return;
@@ -52,14 +178,7 @@ static void zfs_mount_release(zfs_mount_t *MB_NONNULL zm) {
     if (zm->spa != nullptr) {
         zfs_spa_t *spa = zm->spa;
         zm->spa = nullptr;
-        if (mb_ref_release(&spa->refs)) {
-            zfs_zbc_invalidate_pool(spa->pool_guid);
-            zfs_spa_free_rw(spa);
-            if (spa->zstd_ws != nullptr) {
-                mb_kfree(spa->zstd_ws, sizeof(mb_zfs_zstd_ws_t), alignof(mb_zfs_zstd_ws_t));
-            }
-            mb_kfree(spa, sizeof(zfs_spa_t), alignof(zfs_spa_t));
-        }
+        zfs_spa_release(spa);
     }
     mb_kfree(zm, sizeof(zfs_mount_t), alignof(zfs_mount_t));
 }
@@ -233,6 +352,8 @@ static mb_errno_t zfs_read_dva_verified(zfs_spa_t *MB_NONNULL spa, const mb_zfs_
             last_err = err;
             continue;
         }
+        leaf->read_ops++;
+        leaf->read_bytes += psize;
         if (mb_zfs_verify_bp_cksum(bp, (mb_span_t){ .ptr = (const uint8_t *)pbuf, .len = psize },
                                    salt)) {
             if (saw_failure) {
@@ -2266,10 +2387,10 @@ static const mb_vops_t g_zfs_vops = {
 
 /* ---------------- Pool Probe, MOS Init & Mount/Unmount ---------------- */
 
-static mb_errno_t zfs_probe_provider(mb_geom_provider_t *MB_NONNULL pp,
-                                     mb_zfs_label_info_t *MB_NONNULL out_info,
-                                     mb_zfs_uberblock_t *MB_NONNULL out_ub,
-                                     mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+mb_errno_t zfs_probe_provider(mb_geom_provider_t *MB_NONNULL pp,
+                              mb_zfs_label_info_t *MB_NONNULL out_info,
+                              mb_zfs_uberblock_t *MB_NONNULL out_ub,
+                              mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     if (pp->media_size < 16ULL * 1024ULL * 1024ULL) {
         return MB_ENOENT;
     }
@@ -2353,9 +2474,9 @@ static mb_errno_t zfs_probe_provider(mb_geom_provider_t *MB_NONNULL pp,
     return MB_OK;
 }
 
-static void zfs_spa_add_leaf(zfs_spa_t *MB_NONNULL spa, mb_geom_provider_t *MB_NONNULL pp,
-                             const mb_zfs_label_info_t *MB_NONNULL info,
-                             const mb_zfs_uberblock_t *MB_NONNULL ub) {
+void zfs_spa_add_leaf(zfs_spa_t *MB_NONNULL spa, mb_geom_provider_t *MB_NONNULL pp,
+                      const mb_zfs_label_info_t *MB_NONNULL info,
+                      const mb_zfs_uberblock_t *MB_NONNULL ub) {
     /* Deduplicate leaf GUID (prevents GPT label / whole-disk aliasing). */
     for (uint32_t t = 0U; t < spa->n_tops; t++) {
         for (uint32_t l = 0U; l < spa->tops[t].n_leaves; l++) {
@@ -2381,16 +2502,22 @@ static void zfs_spa_add_leaf(zfs_spa_t *MB_NONNULL spa, mb_geom_provider_t *MB_N
         top->top_id = info->top_id;
         top->top_guid = info->top_guid;
         top->ashift = info->ashift >= 9ULL ? info->ashift : 12ULL;
+        top->asize = info->asize;
+        top->vdev_zap_top_obj = info->vdev_zap_top;
         top->kind = info->top_kind != 0U ? info->top_kind : 1U;
         spa->total_asize += info->asize;
     }
 
     if (top->n_leaves < ZFS_MAX_LEAVES) {
         zfs_leaf_t *leaf = &top->leaves[top->n_leaves++];
+        memset(leaf, 0, sizeof(*leaf));
         leaf->pp = pp;
         leaf->guid = info->guid;
         leaf->psize = pp->media_size & ~(MB_ZFS_VDEV_LABEL_SIZE - 1ULL);
+        leaf->vdev_zap_leaf = info->vdev_zap_leaf;
+        leaf->dtl_obj = info->dtl_obj;
         leaf->state = MB_ZFS_VDEV_HEALTHY;
+        mb_snprintf(leaf->path, sizeof(leaf->path), "/dev/%s", pp->name);
     }
 
     if (spa->ub.magic == 0ULL || mb_zfs_uberblock_cmp(ub, &spa->ub) > 0) {
@@ -2440,7 +2567,7 @@ static mb_errno_t zfs_spa_check_mos_features(zfs_spa_t *MB_NONNULL spa,
     return MB_OK;
 }
 
-static mb_errno_t zfs_spa_init_mos(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+mb_errno_t zfs_spa_init_mos(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
     mb_errno_t err = zfs_zio_read(spa, &spa->ub.rootbp, spa->mos_raw, MB_ZFS_OBJSET_SIZE, ctx);
     if (mb_is_ok(err)) {
@@ -2473,6 +2600,30 @@ static mb_errno_t zfs_spa_init_mos(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB
         spa->has_salt = true;
     }
 
+    (void)zfs_zap_lookup(spa, mos_dir, "pool_props", 8U, 1U, &spa->pool_props_obj, nullptr, ctx);
+    if (spa->pool_props_obj != 0ULL) {
+        mb_zfs_dnode_t *ppdn = zfs_alloc_dn();
+        if (ppdn != nullptr) {
+            if (mb_is_ok(zfs_objset_get_dnode(spa, &spa->mos, spa->pool_props_obj, ppdn, ctx))) {
+                (void)zfs_zap_lookup(spa, ppdn, "bootfs", 8U, 1U, &spa->bootfs_obj, nullptr, ctx);
+                size_t clen = 0U;
+                if (mb_is_ok(zfs_zap_lookup(spa, ppdn, "comment", 1U, sizeof(spa->comment) - 1U,
+                                            spa->comment, &clen, ctx))) {
+                    spa->comment[clen < sizeof(spa->comment) ? clen : sizeof(spa->comment) - 1U] =
+                        '\0';
+                }
+                uint64_t at = 0ULL;
+                if (mb_is_ok(zfs_zap_lookup(spa, ppdn, "autotrim", 8U, 1U, &at, nullptr, ctx))) {
+                    spa->autotrim = (at != 0ULL);
+                }
+            }
+            zfs_free_dn(ppdn);
+        }
+    }
+    if (spa->load_guid == 0ULL) {
+        spa->load_guid = spa->pool_guid ^ 0x5a46534c49544533ULL;
+    }
+
     err = zfs_spa_check_mos_features(spa, mos_dir, ctx);
     zfs_free_dn(mos_dir);
     if (mb_is_err(err)) {
@@ -2482,9 +2633,9 @@ static mb_errno_t zfs_spa_init_mos(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB
     return MB_OK;
 }
 
-static mb_errno_t zfs_resolve_dataset_obj(zfs_spa_t *MB_NONNULL spa, const char *MB_NONNULL ds_subpath,
-                                          uint64_t *MB_NONNULL out_obj,
-                                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+mb_errno_t zfs_resolve_dataset_obj(zfs_spa_t *MB_NONNULL spa, const char *MB_NONNULL ds_subpath,
+                                   uint64_t *MB_NONNULL out_obj,
+                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     mb_zfs_dnode_t *dn = zfs_alloc_dn();
     if (dn == nullptr) {
         return MB_ENOMEM;
@@ -3013,6 +3164,107 @@ mb_errno_t mb_zfs_mount_ro(const char *MB_NONNULL from, mb_vnode_t *MB_NULLABLE 
     return mb_zfs_mount(from, covered, mountpoint, true, out_mnt);
 }
 
+void zfs_sync_active_mounts_for_ds(zfs_spa_t *MB_NONNULL spa, uint64_t ds_obj,
+                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+    MB_REQUIRES(!&g_zfs_mounts_lock) {
+    zfs_mount_t *matched[ZFS_MAX_ACTIVE_MOUNTS] = {};
+    size_t n = 0U;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        zfs_mount_t *zm = g_zfs_mounts[i];
+        if (zm != nullptr && zm->spa == spa &&
+            (ds_obj == 0ULL || zm->main_ds.ds_objnum == ds_obj)) {
+            mb_ref_acquire(&zm->refs);
+            matched[n++] = zm;
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < n; i++) {
+        if (!matched[i]->read_only && matched[i]->mnt != nullptr) {
+            (void)zfs_mount_sync(matched[i]->mnt, ctx);
+        }
+        zfs_mount_release(matched[i]);
+    }
+}
+
+void zfs_reload_active_mounts_for_ds(zfs_spa_t *MB_NONNULL spa, uint64_t ds_obj,
+                                     bool invalidate_vnodes, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) MB_REQUIRES(!&g_zfs_mounts_lock) {
+    zfs_mount_t *matched[ZFS_MAX_ACTIVE_MOUNTS] = {};
+    size_t n = 0U;
+    mb_spin_lock(&g_zfs_mounts_lock);
+    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+        zfs_mount_t *zm = g_zfs_mounts[i];
+        if (zm != nullptr && zm->spa == spa && zm->main_ds.ds_objnum == ds_obj) {
+            mb_ref_acquire(&zm->refs);
+            matched[n++] = zm;
+        }
+    }
+    mb_spin_unlock(&g_zfs_mounts_lock);
+
+    zfs_node_t **nodes = invalidate_vnodes
+                             ? (zfs_node_t **)mb_kmalloc(ZFS_MAX_VNODES * sizeof(zfs_node_t *), 64U)
+                             : nullptr;
+    for (size_t i = 0U; i < n; i++) {
+        zfs_mount_t *zm = matched[i];
+        if (mb_is_ok(zfs_ds_open_by_objnum(spa, ds_obj, &zm->main_ds, ctx)) &&
+            invalidate_vnodes && nodes != nullptr) {
+            size_t nn = 0U;
+            mb_spin_lock(&zm->vcache_lock);
+            for (size_t v = 0U; v < ZFS_MAX_VNODES; v++) {
+                if (zm->vcache[v] != nullptr && zm->vcache[v]->ds == &zm->main_ds &&
+                    zm->vcache[v]->kind == ZFS_NODE_REGULAR) {
+                    mb_ref_acquire(&zm->vcache[v]->refs);
+                    nodes[nn++] = zm->vcache[v];
+                }
+            }
+            mb_spin_unlock(&zm->vcache_lock);
+
+            for (size_t v = 0U; v < nn; v++) {
+                zfs_node_t *zn = nodes[v];
+                zn->data_dirty = false;
+                zn->dirty = false;
+                zn->zap_dirty = false;
+                if (zn->zap_blk0 != nullptr) {
+                    mb_kfree(zn->zap_blk0, zn->zap_bsz, 64U);
+                    zn->zap_blk0 = nullptr;
+                }
+                for (uint32_t l = 0U; l < zn->zap_nleaves; l++) {
+                    if (zn->zap_leaves[l] != nullptr) {
+                        mb_kfree(zn->zap_leaves[l], zn->zap_bsz, 64U);
+                        zn->zap_leaves[l] = nullptr;
+                    }
+                }
+                zn->zap_nleaves = 0U;
+                zn->zap_is_fat = false;
+                if (mb_is_ok(zfs_objset_get_dnode(spa, &zm->main_ds.objset, zn->objnum, &zn->dnode,
+                                                  ctx))) {
+                    (void)zfs_dnode_stat(&zm->main_ds, &zn->dnode, &zn->st, ctx);
+                    zn->synced_size = zn->st.size;
+                }
+                if (zn->vm_obj != nullptr) {
+                    mb_vm_obj_set_pager(zn->vm_obj, nullptr, nullptr);
+                    mb_vm_obj_release(zn->vm_obj);
+                    zn->vm_obj = nullptr;
+                    uint64_t npgs = (zn->st.size + 4095ULL) / 4096ULL;
+                    if (npgs == 0ULL) {
+                        npgs = 1ULL;
+                    }
+                    if (mb_is_ok(mb_vm_obj_create(npgs, MB_VMOBJ_VNODE, &zn->vm_obj)) &&
+                        zn->vm_obj != nullptr) {
+                        mb_vm_obj_set_pager(zn->vm_obj, &g_zfs_pager_ops, zn);
+                    }
+                }
+                (void)mb_ref_release(&zn->refs);
+            }
+        }
+        zfs_mount_release(zm);
+    }
+    if (nodes != nullptr) {
+        mb_kfree(nodes, ZFS_MAX_VNODES * sizeof(zfs_node_t *), 64U);
+    }
+}
+
 mb_errno_t mb_zfs_mount(const char *MB_NONNULL from, mb_vnode_t *MB_NULLABLE covered,
                         const char *MB_NONNULL mountpoint, bool read_only,
                         mb_mount_t *MB_NULLABLE *MB_NONNULL out_mnt)
@@ -3053,118 +3305,140 @@ mb_errno_t mb_zfs_mount(const char *MB_NONNULL from, mb_vnode_t *MB_NULLABLE cov
         read_only = true;
     }
 
-    zfs_spa_t *spa = (zfs_spa_t *)mb_kmalloc(sizeof(zfs_spa_t), alignof(zfs_spa_t));
-    if (spa == nullptr) {
-        mb_sleepable_release(&ctx);
-        return MB_ENOMEM;
-    }
-    memset(spa, 0, sizeof(*spa));
-    spa->state = MB_ZFS_POOL_IMPORTING;
-    spa->read_only = read_only;
-    mb_spin_init_rank(&spa->txg_spin, MB_RANK_ZFS_TXG);
-    mb_spin_lock(&spa->txg_spin);
-    mb_wait_list_init(&spa->txg_waiters);
-    mb_spin_unlock(&spa->txg_spin);
-    mb_sleeplock_init(&spa->config_lock, "zfs_cfg", 2U);
-    mb_sleeplock_init(&spa->dsl_lock, "zfs_dsl", 3U);
-    mb_sleeplock_init(&spa->txg_lock, "zfs_txg", 4U);
-    mb_sleeplock_init(&spa->zstd_lock, "zfs_zstd", 5U);
-    mb_sleeplock_init(&spa->alloc_lock, "zfs_alloc", 6U);
-
-    if (explicit_prov != nullptr) {
-        mb_zfs_label_info_t info = {};
-        mb_zfs_uberblock_t ub = {};
-        mb_errno_t perr = zfs_probe_provider(explicit_prov, &info, &ub, &ctx);
-        if (mb_is_err(perr)) {
-            mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
-            mb_sleepable_release(&ctx);
-            return perr;
-        }
-        memcpy(spa->name, info.pool_name, sizeof(spa->name));
-        spa->pool_guid = info.pool_guid;
-        zfs_spa_add_leaf(spa, explicit_prov, &info, &ub);
-    }
-
-    /* Scan all active GEOM providers to assemble single, stripe, or mirror legs. */
-    mb_geom_provider_t *provs[64] = {};
-    size_t nprovs = mb_geom_list_providers(provs, 64U);
-    for (size_t i = 0U; i < nprovs; i++) {
-        mb_geom_provider_t *pp = provs[i];
-        if (pp == nullptr || pp->cls == MB_GEOM_LABEL) {
-            continue;
-        }
-        mb_zfs_label_info_t info = {};
-        mb_zfs_uberblock_t ub = {};
-        if (mb_is_err(zfs_probe_provider(pp, &info, &ub, &ctx))) {
-            continue;
-        }
-        if (info.top_kind == 3U) {
-            continue; /* Unsupported RAID-Z / dRAID topology */
-        }
-        if (spa->pool_guid != 0ULL) {
-            if (info.pool_guid != spa->pool_guid) {
-                continue;
+    /* First check the L5 imported pool registry by name (supports zpool create/import). */
+    zfs_spa_t *shared_spa = nullptr;
+    if (explicit_prov == nullptr && want_pool[0] != '\0') {
+        zfs_spa_t *reg = zfs_pool_registry_find_by_name(want_pool);
+        if (reg != nullptr) {
+            if (!read_only && reg->read_only) {
+                zfs_spa_release(reg);
+            } else {
+                shared_spa = reg;
             }
-        } else {
-            if (want_pool[0] != '\0' && strcmp(info.pool_name, want_pool) != 0) {
-                continue;
+        }
+    }
+
+    zfs_spa_t *spa = nullptr;
+    if (shared_spa != nullptr) {
+        spa = shared_spa;
+    } else {
+        spa = (zfs_spa_t *)mb_kmalloc(sizeof(zfs_spa_t), alignof(zfs_spa_t));
+        if (spa == nullptr) {
+            mb_sleepable_release(&ctx);
+            return MB_ENOMEM;
+        }
+        memset(spa, 0, sizeof(*spa));
+        spa->state = MB_ZFS_POOL_IMPORTING;
+        spa->read_only = read_only;
+        mb_spin_init_rank(&spa->txg_spin, MB_RANK_ZFS_TXG);
+        mb_spin_lock(&spa->txg_spin);
+        mb_wait_list_init(&spa->txg_waiters);
+        mb_spin_unlock(&spa->txg_spin);
+        mb_sleeplock_init(&spa->config_lock, "zfs_cfg", 2U);
+        mb_sleeplock_init(&spa->dsl_lock, "zfs_dsl", 3U);
+        mb_sleeplock_init(&spa->txg_lock, "zfs_txg", 4U);
+        mb_sleeplock_init(&spa->zstd_lock, "zfs_zstd", 5U);
+        mb_sleeplock_init(&spa->alloc_lock, "zfs_alloc", 6U);
+
+        if (explicit_prov != nullptr) {
+            mb_zfs_label_info_t info = {};
+            mb_zfs_uberblock_t ub = {};
+            mb_errno_t perr = zfs_probe_provider(explicit_prov, &info, &ub, &ctx);
+            if (mb_is_err(perr)) {
+                mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
+                mb_sleepable_release(&ctx);
+                return perr;
             }
             memcpy(spa->name, info.pool_name, sizeof(spa->name));
             spa->pool_guid = info.pool_guid;
+            zfs_spa_add_leaf(spa, explicit_prov, &info, &ub);
         }
-        zfs_spa_add_leaf(spa, pp, &info, &ub);
-    }
 
-    if (spa->n_tops == 0U || spa->ub.magic != MB_ZFS_UBERBLOCK_MAGIC) {
-        mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
-        mb_sleepable_release(&ctx);
-        return MB_ENOENT;
-    }
-
-    /* Share an existing active zfs_spa_t if this pool_guid is already mounted! */
-    zfs_spa_t *shared_spa = nullptr;
-    mb_spin_lock(&g_zfs_mounts_lock);
-    for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
-        zfs_mount_t *ex = g_zfs_mounts[i];
-        if (ex != nullptr && ex->spa != nullptr && ex->spa->pool_guid == spa->pool_guid) {
-            if (!read_only && ex->spa->read_only) {
+        /* Scan all active GEOM providers to assemble single, stripe, or mirror legs. */
+        mb_geom_provider_t *provs[64] = {};
+        size_t nprovs = mb_geom_list_providers(provs, 64U);
+        for (size_t i = 0U; i < nprovs; i++) {
+            mb_geom_provider_t *pp = provs[i];
+            if (pp == nullptr || pp->cls == MB_GEOM_LABEL) {
                 continue;
             }
-            mb_ref_acquire(&ex->spa->refs);
-            shared_spa = ex->spa;
-            break;
-        }
-    }
-    mb_spin_unlock(&g_zfs_mounts_lock);
-
-    mb_errno_t err = MB_OK;
-    if (shared_spa != nullptr) {
-        mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
-        spa = shared_spa;
-    } else {
-        mb_ref_init(&spa->refs, 1U);
-        err = zfs_spa_init_mos(spa, &ctx);
-        if (mb_is_err(err)) {
-            if (spa->zstd_ws != nullptr) {
-                mb_kfree(spa->zstd_ws, sizeof(mb_zfs_zstd_ws_t), alignof(mb_zfs_zstd_ws_t));
+            mb_zfs_label_info_t info = {};
+            mb_zfs_uberblock_t ub = {};
+            if (mb_is_err(zfs_probe_provider(pp, &info, &ub, &ctx))) {
+                continue;
             }
+            if (info.top_kind == 3U) {
+                continue; /* Unsupported RAID-Z / dRAID topology */
+            }
+            if (spa->pool_guid != 0ULL) {
+                if (info.pool_guid != spa->pool_guid) {
+                    continue;
+                }
+            } else {
+                if (want_pool[0] != '\0' && strcmp(info.pool_name, want_pool) != 0) {
+                    continue;
+                }
+                memcpy(spa->name, info.pool_name, sizeof(spa->name));
+                spa->pool_guid = info.pool_guid;
+            }
+            zfs_spa_add_leaf(spa, pp, &info, &ub);
+        }
+
+        if (spa->n_tops == 0U || spa->ub.magic != MB_ZFS_UBERBLOCK_MAGIC) {
             mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
             mb_sleepable_release(&ctx);
-            return err;
+            return MB_ENOENT;
         }
 
-        if (!read_only) {
-            err = zfs_spa_init_rw(spa, &ctx);
-            if (mb_is_err(err)) {
-                if (spa->zstd_ws != nullptr) {
-                    mb_kfree(spa->zstd_ws, sizeof(mb_zfs_zstd_ws_t), alignof(mb_zfs_zstd_ws_t));
+        /* Check pool registry & active mounts by pool_guid to avoid duplicate SPA instances. */
+        shared_spa = zfs_pool_registry_find_by_guid(spa->pool_guid);
+        if (shared_spa != nullptr && !read_only && shared_spa->read_only) {
+            zfs_spa_release(shared_spa);
+            shared_spa = nullptr;
+        }
+        if (shared_spa == nullptr) {
+            mb_spin_lock(&g_zfs_mounts_lock);
+            for (size_t i = 0U; i < ZFS_MAX_ACTIVE_MOUNTS; i++) {
+                zfs_mount_t *ex = g_zfs_mounts[i];
+                if (ex != nullptr && ex->spa != nullptr && ex->spa->pool_guid == spa->pool_guid) {
+                    if (!read_only && ex->spa->read_only) {
+                        continue;
+                    }
+                    mb_ref_acquire(&ex->spa->refs);
+                    shared_spa = ex->spa;
+                    break;
                 }
-                mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
+            }
+            mb_spin_unlock(&g_zfs_mounts_lock);
+        }
+
+        if (shared_spa != nullptr) {
+            mb_kfree(spa, sizeof(*spa), alignof(zfs_spa_t));
+            spa = shared_spa;
+        } else {
+            mb_ref_init(&spa->refs, 1U);
+            mb_errno_t serr = zfs_spa_init_mos(spa, &ctx);
+            if (mb_is_err(serr)) {
+                zfs_spa_release(spa);
                 mb_sleepable_release(&ctx);
-                return err;
+                return serr;
+            }
+            if (!read_only) {
+                serr = zfs_spa_init_rw(spa, &ctx);
+                if (mb_is_err(serr)) {
+                    zfs_spa_release(spa);
+                    mb_sleepable_release(&ctx);
+                    return serr;
+                }
+            }
+            /* Register root-mounted or directly-mounted pool in L5 registry for zpool/zfs/bectl. */
+            if (covered == nullptr) {
+                zfs_pool_registry_register(spa);
             }
         }
     }
+
+    mb_errno_t err = MB_OK;
 
     uint64_t ds_obj = 0ULL;
     err = zfs_resolve_dataset_obj(spa, ds_subpath, &ds_obj, &ctx);
@@ -3230,6 +3504,9 @@ mb_errno_t mb_zfs_mount(const char *MB_NONNULL from, mb_vnode_t *MB_NULLABLE cov
     size_t mpl = strnlen(mountpoint, sizeof(mnt->mountpoint) - 1U);
     memcpy(mnt->mountpoint, mountpoint, mpl);
     mnt->mountpoint[mpl] = '\0';
+    size_t mfl = strnlen(from, sizeof(mnt->mntfromname) - 1U);
+    memcpy(mnt->mntfromname, from, mfl);
+    mnt->mntfromname[mfl] = '\0';
     mnt->fsid = (uint64_t)atomic_fetch_add_explicit(&g_zfs_next_fsid, 1U, memory_order_relaxed);
     mnt->read_only = read_only;
     mnt->priv = zm;

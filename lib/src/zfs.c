@@ -1086,6 +1086,9 @@ mb_errno_t mb_zfs_parse_label_nvlist(mb_span_t vdev_phys, mb_zfs_label_info_t *M
         (void)mb_nvl_get_u64(&vtree, "id", &out->top_id);
         (void)mb_nvl_get_u64(&vtree, "ashift", &out->ashift);
         (void)mb_nvl_get_u64(&vtree, "asize", &out->asize);
+        (void)mb_nvl_get_u64(&vtree, "DTL", &out->dtl_obj);
+        (void)mb_nvl_get_u64(&vtree, "com.delphix:vdev_zap_top", &out->vdev_zap_top);
+        (void)mb_nvl_get_u64(&vtree, "com.delphix:vdev_zap_leaf", &out->vdev_zap_leaf);
         const char *vtype = nullptr;
         size_t vtype_len = 0U;
         if (mb_is_ok(mb_nvl_get_string(&vtree, "type", &vtype, &vtype_len)) && vtype != nullptr) {

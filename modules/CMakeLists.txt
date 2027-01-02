@@ -61,3 +61,9 @@ mb_c_kmodule(nova
   SOURCES nova/nova.c
   DEPS foundation core drivers
 )
+
+mb_c_kmodule(zfs
+  LAYER 5
+  SOURCES zfs/zfs.c
+  DEPS foundation core services
+)

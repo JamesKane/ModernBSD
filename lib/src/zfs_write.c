@@ -63,6 +63,7 @@ static const char *const k_features_for_write[] = {
     "com.delphix:async_destroy",
     "com.delphix:bookmarks",
     "com.delphix:embedded_data",
+    "com.delphix:empty_bpobj",
     "com.delphix:enabled_txg",
     "com.delphix:extensible_dataset",
     "com.delphix:head_errlog",
@@ -887,12 +888,21 @@ void mb_zfs_fzap_init_hdr(mb_mut_span_t blk0, uint64_t salt, uint64_t num_leafs,
     if (blk0.ptr == nullptr || blk0.len < 512U) {
         return;
     }
+    /* Embedded pointer table lives in the second half of blk0 (max_ptrs = blk0.len / 16). */
+    size_t half = blk0.len / 2U;
+    size_t max_ptrs = half / 8U;
+    uint64_t emb_shift = 0ULL;
+    for (size_t m = max_ptrs; m > 1U; m >>= 1) {
+        emb_shift++;
+    }
+    (void)ptrtbl_shift;
+
     memset(blk0.ptr, 0, blk0.len);
     wr64le(blk0.ptr + 0U, MB_ZFS_ZBT_HEADER);
     wr64le(blk0.ptr + 8U, MB_ZFS_ZAP_MAGIC);
     wr64le(blk0.ptr + 16U, 0ULL); /* embedded ptrtbl (ptrtbl_blk == 0) */
     wr64le(blk0.ptr + 24U, 0ULL); /* ptrtbl_numblks */
-    wr64le(blk0.ptr + 32U, ptrtbl_shift);
+    wr64le(blk0.ptr + 32U, emb_shift);
     wr64le(blk0.ptr + 40U, 0ULL);
     wr64le(blk0.ptr + 48U, 0ULL);
     wr64le(blk0.ptr + 56U, 1ULL + num_leafs); /* zap_freeblk */
@@ -902,12 +912,14 @@ void mb_zfs_fzap_init_hdr(mb_mut_span_t blk0, uint64_t salt, uint64_t num_leafs,
     wr64le(blk0.ptr + 88U, 0ULL); /* normflags */
     wr64le(blk0.ptr + 96U, 0ULL); /* flags */
 
-    /* Embedded pointer table lives in the second half of blk0. */
-    size_t half = blk0.len / 2U;
-    size_t max_ptrs = half / 8U;
-    size_t cnt = (n_ptrs < max_ptrs) ? n_ptrs : max_ptrs;
-    for (size_t i = 0U; i < cnt; i++) {
-        wr64le(blk0.ptr + half + i * 8U, leaf_blks[i]);
+    if (n_ptrs > 0U && max_ptrs > 0U) {
+        for (size_t i = 0U; i < max_ptrs; i++) {
+            size_t src_i = (i * n_ptrs) / max_ptrs;
+            if (src_i >= n_ptrs) {
+                src_i = n_ptrs - 1U;
+            }
+            wr64le(blk0.ptr + half + i * 8U, leaf_blks[src_i]);
+        }
     }
 }
 
@@ -1971,4 +1983,448 @@ mb_errno_t mb_zfs_zil_chain_iter(mb_span_t blk, size_t *MB_NONNULL inout_off,
     *inout_off = off + (size_t)reclen;
     *out_eof = false;
     return MB_OK;
+}
+
+/* ---------------- Track Z3 FatZAP Typed Inserts, BPOBJ & Vdev Label Encoders ---------------- */
+
+mb_errno_t mb_zfs_fzap_leaf_insert_bytes(mb_mut_span_t leaf, uint64_t hash,
+                                         const char *MB_NONNULL name,
+                                         const uint8_t *MB_NONNULL vals, size_t count) {
+    uint32_t bs = 0U, hash_n = 0U, nchunks = 0U;
+    size_t chunks_off = 0U;
+    if (leaf.ptr == nullptr || !fzap_geom(leaf.len, &bs, &hash_n, &chunks_off, &nchunks)) {
+        return MB_EINVAL;
+    }
+    if (rd64le(leaf.ptr) != MB_ZFS_ZBT_LEAF || rd32le(leaf.ptr + 24U) != MB_ZFS_ZAP_LEAF_MAGIC) {
+        return MB_EIO;
+    }
+    size_t nlen = strlen(name);
+    if (nlen == 0U || nlen > 255U || count > 2048U) {
+        return MB_EINVAL;
+    }
+    (void)mb_zfs_fzap_leaf_remove(leaf, hash, name);
+    uint16_t lh_prefix_len = rd16le(leaf.ptr + 32U);
+    uint32_t hash_shift = bs - 5U;
+    uint32_t shift_amt = 64U - hash_shift - (uint32_t)lh_prefix_len;
+    uint32_t hidx = (shift_amt < 64U) ? (uint32_t)((hash >> shift_amt) & (hash_n - 1U)) : 0U;
+    uint8_t *chunks = leaf.ptr + chunks_off;
+
+    size_t name_bytes = nlen + 1U;
+    uint32_t name_chunks = (uint32_t)((name_bytes + 20U) / 21U);
+    uint32_t val_chunks = (count > 0U) ? (uint32_t)((count + 20U) / 21U) : 0U;
+    uint32_t need = 1U + name_chunks + val_chunks;
+    if (rd16le(leaf.ptr + 28U) < need) {
+        return MB_ENOSPC;
+    }
+
+    uint16_t ent_idx = 0U;
+    if (!fzap_alloc_chunk(leaf.ptr, chunks, nchunks, &ent_idx)) {
+        return MB_ENOSPC;
+    }
+
+    uint16_t name_head = MB_ZFS_ZAP_CHAIN_END, name_prev = MB_ZFS_ZAP_CHAIN_END;
+    size_t written = 0U;
+    for (uint32_t ci = 0U; ci < name_chunks; ci++) {
+        uint16_t nidx = 0U;
+        if (!fzap_alloc_chunk(leaf.ptr, chunks, nchunks, &nidx)) {
+            fzap_free_array_chain(leaf.ptr, chunks, nchunks, name_head);
+            fzap_free_chunk(leaf.ptr, chunks, nchunks, ent_idx);
+            return MB_ENOSPC;
+        }
+        uint8_t *nc = chunks + (size_t)nidx * 24U;
+        nc[0] = MB_ZFS_ZAP_CHUNK_ARRAY;
+        size_t take = name_bytes - written;
+        if (take > 21U) {
+            take = 21U;
+        }
+        for (size_t k = 0U; k < take; k++) {
+            size_t pos = written + k;
+            nc[1U + k] = (pos < nlen) ? (uint8_t)name[pos] : 0U;
+        }
+        wr16le(nc + 22U, MB_ZFS_ZAP_CHAIN_END);
+        if (name_head == MB_ZFS_ZAP_CHAIN_END) {
+            name_head = nidx;
+        } else {
+            wr16le(chunks + (size_t)name_prev * 24U + 22U, nidx);
+        }
+        name_prev = nidx;
+        written += take;
+    }
+
+    uint16_t val_head = MB_ZFS_ZAP_CHAIN_END, val_prev = MB_ZFS_ZAP_CHAIN_END;
+    written = 0U;
+    for (uint32_t ci = 0U; ci < val_chunks; ci++) {
+        uint16_t vidx = 0U;
+        if (!fzap_alloc_chunk(leaf.ptr, chunks, nchunks, &vidx)) {
+            fzap_free_array_chain(leaf.ptr, chunks, nchunks, val_head);
+            fzap_free_array_chain(leaf.ptr, chunks, nchunks, name_head);
+            fzap_free_chunk(leaf.ptr, chunks, nchunks, ent_idx);
+            return MB_ENOSPC;
+        }
+        uint8_t *vc = chunks + (size_t)vidx * 24U;
+        vc[0] = MB_ZFS_ZAP_CHUNK_ARRAY;
+        size_t take = count - written;
+        if (take > 21U) {
+            take = 21U;
+        }
+        for (size_t k = 0U; k < take; k++) {
+            vc[1U + k] = vals[written + k];
+        }
+        wr16le(vc + 22U, MB_ZFS_ZAP_CHAIN_END);
+        if (val_head == MB_ZFS_ZAP_CHAIN_END) {
+            val_head = vidx;
+        } else {
+            wr16le(chunks + (size_t)val_prev * 24U + 22U, vidx);
+        }
+        val_prev = vidx;
+        written += take;
+    }
+
+    uint16_t old_head = rd16le(leaf.ptr + 48U + (size_t)hidx * 2U);
+    uint8_t *ent = chunks + (size_t)ent_idx * 24U;
+    ent[0] = MB_ZFS_ZAP_CHUNK_ENTRY;
+    ent[1] = 1U; /* uint8_t / char */
+    wr16le(ent + 2U, old_head);
+    wr16le(ent + 4U, name_head);
+    wr16le(ent + 6U, (uint16_t)name_bytes);
+    wr16le(ent + 8U, val_head);
+    wr16le(ent + 10U, (uint16_t)count);
+    wr16le(ent + 12U, 0U);
+    wr16le(ent + 14U, 0U);
+    wr64le(ent + 16U, hash & 0xfffffff000000000ULL);
+    wr16le(leaf.ptr + 48U + (size_t)hidx * 2U, ent_idx);
+    wr16le(leaf.ptr + 30U, (uint16_t)(rd16le(leaf.ptr + 30U) + 1U));
+    return MB_OK;
+}
+
+mb_errno_t mb_zfs_fzap_leaf_insert_u64_array(mb_mut_span_t leaf, uint64_t hash,
+                                             const char *MB_NONNULL name,
+                                             const uint64_t *MB_NONNULL vals, size_t count) {
+    uint32_t bs = 0U, hash_n = 0U, nchunks = 0U;
+    size_t chunks_off = 0U;
+    if (leaf.ptr == nullptr || !fzap_geom(leaf.len, &bs, &hash_n, &chunks_off, &nchunks)) {
+        return MB_EINVAL;
+    }
+    if (rd64le(leaf.ptr) != MB_ZFS_ZBT_LEAF || rd32le(leaf.ptr + 24U) != MB_ZFS_ZAP_LEAF_MAGIC) {
+        return MB_EIO;
+    }
+    size_t nlen = strlen(name);
+    if (nlen == 0U || nlen > 255U || count > 256U) {
+        return MB_EINVAL;
+    }
+    (void)mb_zfs_fzap_leaf_remove(leaf, hash, name);
+    uint16_t lh_prefix_len = rd16le(leaf.ptr + 32U);
+    uint32_t hash_shift = bs - 5U;
+    uint32_t shift_amt = 64U - hash_shift - (uint32_t)lh_prefix_len;
+    uint32_t hidx = (shift_amt < 64U) ? (uint32_t)((hash >> shift_amt) & (hash_n - 1U)) : 0U;
+    uint8_t *chunks = leaf.ptr + chunks_off;
+
+    size_t name_bytes = nlen + 1U;
+    size_t val_bytes = count * 8U;
+    uint32_t name_chunks = (uint32_t)((name_bytes + 20U) / 21U);
+    uint32_t val_chunks = (val_bytes > 0U) ? (uint32_t)((val_bytes + 20U) / 21U) : 0U;
+    uint32_t need = 1U + name_chunks + val_chunks;
+    if (rd16le(leaf.ptr + 28U) < need) {
+        return MB_ENOSPC;
+    }
+
+    uint16_t ent_idx = 0U;
+    if (!fzap_alloc_chunk(leaf.ptr, chunks, nchunks, &ent_idx)) {
+        return MB_ENOSPC;
+    }
+
+    uint16_t name_head = MB_ZFS_ZAP_CHAIN_END, name_prev = MB_ZFS_ZAP_CHAIN_END;
+    size_t written = 0U;
+    for (uint32_t ci = 0U; ci < name_chunks; ci++) {
+        uint16_t nidx = 0U;
+        if (!fzap_alloc_chunk(leaf.ptr, chunks, nchunks, &nidx)) {
+            fzap_free_array_chain(leaf.ptr, chunks, nchunks, name_head);
+            fzap_free_chunk(leaf.ptr, chunks, nchunks, ent_idx);
+            return MB_ENOSPC;
+        }
+        uint8_t *nc = chunks + (size_t)nidx * 24U;
+        nc[0] = MB_ZFS_ZAP_CHUNK_ARRAY;
+        size_t take = name_bytes - written;
+        if (take > 21U) {
+            take = 21U;
+        }
+        for (size_t k = 0U; k < take; k++) {
+            size_t pos = written + k;
+            nc[1U + k] = (pos < nlen) ? (uint8_t)name[pos] : 0U;
+        }
+        wr16le(nc + 22U, MB_ZFS_ZAP_CHAIN_END);
+        if (name_head == MB_ZFS_ZAP_CHAIN_END) {
+            name_head = nidx;
+        } else {
+            wr16le(chunks + (size_t)name_prev * 24U + 22U, nidx);
+        }
+        name_prev = nidx;
+        written += take;
+    }
+
+    uint16_t val_head = MB_ZFS_ZAP_CHAIN_END, val_prev = MB_ZFS_ZAP_CHAIN_END;
+    written = 0U;
+    for (uint32_t ci = 0U; ci < val_chunks; ci++) {
+        uint16_t vidx = 0U;
+        if (!fzap_alloc_chunk(leaf.ptr, chunks, nchunks, &vidx)) {
+            fzap_free_array_chain(leaf.ptr, chunks, nchunks, val_head);
+            fzap_free_array_chain(leaf.ptr, chunks, nchunks, name_head);
+            fzap_free_chunk(leaf.ptr, chunks, nchunks, ent_idx);
+            return MB_ENOSPC;
+        }
+        uint8_t *vc = chunks + (size_t)vidx * 24U;
+        vc[0] = MB_ZFS_ZAP_CHUNK_ARRAY;
+        size_t take = val_bytes - written;
+        if (take > 21U) {
+            take = 21U;
+        }
+        for (size_t k = 0U; k < take; k++) {
+            size_t pos = written + k;
+            uint64_t v = vals[pos / 8U];
+            uint32_t shift = (uint32_t)((7U - (pos & 7U)) * 8U);
+            vc[1U + k] = (uint8_t)((v >> shift) & 0xffU);
+        }
+        wr16le(vc + 22U, MB_ZFS_ZAP_CHAIN_END);
+        if (val_head == MB_ZFS_ZAP_CHAIN_END) {
+            val_head = vidx;
+        } else {
+            wr16le(chunks + (size_t)val_prev * 24U + 22U, vidx);
+        }
+        val_prev = vidx;
+        written += take;
+    }
+
+    uint16_t old_head = rd16le(leaf.ptr + 48U + (size_t)hidx * 2U);
+    uint8_t *ent = chunks + (size_t)ent_idx * 24U;
+    ent[0] = MB_ZFS_ZAP_CHUNK_ENTRY;
+    ent[1] = 8U; /* uint64_t */
+    wr16le(ent + 2U, old_head);
+    wr16le(ent + 4U, name_head);
+    wr16le(ent + 6U, (uint16_t)name_bytes);
+    wr16le(ent + 8U, val_head);
+    wr16le(ent + 10U, (uint16_t)count);
+    wr16le(ent + 12U, 0U);
+    wr16le(ent + 14U, 0U);
+    wr64le(ent + 16U, hash & 0xfffffff000000000ULL);
+    wr16le(leaf.ptr + 48U + (size_t)hidx * 2U, ent_idx);
+    wr16le(leaf.ptr + 30U, (uint16_t)(rd16le(leaf.ptr + 30U) + 1U));
+    return MB_OK;
+}
+
+void mb_zfs_encode_bpobj_hdr(uint64_t num_blkptrs, uint64_t bytes, uint64_t comp, uint64_t uncomp,
+                             mb_mut_span_t out_bonus) {
+    if (out_bonus.ptr == nullptr || out_bonus.len < 32U) {
+        return;
+    }
+    memset(out_bonus.ptr, 0, out_bonus.len);
+    wr64le(out_bonus.ptr + 0U, num_blkptrs);
+    wr64le(out_bonus.ptr + 8U, bytes);
+    wr64le(out_bonus.ptr + 16U, comp);
+    wr64le(out_bonus.ptr + 24U, uncomp);
+}
+
+static mb_errno_t encode_top_vdev_xdr_body(const mb_zfs_label_create_t *MB_NONNULL cfg,
+                                           mb_mut_span_t dst, mb_mut_span_t scratch,
+                                           size_t *MB_NONNULL out_len) {
+    mb_nvl_enc_t e = {};
+    mb_nvl_enc_init(&e, dst, false, MB_NVL_UNIQUE_NAME);
+    if (cfg->top_kind == 2U && cfg->n_mirror_leaves > 0U && cfg->n_mirror_leaves <= 4U) {
+        mb_nvl_enc_add_string(&e, "type", "mirror");
+        mb_nvl_enc_add_u64(&e, "id", cfg->top_id);
+        mb_nvl_enc_add_u64(&e, "guid", cfg->top_guid);
+        mb_nvl_enc_add_u64(&e, "metaslab_array", cfg->metaslab_array);
+        mb_nvl_enc_add_u64(&e, "metaslab_shift", cfg->metaslab_shift);
+        mb_nvl_enc_add_u64(&e, "ashift", cfg->ashift);
+        mb_nvl_enc_add_u64(&e, "asize", cfg->asize);
+        mb_nvl_enc_add_u64(&e, "is_log", 0ULL);
+        mb_nvl_enc_add_u64(&e, "create_txg", 1ULL);
+        if (cfg->vdev_zap_top != 0ULL) {
+            mb_nvl_enc_add_u64(&e, "com.delphix:vdev_zap_top", cfg->vdev_zap_top);
+        }
+        mb_span_t child_spans[4] = {};
+        size_t coff = 0U;
+        for (uint32_t i = 0U; i < cfg->n_mirror_leaves; i++) {
+            if (coff >= scratch.len) {
+                return MB_ENOSPC;
+            }
+            mb_nvl_enc_t ce = {};
+            mb_nvl_enc_init(
+                &ce, (mb_mut_span_t){ .ptr = scratch.ptr + coff, .len = scratch.len - coff },
+                false, MB_NVL_UNIQUE_NAME);
+            mb_nvl_enc_add_string(&ce, "type", "disk");
+            mb_nvl_enc_add_u64(&ce, "id", (uint64_t)i);
+            mb_nvl_enc_add_u64(&ce, "guid", cfg->mirror_leaf_guids[i]);
+            mb_nvl_enc_add_string(&ce, "path", cfg->mirror_leaf_paths[i]);
+            mb_nvl_enc_add_u64(&ce, "whole_disk", 1ULL);
+            mb_nvl_enc_add_u64(&ce, "DTL", cfg->dtl_obj);
+            mb_nvl_enc_add_u64(&ce, "create_txg", 1ULL);
+            if (cfg->mirror_leaf_zaps[i] != 0ULL) {
+                mb_nvl_enc_add_u64(&ce, "com.delphix:vdev_zap_leaf", cfg->mirror_leaf_zaps[i]);
+            }
+            size_t clen = 0U;
+            mb_errno_t err = mb_nvl_enc_finish(&ce, &clen);
+            if (mb_is_err(err)) {
+                return err;
+            }
+            child_spans[i].ptr = scratch.ptr + coff;
+            child_spans[i].len = clen;
+            coff += clen;
+        }
+        mb_nvl_enc_add_nvlist_array(&e, "children", child_spans, cfg->n_mirror_leaves);
+    } else {
+        mb_nvl_enc_add_string(&e, "type", "disk");
+        mb_nvl_enc_add_u64(&e, "id", cfg->top_id);
+        mb_nvl_enc_add_u64(&e, "guid", cfg->leaf_guid);
+        mb_nvl_enc_add_string(&e, "path", cfg->leaf_path);
+        mb_nvl_enc_add_u64(&e, "whole_disk", 1ULL);
+        mb_nvl_enc_add_u64(&e, "metaslab_array", cfg->metaslab_array);
+        mb_nvl_enc_add_u64(&e, "metaslab_shift", cfg->metaslab_shift);
+        mb_nvl_enc_add_u64(&e, "ashift", cfg->ashift);
+        mb_nvl_enc_add_u64(&e, "asize", cfg->asize);
+        mb_nvl_enc_add_u64(&e, "is_log", 0ULL);
+        mb_nvl_enc_add_u64(&e, "DTL", cfg->dtl_obj);
+        mb_nvl_enc_add_u64(&e, "create_txg", 1ULL);
+        if (cfg->vdev_zap_leaf != 0ULL) {
+            mb_nvl_enc_add_u64(&e, "com.delphix:vdev_zap_leaf", cfg->vdev_zap_leaf);
+        }
+        if (cfg->vdev_zap_top != 0ULL) {
+            mb_nvl_enc_add_u64(&e, "com.delphix:vdev_zap_top", cfg->vdev_zap_top);
+        }
+    }
+    return mb_nvl_enc_finish(&e, out_len);
+}
+
+static mb_errno_t encode_features_for_read_xdr_body(mb_mut_span_t dst, size_t *MB_NONNULL out_len) {
+    mb_nvl_enc_t fe = {};
+    mb_nvl_enc_init(&fe, dst, false, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_bool(&fe, "com.delphix:hole_birth");
+    mb_nvl_enc_add_bool(&fe, "com.delphix:embedded_data");
+    mb_nvl_enc_add_bool(&fe, "com.delphix:extensible_dataset");
+    mb_nvl_enc_add_bool(&fe, "org.illumos:lz4_compress");
+    return mb_nvl_enc_finish(&fe, out_len);
+}
+
+mb_errno_t mb_zfs_encode_vdev_label_phys(const mb_zfs_label_create_t *MB_NONNULL cfg,
+                                         mb_mut_span_t out_phys112k) {
+    if (out_phys112k.ptr == nullptr || out_phys112k.len < MB_ZFS_VDEV_PHYS_SIZE) {
+        return MB_EINVAL;
+    }
+    memset(out_phys112k.ptr, 0, MB_ZFS_VDEV_PHYS_SIZE);
+
+    /* Use the upper half of out_phys112k (64 KiB..112 KiB) as temporary scratch, then zero it. */
+    uint8_t *tree_buf = out_phys112k.ptr + 65536U;
+    uint8_t *child_scratch = out_phys112k.ptr + 73728U;
+    uint8_t *feat_buf = out_phys112k.ptr + 81920U;
+
+    size_t tree_len = 0U;
+    mb_errno_t err = encode_top_vdev_xdr_body(
+        cfg, (mb_mut_span_t){ .ptr = tree_buf, .len = 8192U },
+        (mb_mut_span_t){ .ptr = child_scratch, .len = 8192U }, &tree_len);
+    if (mb_is_err(err)) {
+        return err;
+    }
+
+    size_t feat_len = 0U;
+    err = encode_features_for_read_xdr_body((mb_mut_span_t){ .ptr = feat_buf, .len = 4096U },
+                                            &feat_len);
+    if (mb_is_err(err)) {
+        return err;
+    }
+
+    mb_nvl_enc_t top = {};
+    mb_nvl_enc_init(&top, (mb_mut_span_t){ .ptr = out_phys112k.ptr, .len = 65536U }, true,
+                    MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_u64(&top, "version", MB_ZFS_SPA_VERSION_5000);
+    mb_nvl_enc_add_string(&top, "name", cfg->pool_name);
+    mb_nvl_enc_add_u64(&top, "state", cfg->pool_state);
+    mb_nvl_enc_add_u64(&top, "txg", cfg->txg);
+    mb_nvl_enc_add_u64(&top, "pool_guid", cfg->pool_guid);
+    mb_nvl_enc_add_u64(&top, "hostid", 0x12345678ULL);
+    mb_nvl_enc_add_string(&top, "hostname", "modernbsd");
+    mb_nvl_enc_add_u64(&top, "top_guid", cfg->top_guid);
+    mb_nvl_enc_add_u64(&top, "guid", cfg->leaf_guid);
+    mb_nvl_enc_add_u64(&top, "vdev_children", cfg->vdev_children);
+    mb_nvl_enc_add_nvlist_body(&top, "vdev_tree",
+                               (mb_span_t){ .ptr = tree_buf, .len = tree_len });
+    mb_nvl_enc_add_nvlist_body(&top, "features_for_read",
+                               (mb_span_t){ .ptr = feat_buf, .len = feat_len });
+    size_t packed_len = 0U;
+    err = mb_nvl_enc_finish(&top, &packed_len);
+    if (mb_is_err(err)) {
+        return err;
+    }
+
+    /* Zero scratch & padding tail before stamping zio_eck_t checksum. */
+    memset(out_phys112k.ptr + packed_len, 0, MB_ZFS_VDEV_PHYS_SIZE - packed_len);
+    mb_zfs_stamp_eck_label((mb_mut_span_t){ .ptr = out_phys112k.ptr, .len = MB_ZFS_VDEV_PHYS_SIZE },
+                           cfg->phys_offset);
+    return MB_OK;
+}
+
+mb_errno_t mb_zfs_encode_mos_config_xdr(const mb_zfs_label_create_t *MB_NONNULL tops,
+                                        uint32_t n_tops, uint64_t vdev_zap_root,
+                                        mb_mut_span_t out_xdr, size_t *MB_NONNULL out_len) {
+    if (n_tops == 0U || n_tops > 4U || out_xdr.ptr == nullptr || out_xdr.len < 12288U) {
+        return MB_EINVAL;
+    }
+    /* Partition out_xdr into [0..half) output, [half..3/4) children/root, [3/4..end) leaf scratch. */
+    size_t half = out_xdr.len / 2U;
+    size_t q3 = (out_xdr.len * 3U) / 4U;
+    uint8_t *scratch = out_xdr.ptr + half;
+    size_t srem = q3 - half;
+    mb_mut_span_t leaf_scratch = { .ptr = out_xdr.ptr + q3, .len = out_xdr.len - q3 };
+
+    mb_span_t child_spans[4] = {};
+    size_t soff = 0U;
+    for (uint32_t i = 0U; i < n_tops; i++) {
+        if (soff >= srem) {
+            return MB_ENOSPC;
+        }
+        size_t clen = 0U;
+        mb_errno_t err = encode_top_vdev_xdr_body(
+            &tops[i], (mb_mut_span_t){ .ptr = scratch + soff, .len = srem - soff }, leaf_scratch,
+            &clen);
+        if (mb_is_err(err)) {
+            return err;
+        }
+        child_spans[i].ptr = scratch + soff;
+        child_spans[i].len = clen;
+        soff += clen;
+    }
+
+    if (soff >= srem) {
+        return MB_ENOSPC;
+    }
+    uint8_t *root_tree = scratch + soff;
+    mb_nvl_enc_t re = {};
+    mb_nvl_enc_init(&re, (mb_mut_span_t){ .ptr = root_tree, .len = srem - soff }, false,
+                    MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_string(&re, "type", "root");
+    mb_nvl_enc_add_u64(&re, "id", 0ULL);
+    mb_nvl_enc_add_u64(&re, "guid", tops[0].pool_guid);
+    mb_nvl_enc_add_u64(&re, "create_txg", 1ULL);
+    if (vdev_zap_root != 0ULL) {
+        mb_nvl_enc_add_u64(&re, "com.klarasystems:vdev_zap_root", vdev_zap_root);
+    }
+    mb_nvl_enc_add_nvlist_array(&re, "children", child_spans, n_tops);
+    size_t root_len = 0U;
+    mb_errno_t err = mb_nvl_enc_finish(&re, &root_len);
+    if (mb_is_err(err)) {
+        return err;
+    }
+
+    mb_nvl_enc_t top = {};
+    mb_nvl_enc_init(&top, (mb_mut_span_t){ .ptr = out_xdr.ptr, .len = half }, true,
+                    MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_u64(&top, "version", MB_ZFS_SPA_VERSION_5000);
+    mb_nvl_enc_add_string(&top, "name", tops[0].pool_name);
+    mb_nvl_enc_add_u64(&top, "state", tops[0].pool_state);
+    mb_nvl_enc_add_u64(&top, "txg", tops[0].txg);
+    mb_nvl_enc_add_u64(&top, "pool_guid", tops[0].pool_guid);
+    mb_nvl_enc_add_u64(&top, "hostid", 0x12345678ULL);
+    mb_nvl_enc_add_string(&top, "hostname", "modernbsd");
+    mb_nvl_enc_add_u64(&top, "vdev_children", (uint64_t)n_tops);
+    mb_nvl_enc_add_nvlist_body(&top, "vdev_tree",
+                               (mb_span_t){ .ptr = root_tree, .len = root_len });
+    return mb_nvl_enc_finish(&top, out_len);
 }

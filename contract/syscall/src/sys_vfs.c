@@ -6,6 +6,7 @@
  */
 
 #include "syscall_priv.h"
+#include <sys/aio.h>
 #include <sys/disk.h>
 #include <arch/platform.h>
 #include <core/mem.h>
@@ -207,7 +208,9 @@ static void fill_statfs(const mb_mount_t *MB_NULLABLE mnt, struct statfs *MB_NON
         memcpy(sf->f_fstypename, mnt->fstype, fl);
         size_t ml = strnlen(mnt->mountpoint, sizeof(sf->f_mntonname) - 1U);
         memcpy(sf->f_mntonname, mnt->mountpoint, ml);
-        memcpy(sf->f_mntfromname, mnt->fstype, fl);
+        const char *mfrom = (mnt->mntfromname[0] != '\0') ? mnt->mntfromname : mnt->fstype;
+        size_t mfl = strnlen(mfrom, sizeof(sf->f_mntfromname) - 1U);
+        memcpy(sf->f_mntfromname, mfrom, mfl);
     } else {
         memcpy(sf->f_fstypename, "tmpfs", 6U);
         memcpy(sf->f_mntonname, "/", 2U);
@@ -1781,6 +1784,55 @@ static mb_errno_t do_ioctl(mb_proc_t *MB_NONNULL p, int fd, mb_file_t *MB_NONNUL
     return err;
 }
 
+[[gnu::noinline]] static mb_errno_t do_aio_exec_one(mb_proc_t *MB_NONNULL p, uint64_t cb_ua,
+                                                    int forced_op, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
+    struct aiocb cb;
+    MB_ABI_ZERO(cb);
+    mb_errno_t err = arch_copyin(cb_ua, &cb, sizeof(cb));
+    if (mb_is_err(err)) {
+        return err;
+    }
+    int op = (forced_op >= 0) ? forced_op : cb.aio_lio_opcode;
+    if (op == LIO_NOP) {
+        cb._aiocb_private.status = 0L;
+        cb._aiocb_private.error = 0L;
+        return arch_copyout(&cb._aiocb_private,
+                            cb_ua + offsetof(struct aiocb, _aiocb_private),
+                            sizeof(cb._aiocb_private));
+    }
+    if (op != LIO_READ && op != LIO_WRITE) {
+        cb._aiocb_private.status = -1L;
+        cb._aiocb_private.error = (long)MB_EINVAL.code;
+        (void)arch_copyout(&cb._aiocb_private, cb_ua + offsetof(struct aiocb, _aiocb_private),
+                           sizeof(cb._aiocb_private));
+        return MB_EINVAL;
+    }
+    mb_file_t *f = nullptr;
+    mb_cap_rights_t req = (op == LIO_READ) ? MB_CAP_READ : MB_CAP_WRITE;
+    mb_errno_t io_err = mb_fd_lookup(p->fds, cb.aio_fildes, req, &f);
+    size_t xfer = 0U;
+    if (mb_is_ok(io_err) && f != nullptr) {
+        uint64_t buf_ua = (uint64_t)(uintptr_t)(const void *)cb.aio_buf;
+        if (op == LIO_READ) {
+            io_err = do_read_buf(f, buf_ua, cb.aio_nbytes, true, (uint64_t)cb.aio_offset, &xfer,
+                                 ctx);
+        } else {
+            io_err = do_write_buf(f, buf_ua, cb.aio_nbytes, true, (uint64_t)cb.aio_offset, &xfer,
+                                  ctx);
+        }
+        mb_file_release(f);
+    } else if (mb_is_ok(io_err)) {
+        io_err = MB_EBADF;
+    }
+    cb._aiocb_private.status = mb_is_ok(io_err) ? (long)xfer : -1L;
+    cb._aiocb_private.error = mb_is_ok(io_err) ? 0L : (long)io_err.code;
+    mb_errno_t cerr = arch_copyout(&cb._aiocb_private,
+                                   cb_ua + offsetof(struct aiocb, _aiocb_private),
+                                   sizeof(cb._aiocb_private));
+    return mb_is_err(cerr) ? cerr : io_err;
+}
+
 bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
                          const uint64_t args[MB_NONNULL static 8], mb_sysret_t *MB_NONNULL ret,
                          mb_errno_t *MB_NONNULL out_err, mb_sleepable_t *MB_NONNULL ctx)
@@ -1848,6 +1900,76 @@ bool mb_sys_dispatch_vfs(mb_proc_t *MB_NONNULL p, uint32_t num,
         ret->r0 = wrote;
         return true;
     }
+
+    case SYS_aio_read:
+    case SYS_aio_write: {
+        mb_errno_t err =
+            do_aio_exec_one(p, args[0], (num == SYS_aio_read) ? LIO_READ : LIO_WRITE, ctx);
+        *out_err = (err.code == MB_EFAULT.code) ? err : MB_OK;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_lio_listio: {
+        int mode = (int)args[0];
+        uint64_t list_ua = args[1];
+        int nent = (int)args[2];
+        if ((mode != LIO_WAIT && mode != LIO_NOWAIT) || nent < 0 || nent > 64) {
+            *out_err = MB_EINVAL;
+            return true;
+        }
+        bool any_err = false;
+        for (int i = 0; i < nent; i++) {
+            uint64_t cb_ua = 0ULL;
+            mb_errno_t cerr = arch_copyin(list_ua + (uint64_t)i * sizeof(uint64_t), &cb_ua,
+                                          sizeof(cb_ua));
+            if (mb_is_err(cerr)) {
+                *out_err = cerr;
+                return true;
+            }
+            if (cb_ua == 0ULL) {
+                continue;
+            }
+            mb_errno_t ierr = do_aio_exec_one(p, cb_ua, -1, ctx);
+            if (mb_is_err(ierr)) {
+                any_err = true;
+            }
+        }
+        *out_err = (mode == LIO_WAIT && any_err) ? MB_EIO : MB_OK;
+        ret->r0 = 0ULL;
+        return true;
+    }
+
+    case SYS_aio_error: {
+        struct aiocb cb;
+        MB_ABI_ZERO(cb);
+        mb_errno_t err = arch_copyin(args[0], &cb, sizeof(cb));
+        *out_err = err;
+        ret->r0 = mb_is_ok(err) ? (uint64_t)cb._aiocb_private.error : 0ULL;
+        return true;
+    }
+
+    case SYS_aio_return: {
+        struct aiocb cb;
+        MB_ABI_ZERO(cb);
+        mb_errno_t err = arch_copyin(args[0], &cb, sizeof(cb));
+        if (mb_is_err(err)) {
+            *out_err = err;
+            return true;
+        }
+        if (cb._aiocb_private.error != 0L) {
+            *out_err = (mb_errno_t){ .code = (int32_t)cb._aiocb_private.error };
+            return true;
+        }
+        *out_err = MB_OK;
+        ret->r0 = (uint64_t)cb._aiocb_private.status;
+        return true;
+    }
+
+    case SYS_aio_suspend:
+        *out_err = MB_OK;
+        ret->r0 = 0ULL;
+        return true;
 
     case SYS_readv:
     case SYS_writev: {

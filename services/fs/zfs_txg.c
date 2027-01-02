@@ -250,6 +250,18 @@ void zfs_zbc_invalidate_pool(uint64_t pool_guid) MB_REQUIRES(!&g_zbc_lock) {
     }
 }
 
+uint64_t zfs_zbc_bytes_used(void) MB_REQUIRES(!&g_zbc_lock) {
+    uint64_t total = 0ULL;
+    mb_spin_lock(&g_zbc_lock);
+    for (size_t i = 0U; i < ZFS_ZBC_SLOTS; i++) {
+        if (g_zbc[i].state != MB_ZBC_EMPTY && g_zbc[i].data != nullptr) {
+            total += g_zbc[i].len;
+        }
+    }
+    mb_spin_unlock(&g_zbc_lock);
+    return total;
+}
+
 /* ---------------- TXG Open/Quiesce Accounting ---------------- */
 
 void zfs_txg_enter(zfs_spa_t *MB_NONNULL spa) {
@@ -723,9 +735,9 @@ fail:
 
 /* ---------------- Extent Allocation, Deferred Free & Multi-Leg Write ---------------- */
 
-static mb_errno_t zfs_alloc_extent(zfs_spa_t *MB_NONNULL spa, uint64_t len,
-                                   uint32_t *MB_NONNULL out_vdev, uint64_t *MB_NONNULL out_off,
-                                   uint32_t *MB_NONNULL out_asize) {
+mb_errno_t zfs_alloc_extent(zfs_spa_t *MB_NONNULL spa, uint64_t len,
+                            uint32_t *MB_NONNULL out_vdev, uint64_t *MB_NONNULL out_off,
+                            uint32_t *MB_NONNULL out_asize) {
     if (spa->n_tops == 0U || len == 0ULL) {
         return MB_ENOSPC;
     }
@@ -772,8 +784,8 @@ static mb_errno_t zfs_alloc_extent(zfs_spa_t *MB_NONNULL spa, uint64_t len,
     return MB_ENOSPC;
 }
 
-static void zfs_record_free_bp(zfs_spa_t *MB_NONNULL spa, const mb_zfs_blkptr_t *MB_NONNULL bp,
-                               uint64_t txg) {
+void zfs_record_free_bp(zfs_spa_t *MB_NONNULL spa, const mb_zfs_blkptr_t *MB_NONNULL bp,
+                        uint64_t txg) {
     if (bp->is_hole || bp->embedded) {
         return;
     }
@@ -822,9 +834,9 @@ static uint64_t zfs_bp_asize(const mb_zfs_blkptr_t *MB_NONNULL bp) {
     return total;
 }
 
-static mb_errno_t zfs_write_top_vdev(zfs_spa_t *MB_NONNULL spa, uint32_t vdev_id, uint64_t dva_off,
-                                     const void *MB_NONNULL src, size_t len,
-                                     mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+mb_errno_t zfs_write_top_vdev(zfs_spa_t *MB_NONNULL spa, uint32_t vdev_id, uint64_t dva_off,
+                              const void *MB_NONNULL src, size_t len,
+                              mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     zfs_top_vdev_t *top = nullptr;
     for (uint32_t t = 0U; t < spa->n_tops; t++) {
         if (spa->tops[t].top_id == vdev_id) {
@@ -866,7 +878,7 @@ static mb_errno_t zfs_write_top_vdev(zfs_spa_t *MB_NONNULL spa, uint32_t vdev_id
     return MB_OK;
 }
 
-static mb_errno_t zfs_flush_all_leaves(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+mb_errno_t zfs_flush_all_leaves(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
     for (uint32_t t = 0U; t < spa->n_tops; t++) {
         zfs_top_vdev_t *top = &spa->tops[t];
@@ -899,14 +911,12 @@ static mb_errno_t zfs_flush_all_leaves(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t
 }
 
 /* Write a logical block via CoW (optional LZ4 compress, checksum, alloc or prealloc). */
-static mb_errno_t zfs_zio_write_cow(zfs_spa_t *MB_NONNULL spa, const void *MB_NONNULL logical_buf,
-                                    uint32_t lsize, uint8_t obj_type, uint8_t level,
-                                    uint8_t comp_alg, uint8_t cksum_alg, uint64_t txg,
-                                    uint64_t fill, bool use_prealloc, uint32_t pre_vdev,
-                                    uint64_t pre_off, uint32_t pre_asize,
-                                    mb_zfs_blkptr_t *MB_NONNULL out_bp,
-                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
-    MB_REQUIRES(!&g_zbc_lock) {
+mb_errno_t zfs_zio_write_cow(zfs_spa_t *MB_NONNULL spa, const void *MB_NONNULL logical_buf,
+                             uint32_t lsize, uint8_t obj_type, uint8_t level, uint8_t comp_alg,
+                             uint8_t cksum_alg, uint64_t txg, uint64_t fill, bool use_prealloc,
+                             uint32_t pre_vdev, uint64_t pre_off, uint32_t pre_asize,
+                             mb_zfs_blkptr_t *MB_NONNULL out_bp, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) MB_REQUIRES(!&g_zbc_lock) {
     if (lsize < 512U || (lsize & 511U) != 0U || lsize > MB_ZFS_MAX_BLOCK_SIZE) {
         return MB_EINVAL;
     }
@@ -1017,16 +1027,6 @@ static mb_errno_t zfs_zio_write_cow(zfs_spa_t *MB_NONNULL spa, const void *MB_NO
 
 /* ---------------- Dnode Indirect Tree CoW Updater ---------------- */
 
-typedef struct {
-    int64_t delta_ref;
-    int64_t delta_comp;
-    int64_t delta_uncomp;
-    int64_t delta_unique;
-    int64_t delta_dir_used;
-    int64_t delta_dir_comp;
-    int64_t delta_dir_uncomp;
-} zfs_acct_delta_t;
-
 static int64_t zfs_bp_uncomp_bytes(const mb_zfs_blkptr_t *MB_NONNULL bp) {
     if (bp->is_hole) {
         return 0;
@@ -1115,11 +1115,10 @@ static uint64_t zfs_ind_sum_fill(const uint8_t *MB_NONNULL ind_buf, uint32_t epb
     return total;
 }
 
-static mb_errno_t zfs_dnode_set_bp(zfs_spa_t *MB_NONNULL spa, mb_zfs_dnode_t *MB_NONNULL dn,
-                                   uint64_t blkid, const mb_zfs_blkptr_t *MB_NONNULL new_bp,
-                                   uint64_t txg, uint64_t prev_snap_txg,
-                                   zfs_acct_delta_t *MB_NULLABLE acct,
-                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+mb_errno_t zfs_dnode_set_bp(zfs_spa_t *MB_NONNULL spa, mb_zfs_dnode_t *MB_NONNULL dn,
+                            uint64_t blkid, const mb_zfs_blkptr_t *MB_NONNULL new_bp, uint64_t txg,
+                            uint64_t prev_snap_txg, zfs_acct_delta_t *MB_NULLABLE acct,
+                            mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
     MB_REQUIRES(!&g_zbc_lock) {
     if (dn->nblkptr == 0U) {
         dn->nblkptr = 1U;
@@ -1407,11 +1406,11 @@ static void zfs_dnode_free_all_blocks(zfs_spa_t *MB_NONNULL spa, mb_zfs_dnode_t 
     dn->maxblkid = 0ULL;
 }
 
-static mb_errno_t zfs_objset_write_dnode(zfs_spa_t *MB_NONNULL spa, mb_zfs_objset_t *MB_NONNULL os,
-                                         uint64_t objnum, const mb_zfs_dnode_t *MB_NONNULL dn,
-                                         uint64_t txg, uint64_t prev_snap_txg,
-                                         zfs_acct_delta_t *MB_NULLABLE acct,
-                                         mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+mb_errno_t zfs_objset_write_dnode(zfs_spa_t *MB_NONNULL spa, mb_zfs_objset_t *MB_NONNULL os,
+                                  uint64_t objnum, const mb_zfs_dnode_t *MB_NONNULL dn,
+                                  uint64_t txg, uint64_t prev_snap_txg,
+                                  zfs_acct_delta_t *MB_NULLABLE acct,
+                                  mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
     MB_REQUIRES(!&g_zbc_lock) {
     uint32_t bsz = (uint32_t)os->meta_dnode.datablkszsec << 9;
     if (bsz < 512U || bsz > 65536U) {
@@ -1807,8 +1806,8 @@ mb_errno_t zfs_alloc_zpl_obj(zfs_mount_t *MB_NONNULL zm, uint64_t *MB_NONNULL ou
     return MB_ENOSPC;
 }
 
-static mb_errno_t zfs_alloc_mos_obj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB_NONNULL out_obj,
-                                    mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
+mb_errno_t zfs_alloc_mos_obj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB_NONNULL out_obj,
+                             mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx) {
     mb_zfs_dnode_t *dn = zfs_alloc_dn();
     if (dn == nullptr) {
         return MB_ENOMEM;
@@ -1835,8 +1834,8 @@ static mb_errno_t zfs_alloc_mos_obj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB_NONN
     return MB_ENOSPC;
 }
 
-static void zfs_queue_mos_dirty(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
-                                const mb_zfs_dnode_t *MB_NONNULL dn) {
+void zfs_queue_mos_dirty(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
+                         const mb_zfs_dnode_t *MB_NONNULL dn) {
     for (size_t i = 0U; i < spa->n_mos_dirty; i++) {
         if (spa->mos_dirty[i].objnum == objnum) {
             spa->mos_dirty[i].dn = *dn;
@@ -1876,10 +1875,9 @@ static void zfs_add_u64_clamped(uint64_t *MB_NONNULL dst, int64_t delta) {
     }
 }
 
-static mb_errno_t zfs_adjust_dsl_dir_acct(zfs_spa_t *MB_NONNULL spa, uint64_t dir_obj,
-                                          int64_t d_used, int64_t d_comp, int64_t d_uncomp,
-                                          uint32_t brk_idx, uint64_t txg,
-                                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+mb_errno_t zfs_adjust_dsl_dir_acct(zfs_spa_t *MB_NONNULL spa, uint64_t dir_obj, int64_t d_used,
+                                   int64_t d_comp, int64_t d_uncomp, uint32_t brk_idx, uint64_t txg,
+                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
     MB_REQUIRES(!&g_zbc_lock) {
     if (dir_obj == 0ULL || (d_used == 0 && d_comp == 0 && d_uncomp == 0)) {
         return MB_OK;
@@ -1918,8 +1916,8 @@ static mb_errno_t zfs_adjust_dsl_dir_acct(zfs_spa_t *MB_NONNULL spa, uint64_t di
  * 100% of TXG T's allocs & frees into the space map and write every block
  * to its pre-allocated extent. Zero circularity, exact zdb -c -b parity!
  */
-static mb_errno_t zfs_spa_commit_mos_and_ub(zfs_spa_t *MB_NONNULL spa, uint64_t txg,
-                                            mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+mb_errno_t zfs_spa_commit_mos_and_ub(zfs_spa_t *MB_NONNULL spa, uint64_t txg,
+                                     mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
     MB_REQUIRES(!&g_zbc_lock) {
     zfs_acct_delta_t mos_acct = {};
 
@@ -3180,8 +3178,8 @@ done:
 
 /* ---------------- Snapshots & Clones (On-Disk DSL Mutations) ---------------- */
 
-static mb_errno_t zfs_ensure_empty_bpobj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB_NONNULL out_obj,
-                                         mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+mb_errno_t zfs_ensure_empty_bpobj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB_NONNULL out_obj,
+                                  mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
     MB_REQUIRES(!&g_zbc_lock) {
     if (spa->empty_bpobj != 0ULL) {
         *out_obj = spa->empty_bpobj;
@@ -3216,10 +3214,9 @@ static mb_errno_t zfs_ensure_empty_bpobj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB
     return MB_OK;
 }
 
-static mb_errno_t zfs_create_deadlist_obj(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
-                                          uint64_t bpobj_val, bool add_txg1, uint64_t txg,
-                                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
-    MB_REQUIRES(!&g_zbc_lock) {
+mb_errno_t zfs_create_deadlist_obj(zfs_spa_t *MB_NONNULL spa, uint64_t objnum, uint64_t bpobj_val,
+                                   bool add_txg1, uint64_t txg, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) MB_REQUIRES(!&g_zbc_lock) {
     uint8_t *ezap = (uint8_t *)mb_kmalloc(512U, 64U);
     mb_zfs_dnode_t *dn = zfs_alloc_dn();
     if (ezap == nullptr || dn == nullptr) {
@@ -3244,6 +3241,7 @@ static mb_errno_t zfs_create_deadlist_obj(zfs_spa_t *MB_NONNULL spa, uint64_t ob
     if (mb_is_ok(err)) {
         memset(dn, 0, sizeof(*dn));
         dn->type = 0x32U;
+        dn->indblkshift = 17U;
         dn->nlevels = 1U;
         dn->nblkptr = 1U;
         dn->bonustype = 0x33U;
@@ -3260,10 +3258,10 @@ static mb_errno_t zfs_create_deadlist_obj(zfs_spa_t *MB_NONNULL spa, uint64_t ob
     return err;
 }
 
-static mb_errno_t zfs_create_empty_mzap_obj(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
-                                            uint8_t dmu_ot, uint8_t bonustype, uint16_t bonuslen,
-                                            uint64_t txg, mb_sleepable_t *MB_NONNULL ctx)
-    MB_REQUIRES(ctx) MB_REQUIRES(!&g_zbc_lock) {
+mb_errno_t zfs_create_empty_mzap_obj(zfs_spa_t *MB_NONNULL spa, uint64_t objnum, uint8_t dmu_ot,
+                                     uint8_t bonustype, uint16_t bonuslen, uint64_t txg,
+                                     mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx)
+    MB_REQUIRES(!&g_zbc_lock) {
     uint8_t *ezap = (uint8_t *)mb_kmalloc(512U, 64U);
     mb_zfs_dnode_t *dn = zfs_alloc_dn();
     if (ezap == nullptr || dn == nullptr) {
@@ -3282,6 +3280,7 @@ static mb_errno_t zfs_create_empty_mzap_obj(zfs_spa_t *MB_NONNULL spa, uint64_t 
     if (mb_is_ok(err)) {
         memset(dn, 0, sizeof(*dn));
         dn->type = dmu_ot;
+        dn->indblkshift = 17U;
         dn->nlevels = 1U;
         dn->nblkptr = (bonuslen > 0U) ? 1U : 3U;
         dn->bonustype = bonustype;
@@ -3789,15 +3788,14 @@ static void zfs_scrub_dnode(zfs_spa_t *MB_NONNULL spa, const mb_zfs_dnode_t *MB_
     }
 }
 
-mb_errno_t zfs_scrub_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL ctx)
+mb_errno_t zfs_scrub_spa(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
-    zfs_spa_t *spa = zm->spa;
+    uint64_t b0 = atomic_load_explicit(&g_zfs_scrub_blocks, memory_order_relaxed);
+    uint64_t e0 = atomic_load_explicit(&g_zfs_scrub_errors, memory_order_relaxed);
+    spa->scan_state = 1ULL;
     zfs_scrub_bp(spa, &spa->ub.rootbp, 0U, ctx);
     zfs_scrub_dnode(spa, &spa->mos.meta_dnode, ctx);
-    zfs_scrub_bp(spa, &zm->main_ds.ds_phys.bp, 0U, ctx);
-    zfs_scrub_dnode(spa, &zm->main_ds.objset.meta_dnode, ctx);
 
-    /* Scrub every allocated dnode in MOS and main_ds. */
     mb_zfs_dnode_t *dn = zfs_alloc_dn();
     if (dn != nullptr) {
         uint64_t mos_max = (spa->mos.meta_dnode.maxblkid + 1ULL) * 32ULL;
@@ -3808,16 +3806,45 @@ mb_errno_t zfs_scrub_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL
             if (mb_is_ok(zfs_objset_get_dnode(spa, &spa->mos, obj, dn, ctx)) &&
                 dn->type != MB_ZFS_DMU_OT_NONE) {
                 zfs_scrub_dnode(spa, dn, ctx);
-            }
-        }
-        uint64_t max_obj = (zm->main_ds.objset.meta_dnode.maxblkid + 1ULL) * 32ULL;
-        if (max_obj > 1024ULL) {
-            max_obj = 1024ULL;
-        }
-        for (uint64_t obj = 1ULL; obj < max_obj; obj++) {
-            if (mb_is_ok(zfs_objset_get_dnode(spa, &zm->main_ds.objset, obj, dn, ctx)) &&
-                dn->type != MB_ZFS_DMU_OT_NONE) {
-                zfs_scrub_dnode(spa, dn, ctx);
+                if (dn->bonustype == MB_ZFS_DMU_OT_DSL_DATASET && dn->bonuslen >= 128U) {
+                    mb_zfs_dsl_dataset_t ds = {};
+                    if (mb_is_ok(mb_zfs_parse_dsl_dataset(
+                            (mb_span_t){ .ptr = dn->bonus, .len = dn->bonuslen }, &ds)) &&
+                        !ds.bp.is_hole) {
+                        zfs_scrub_bp(spa, &ds.bp, 0U, ctx);
+                        uint8_t *osraw = (uint8_t *)mb_kmalloc(MB_ZFS_OBJSET_SIZE, 64U);
+                        mb_zfs_objset_t *os = (mb_zfs_objset_t *)mb_kmalloc(
+                            sizeof(mb_zfs_objset_t), alignof(mb_zfs_objset_t));
+                        if (osraw != nullptr && os != nullptr) {
+                            memset(os, 0, sizeof(*os));
+                            if (mb_is_ok(zfs_zio_read(spa, &ds.bp, osraw, MB_ZFS_OBJSET_SIZE, ctx)) &&
+                                mb_is_ok(mb_zfs_parse_objset(
+                                    (mb_span_t){ .ptr = osraw, .len = MB_ZFS_OBJSET_SIZE }, os))) {
+                                zfs_scrub_dnode(spa, &os->meta_dnode, ctx);
+                                uint64_t max_o = (os->meta_dnode.maxblkid + 1ULL) * 32ULL;
+                                if (max_o > 1024ULL) {
+                                    max_o = 1024ULL;
+                                }
+                                mb_zfs_dnode_t *fdn = zfs_alloc_dn();
+                                if (fdn != nullptr) {
+                                    for (uint64_t o2 = 1ULL; o2 < max_o; o2++) {
+                                        if (mb_is_ok(zfs_objset_get_dnode(spa, os, o2, fdn, ctx)) &&
+                                            fdn->type != MB_ZFS_DMU_OT_NONE) {
+                                            zfs_scrub_dnode(spa, fdn, ctx);
+                                        }
+                                    }
+                                    zfs_free_dn(fdn);
+                                }
+                            }
+                        }
+                        if (os != nullptr) {
+                            mb_kfree(os, sizeof(mb_zfs_objset_t), alignof(mb_zfs_objset_t));
+                        }
+                        if (osraw != nullptr) {
+                            mb_kfree(osraw, MB_ZFS_OBJSET_SIZE, 64U);
+                        }
+                    }
+                }
             }
         }
         zfs_free_dn(dn);
@@ -3825,14 +3852,23 @@ mb_errno_t zfs_scrub_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL
     if (!spa->read_only) {
         (void)zfs_flush_all_leaves(spa, ctx);
     }
+    spa->scan_state = 2ULL;
+    spa->last_scrubbed_txg = spa->ub.txg;
+    spa->scan_examined =
+        (atomic_load_explicit(&g_zfs_scrub_blocks, memory_order_relaxed) - b0) * 4096ULL;
+    spa->scan_errors = atomic_load_explicit(&g_zfs_scrub_errors, memory_order_relaxed) - e0;
     return MB_OK;
+}
+
+mb_errno_t zfs_scrub_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
+    return zfs_scrub_spa(zm->spa, ctx);
 }
 
 /* ---------------- Explicit TRIM Pass (MB_BIO_DELETE) ---------------- */
 
-mb_errno_t zfs_trim_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL ctx)
+mb_errno_t zfs_trim_spa(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx) {
-    zfs_spa_t *spa = zm->spa;
     if (spa->read_only || !spa->rw_capable) {
         return MB_EROFS;
     }
@@ -3865,6 +3901,11 @@ mb_errno_t zfs_trim_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL 
     }
     mb_sleeplock_unlock(&spa->txg_lock);
     return MB_OK;
+}
+
+mb_errno_t zfs_trim_pool(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx) {
+    return zfs_trim_spa(zm->spa, ctx);
 }
 
 /* ---------------- Minimal In-Pool ZIL (Z2b) ---------------- */

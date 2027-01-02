@@ -19,6 +19,7 @@
 #include <mb/log.h>
 #include <mb/mem.h>
 #include <services/fs.h>
+#include <services/zfs_ctl.h>
 #include <stdatomic.h>
 
 constexpr size_t ZFS_MAX_TOPS = 8U;
@@ -64,11 +65,18 @@ enum zfs_node_kind : uint8_t {
 typedef struct {
     mb_geom_provider_t *MB_NULLABLE pp;
     uint64_t guid;
+    uint64_t vdev_zap_leaf;
+    uint64_t dtl_obj;
     uint64_t psize;
     enum mb_zfs_vdev_state state;
     uint64_t read_errors;
     uint64_t write_errors;
     uint64_t cksum_errors;
+    uint64_t read_ops;
+    uint64_t write_ops;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+    char path[64];
 } zfs_leaf_t;
 
 typedef struct {
@@ -107,7 +115,7 @@ typedef struct {
     mb_zfs_dnode_t dn;
 } zfs_mos_dirty_dn_t;
 
-constexpr size_t ZFS_MAX_MOS_DIRTY = 64U;
+constexpr size_t ZFS_MAX_MOS_DIRTY = 192U;
 
 typedef struct {
     enum mb_zfs_pool_state state;
@@ -137,6 +145,17 @@ typedef struct {
     uint64_t root_ds_dir_obj;
     uint64_t mos_dir_obj;
     uint64_t empty_bpobj;
+    uint64_t pool_props_obj;
+    uint64_t vdev_zap_root;
+    uint64_t load_guid;
+    uint64_t bootfs_obj;
+    uint64_t last_scrubbed_txg;
+    uint64_t scan_state;
+    uint64_t scan_examined;
+    uint64_t scan_errors;
+    bool autotrim;
+    char altroot[128];
+    char comment[128];
 
     enum mb_zfs_txg_state txg_state;
     uint64_t synced_txg;
@@ -279,9 +298,39 @@ extern atomic_uint_least64_t g_zfs_trim_bytes;
 extern atomic_uint_least64_t g_zfs_zbc_entries;
 extern atomic_uint_least64_t g_zfs_zbc_evictions;
 
-/* Shared helpers in zfs.c used by zfs_txg.c */
+typedef struct {
+    int64_t delta_ref;
+    int64_t delta_comp;
+    int64_t delta_uncomp;
+    int64_t delta_unique;
+    int64_t delta_dir_used;
+    int64_t delta_dir_comp;
+    int64_t delta_dir_uncomp;
+} zfs_acct_delta_t;
+
+/* Shared helpers in zfs.c used by zfs_txg.c & zfs_ctl.c */
 mb_zfs_dnode_t *MB_NULLABLE zfs_alloc_dn(void);
 void zfs_free_dn(mb_zfs_dnode_t *MB_NULLABLE dn);
+void zfs_spa_release(zfs_spa_t *MB_NONNULL spa);
+[[nodiscard]] mb_errno_t zfs_probe_provider(mb_geom_provider_t *MB_NONNULL pp,
+                                            mb_zfs_label_info_t *MB_NONNULL out_info,
+                                            mb_zfs_uberblock_t *MB_NONNULL out_ub,
+                                            mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+void zfs_spa_add_leaf(zfs_spa_t *MB_NONNULL spa, mb_geom_provider_t *MB_NONNULL pp,
+                      const mb_zfs_label_info_t *MB_NONNULL info,
+                      const mb_zfs_uberblock_t *MB_NONNULL ub);
+[[nodiscard]] mb_errno_t zfs_spa_init_mos(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_resolve_dataset_obj(zfs_spa_t *MB_NONNULL spa,
+                                                 const char *MB_NONNULL ds_subpath,
+                                                 uint64_t *MB_NONNULL out_obj,
+                                                 mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+bool zfs_has_active_mount_for_spa(const zfs_spa_t *MB_NONNULL spa);
+bool zfs_has_active_mount_for_ds(const zfs_spa_t *MB_NONNULL spa, uint64_t ds_objnum);
+void zfs_sync_active_mounts_for_spa(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+uint64_t zfs_active_vnode_count(void);
+uint64_t zfs_active_pagecache_bytes(void);
 [[nodiscard]] mb_errno_t zfs_read_phys_aligned(mb_geom_provider_t *MB_NONNULL pp, uint64_t byte_off,
                                                void *MB_NONNULL dst, size_t len,
                                                mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
@@ -332,6 +381,69 @@ bool zfs_zbc_lookup(uint64_t pool_guid, uint32_t vdev, uint64_t off, size_t len,
 void zfs_zbc_insert(uint64_t pool_guid, uint32_t vdev, uint64_t off, const void *MB_NONNULL src,
                     size_t len);
 void zfs_zbc_invalidate_pool(uint64_t pool_guid);
+uint64_t zfs_zbc_bytes_used(void);
+
+/* Shared TXG/CoW/MOS primitives exported to zfs_ctl.c */
+[[nodiscard]] mb_errno_t zfs_alloc_extent(zfs_spa_t *MB_NONNULL spa, uint64_t len,
+                                          uint32_t *MB_NONNULL out_vdev,
+                                          uint64_t *MB_NONNULL out_off,
+                                          uint32_t *MB_NONNULL out_asize);
+[[nodiscard]] mb_errno_t zfs_write_top_vdev(zfs_spa_t *MB_NONNULL spa, uint32_t vdev_id,
+                                            uint64_t dva_off, const void *MB_NONNULL src,
+                                            size_t len, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_flush_all_leaves(zfs_spa_t *MB_NONNULL spa,
+                                              mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_zio_write_cow(zfs_spa_t *MB_NONNULL spa,
+                                           const void *MB_NONNULL logical_buf, uint32_t lsize,
+                                           uint8_t obj_type, uint8_t level, uint8_t comp_alg,
+                                           uint8_t cksum_alg, uint64_t txg, uint64_t fill,
+                                           bool use_prealloc, uint32_t pre_vdev, uint64_t pre_off,
+                                           uint32_t pre_asize, mb_zfs_blkptr_t *MB_NONNULL out_bp,
+                                           mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_dnode_set_bp(zfs_spa_t *MB_NONNULL spa, mb_zfs_dnode_t *MB_NONNULL dn,
+                                          uint64_t blkid, const mb_zfs_blkptr_t *MB_NONNULL new_bp,
+                                          uint64_t txg, uint64_t prev_snap_txg,
+                                          zfs_acct_delta_t *MB_NULLABLE acct,
+                                          mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_objset_write_dnode(zfs_spa_t *MB_NONNULL spa,
+                                                mb_zfs_objset_t *MB_NONNULL os, uint64_t objnum,
+                                                const mb_zfs_dnode_t *MB_NONNULL dn, uint64_t txg,
+                                                uint64_t prev_snap_txg,
+                                                zfs_acct_delta_t *MB_NULLABLE acct,
+                                                mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_alloc_mos_obj(zfs_spa_t *MB_NONNULL spa, uint64_t *MB_NONNULL out_obj,
+                                           mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+void zfs_queue_mos_dirty(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
+                         const mb_zfs_dnode_t *MB_NONNULL dn);
+void zfs_record_free_bp(zfs_spa_t *MB_NONNULL spa, const mb_zfs_blkptr_t *MB_NONNULL bp,
+                        uint64_t txg);
+[[nodiscard]] mb_errno_t zfs_adjust_dsl_dir_acct(zfs_spa_t *MB_NONNULL spa, uint64_t dir_obj,
+                                                 int64_t d_used, int64_t d_comp, int64_t d_uncomp,
+                                                 uint32_t brk_idx, uint64_t txg,
+                                                 mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_spa_commit_mos_and_ub(zfs_spa_t *MB_NONNULL spa, uint64_t txg,
+                                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_ensure_empty_bpobj(zfs_spa_t *MB_NONNULL spa,
+                                                uint64_t *MB_NONNULL out_obj,
+                                                mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_create_deadlist_obj(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
+                                                 uint64_t bpobj_val, bool add_txg1, uint64_t txg,
+                                                 mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_create_empty_mzap_obj(zfs_spa_t *MB_NONNULL spa, uint64_t objnum,
+                                                   uint8_t dmu_ot, uint8_t bonustype,
+                                                   uint16_t bonuslen, uint64_t txg,
+                                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_scrub_spa(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+[[nodiscard]] mb_errno_t zfs_trim_spa(zfs_spa_t *MB_NONNULL spa, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
+
+/* Pool registry helpers (zfs_ctl.c) */
+zfs_spa_t *MB_NULLABLE zfs_pool_registry_find_by_name(const char *MB_NONNULL name);
+zfs_spa_t *MB_NULLABLE zfs_pool_registry_find_by_guid(uint64_t pool_guid);
+void zfs_pool_registry_register(zfs_spa_t *MB_NONNULL spa);
+bool zfs_pool_registry_has_any(void);
 
 /* TXG, Metaslab, CoW Writer, Snapshot/Clone, Scrub, TRIM & ZIL (zfs_txg.c) */
 void zfs_spa_free_rw(zfs_spa_t *MB_NONNULL spa);
@@ -376,5 +488,10 @@ void zfs_txg_leave(zfs_spa_t *MB_NONNULL spa);
 [[nodiscard]] mb_errno_t zfs_zil_replay(zfs_mount_t *MB_NONNULL zm, mb_sleepable_t *MB_NONNULL ctx)
     MB_REQUIRES(ctx);
 void zfs_zil_destroy(zfs_mount_t *MB_NONNULL zm);
+void zfs_sync_active_mounts_for_ds(zfs_spa_t *MB_NONNULL spa, uint64_t ds_obj,
+                                   mb_sleepable_t *MB_NONNULL ctx) MB_REQUIRES(ctx);
+void zfs_reload_active_mounts_for_ds(zfs_spa_t *MB_NONNULL spa, uint64_t ds_obj,
+                                     bool invalidate_vnodes, mb_sleepable_t *MB_NONNULL ctx)
+    MB_REQUIRES(ctx);
 
 #endif /* MB_SERVICES_FS_ZFS_PRIV_H */

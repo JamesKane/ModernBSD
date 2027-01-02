@@ -105,6 +105,7 @@ int cmd_m10test(int argc, char **argv);
 int cmd_devtest(int argc, char **argv);
 int cmd_zfstest(int argc, char **argv);
 int cmd_zfswritetest(int argc, char **argv);
+int cmd_zfsctltest(int argc, char **argv);
 int cmd_bench(int argc, char **argv);
 int cmd_metalimg(int argc, char **argv);
 

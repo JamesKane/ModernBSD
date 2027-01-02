@@ -5914,6 +5914,183 @@ static bool run_m62_zfs_mirror_txg_orphan_model(bool bug) {
     return chk_run(&cfg, &rep);
 }
 
+/* =========================================================================
+ * Model 63: Track Z3 /dev/zfs ioctl in-flight vs kldunload zfs lease drain
+ *           (mb_lease_enter / mb_lease_end guarantees zero UAF and ledger==0)
+ * ========================================================================= */
+
+static bool g_m63_bug = false;
+
+typedef struct {
+    uint32_t w_dev_open;
+    uint32_t w_ioctl_active;
+    uint32_t w_mod_freed;
+    uint32_t w_ledger_rem;
+    uint32_t w_uaf;
+} m63_zfs_unload_t;
+
+static void m63_init(chk_engine_t *eng, void *raw) {
+    m63_zfs_unload_t *c = (m63_zfs_unload_t *)raw;
+    c->w_dev_open = chk_word_alloc(eng, 1ULL);
+    c->w_ioctl_active = chk_word_alloc(eng, 0ULL);
+    c->w_mod_freed = chk_word_alloc(eng, 0ULL);
+    c->w_ledger_rem = chk_word_alloc(eng, 1ULL); /* 1 resource: /dev/zfs cdev */
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m63_ioctl_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m63_zfs_unload_t *c = (m63_zfs_unload_t *)raw;
+    if (g_m63_bug) {
+        /* Planted bug: skips mb_lease_enter gate and executes ioctl while kldunload frees text! */
+        chk_yield(eng);
+        if (chk_word_load(eng, c->w_mod_freed, CHK_MO_SEQ_CST) != 0ULL) {
+            chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+        }
+        return;
+    }
+    if (chk_word_load(eng, c->w_dev_open, CHK_MO_SEQ_CST) == 1ULL) {
+        chk_word_fetch_add(eng, c->w_ioctl_active, 1ULL, CHK_MO_SEQ_CST);
+        if (chk_word_load(eng, c->w_dev_open, CHK_MO_SEQ_CST) == 1ULL) {
+            chk_yield(eng);
+            if (chk_word_load(eng, c->w_mod_freed, CHK_MO_SEQ_CST) != 0ULL) {
+                chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+            }
+        }
+        chk_word_fetch_add(eng, c->w_ioctl_active, UINT64_MAX, CHK_MO_SEQ_CST);
+        chk_unblock_all(eng);
+    }
+}
+
+static void m63_kldunload_actor(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m63_zfs_unload_t *c = (m63_zfs_unload_t *)raw;
+    /* Close gate on /dev/zfs lease, drain active ioctls, detach cdev, free module text. */
+    chk_word_store(eng, c->w_dev_open, 0ULL, CHK_MO_SEQ_CST);
+    while (chk_word_load(eng, c->w_ioctl_active, CHK_MO_SEQ_CST) != 0ULL) {
+        chk_block(eng);
+    }
+    chk_word_store(eng, c->w_ledger_rem, 0ULL, CHK_MO_SEQ_CST);
+    chk_word_store(eng, c->w_mod_freed, 1ULL, CHK_MO_SEQ_CST);
+}
+
+static void m63_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    m63_zfs_unload_t *c = (m63_zfs_unload_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "/dev/zfs ioctl executed after zfs.ko text/state freed");
+    if (terminal) {
+        CHK_ASSERT(eng, chk_word_peek(eng, c->w_ledger_rem) == 0ULL,
+                   "zfs.ko unload leaked lease ledger resources");
+    }
+}
+
+static bool run_m63_zfs_kldunload_ioctl_model(bool bug) {
+    g_m63_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "dev-zfs-ioctl", .fn = m63_ioctl_actor, .cpu = 0U, .is_irq = false },
+        { .name = "kldunload-zfs", .fn = m63_kldunload_actor, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "z3-dev-zfs-ioctl-vs-kldunload",
+        .state_size = sizeof(m63_zfs_unload_t),
+        .init_fn = m63_init,
+        .invariant_fn = m63_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
+/* =========================================================================
+ * Model 64: Track Z3 zpool export / zfs destroy vs active VFS mount race
+ *           (g_zfs_pools_lock + mount_count enforces EBUSY exclusion, 0 UAF)
+ * ========================================================================= */
+
+static bool g_m64_bug = false;
+
+typedef struct {
+    uint32_t w_lock;
+    uint32_t w_pool_alive;
+    uint32_t w_mount_count;
+    uint32_t w_uaf;
+} m64_zfs_export_t;
+
+static void m64_init(chk_engine_t *eng, void *raw) {
+    m64_zfs_export_t *c = (m64_zfs_export_t *)raw;
+    c->w_lock = chk_word_alloc(eng, 0ULL);
+    c->w_pool_alive = chk_word_alloc(eng, 1ULL);
+    c->w_mount_count = chk_word_alloc(eng, 0ULL);
+    c->w_uaf = chk_word_alloc(eng, 0ULL);
+}
+
+static void m64_vfs_mounter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m64_zfs_export_t *c = (m64_zfs_export_t *)raw;
+    m21_lock(eng, c->w_lock);
+    if (chk_word_load(eng, c->w_pool_alive, CHK_MO_SEQ_CST) == 0ULL) {
+        m21_unlock(eng, c->w_lock);
+        return;
+    }
+    chk_word_fetch_add(eng, c->w_mount_count, 1ULL, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+
+    /* Active VFS read/write on mounted dataset. */
+    chk_yield(eng);
+    if (chk_word_load(eng, c->w_pool_alive, CHK_MO_SEQ_CST) == 0ULL) {
+        chk_word_store(eng, c->w_uaf, 1ULL, CHK_MO_SEQ_CST);
+    }
+
+    m21_lock(eng, c->w_lock);
+    chk_word_fetch_add(eng, c->w_mount_count, UINT64_MAX, CHK_MO_SEQ_CST);
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m64_pool_exporter(chk_engine_t *eng, uint32_t aid, void *raw) {
+    (void)aid;
+    m64_zfs_export_t *c = (m64_zfs_export_t *)raw;
+    m21_lock(eng, c->w_lock);
+    uint64_t mcnt = chk_word_load(eng, c->w_mount_count, CHK_MO_SEQ_CST);
+    if (g_m64_bug || mcnt == 0ULL) {
+        /* Export succeeds (returns EBUSY when !bug && mcnt > 0). */
+        chk_word_store(eng, c->w_pool_alive, 0ULL, CHK_MO_SEQ_CST);
+    }
+    m21_unlock(eng, c->w_lock);
+}
+
+static void m64_inv(chk_engine_t *eng, void *raw, bool terminal) {
+    (void)terminal;
+    m64_zfs_export_t *c = (m64_zfs_export_t *)raw;
+    CHK_ASSERT(eng, chk_word_peek(eng, c->w_uaf) == 0ULL,
+               "zpool export freed SPA while VFS dataset mount was still active");
+}
+
+static bool run_m64_zfs_export_mount_model(bool bug) {
+    g_m64_bug = bug;
+    chk_actor_spec_t actors[2] = {
+        { .name = "vfs-zfs-mount", .fn = m64_vfs_mounter, .cpu = 0U, .is_irq = false },
+        { .name = "zpool-export", .fn = m64_pool_exporter, .cpu = 1U, .is_irq = false },
+    };
+    chk_config_t cfg = {
+        .name = "z3-zpool-export-vs-vfs-mount",
+        .state_size = sizeof(m64_zfs_export_t),
+        .init_fn = m64_init,
+        .invariant_fn = m64_inv,
+        .actors = actors,
+        .actor_count = 2U,
+        .max_preemptions = 3U,
+        .max_steps = 64U,
+        .max_runs = 1500U,
+        .weak_memory = true,
+    };
+    chk_report_t rep = {};
+    return chk_run(&cfg, &rep);
+}
+
 int main(void) {
     /* 1. Real core/mem/shootdown.c: clean passes, all 3 planted bugs caught */
     must(run_shootdown_model(false, false, false), "clean shootdown must pass");
@@ -6167,6 +6344,14 @@ int main(void) {
     must(run_m62_zfs_mirror_txg_orphan_model(false), "clean ZFS-Lite mirror TXG write vs orphan must pass");
     must(!run_m62_zfs_mirror_txg_orphan_model(true), "planted bug: writing orphaned leg without gate must be caught");
 
-    printf("test_models: 62 kernel models passed, 66/66 planted bugs caught by check/\n");
+    /* 63. Track Z3 /dev/zfs ioctl in-flight vs kldunload zfs lease drain */
+    must(run_m63_zfs_kldunload_ioctl_model(false), "clean /dev/zfs ioctl vs kldunload lease drain must pass");
+    must(!run_m63_zfs_kldunload_ioctl_model(true), "planted bug: /dev/zfs ioctl bypassing lease gate must be caught");
+
+    /* 64. Track Z3 zpool export / dataset destroy vs active VFS mount exclusion */
+    must(run_m64_zfs_export_mount_model(false), "clean zpool export vs active VFS mount EBUSY exclusion must pass");
+    must(!run_m64_zfs_export_mount_model(true), "planted bug: zpool export ignoring mount_count must be caught");
+
+    printf("test_models: 64 kernel models passed, 68/68 planted bugs caught by check/\n");
     return 0;
 }

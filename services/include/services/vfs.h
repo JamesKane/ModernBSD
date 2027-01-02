@@ -230,6 +230,7 @@ struct mb_vnode {
 struct mb_mount {
     char fstype[16];
     char mountpoint[128];
+    char mntfromname[128];
     uint64_t fsid;
     bool read_only;
     mb_vnode_t *MB_NULLABLE root;

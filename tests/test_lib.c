@@ -3777,6 +3777,166 @@ static void test_z2_zfs_write(void) {
           "Z2 ZIL detects 1-bit corruption");
 }
 
+static void test_z3_zfs_control(void) {
+    /* 1. NV_ENCODE_NATIVE (LP64 LE) round-trip: scalars, arrays, streaming nested sublists. */
+    uint8_t nbuf[2048];
+    mb_nvl_enc_t ne = {};
+    mb_nvl_enc_init_native(&ne, (mb_mut_span_t){ nbuf, sizeof(nbuf) }, true, MB_NVL_UNIQUE_NAME);
+    mb_nvl_enc_add_bool(&ne, "flag_present");
+    mb_nvl_enc_add_bool_val(&ne, "is_active", true);
+    mb_nvl_enc_add_i32(&ne, "err_code", -16);
+    mb_nvl_enc_add_u32(&ne, "count", 7U);
+    mb_nvl_enc_add_i64(&ne, "delta", -123456789LL);
+    mb_nvl_enc_add_u64(&ne, "txg", 42ULL);
+    static const uint64_t k_stats[3] = { 100ULL, 200ULL, 300ULL };
+    mb_nvl_enc_add_u64_array(&ne, "vdev_stats", k_stats, 3U);
+    mb_nvl_enc_add_string(&ne, "name", "zroot");
+    static const uint8_t k_raw[4] = { 0xdeU, 0xadU, 0xbeU, 0xefU };
+    mb_nvl_enc_add_bytes(&ne, "blob", (mb_span_t){ k_raw, sizeof(k_raw) });
+    mb_nvl_enc_native_begin_sub(&ne, "vdev_tree");
+    mb_nvl_enc_add_string(&ne, "type", "root");
+    mb_nvl_enc_native_begin_array(&ne, "children", 2U);
+    mb_nvl_enc_add_string(&ne, "type", "disk");
+    mb_nvl_enc_add_u64(&ne, "id", 0ULL);
+    mb_nvl_enc_native_end_sub(&ne);
+    mb_nvl_enc_add_string(&ne, "type", "disk");
+    mb_nvl_enc_add_u64(&ne, "id", 1ULL);
+    mb_nvl_enc_native_end_sub(&ne);
+    mb_nvl_enc_native_end_sub(&ne);
+    size_t nlen = 0U;
+    check(mb_is_ok(mb_nvl_enc_finish(&ne, &nlen)) && nlen > 64U,
+          "Z3 NV_ENCODE_NATIVE streaming encode");
+    check(nbuf[0] == MB_NVL_ENCODE_NATIVE && nbuf[1] == 1U, "Z3 NV_ENCODE_NATIVE LE header");
+
+    mb_nvl_view_t nv = {};
+    check(mb_is_ok(mb_nvl_open((mb_span_t){ nbuf, nlen }, &nv)) &&
+              nv.encoding == MB_NVL_ENCODE_NATIVE,
+          "Z3 NV_ENCODE_NATIVE open & recursive validate");
+    bool bval = false;
+    int32_t i32v = 0;
+    uint32_t u32v = 0U;
+    int64_t i64v = 0;
+    uint64_t u64v = 0ULL;
+    char sbuf[32] = {};
+    mb_span_t bspan = {};
+    check(mb_is_ok(mb_nvl_get_bool_val(&nv, "is_active", &bval)) && bval &&
+              mb_is_ok(mb_nvl_get_i32(&nv, "err_code", &i32v)) && i32v == -16 &&
+              mb_is_ok(mb_nvl_get_u32(&nv, "count", &u32v)) && u32v == 7U &&
+              mb_is_ok(mb_nvl_get_i64(&nv, "delta", &i64v)) && i64v == -123456789LL &&
+              mb_is_ok(mb_nvl_get_u64(&nv, "txg", &u64v)) && u64v == 42ULL &&
+              mb_is_ok(mb_nvl_copy_string(&nv, "name", sbuf, sizeof(sbuf))) &&
+              strcmp(sbuf, "zroot") == 0 &&
+              mb_is_ok(mb_nvl_get_bytes(&nv, "blob", &bspan)) && bspan.len == 4U &&
+              memcmp(bspan.ptr, k_raw, 4U) == 0,
+          "Z3 NV_ENCODE_NATIVE scalar/string/bytes round-trip");
+
+    mb_nvpair_view_t arr_pair = {};
+    uint64_t elem1 = 0ULL;
+    check(mb_is_ok(mb_nvl_find(&nv, "vdev_stats", &arr_pair)) && arr_pair.nelem == 3U &&
+              mb_is_ok(mb_nvl_u64_array_elem(&arr_pair, 1U, &elem1)) && elem1 == 200ULL,
+          "Z3 NV_ENCODE_NATIVE u64_array round-trip");
+
+    mb_nvl_view_t vt = {};
+    mb_nvpair_view_t ch = {};
+    mb_nvl_view_t ch1 = {};
+    uint64_t ch1_id = 0ULL;
+    check(mb_is_ok(mb_nvl_get_nvlist(&nv, "vdev_tree", &vt)) &&
+              mb_is_ok(mb_nvl_find(&vt, "children", &ch)) && ch.nelem == 2U &&
+              mb_is_ok(mb_nvl_array_elem(&ch, 1U, &ch1)) &&
+              mb_is_ok(mb_nvl_get_u64(&ch1, "id", &ch1_id)) && ch1_id == 1ULL,
+          "Z3 NV_ENCODE_NATIVE nested nvlist & nvlist_array round-trip");
+
+    /* Truncated native nvlist must be rejected. */
+    mb_nvl_view_t bad_nv = {};
+    check(mb_is_err(mb_nvl_open((mb_span_t){ nbuf, nlen - 8U }, &bad_nv)),
+          "Z3 NV_ENCODE_NATIVE rejects truncated buffer");
+
+    /* 2. L2 zpool create vdev label (single + mirror) & MOS config XDR round-trip. */
+    uint8_t *lphys = (uint8_t *)calloc(1U, MB_ZFS_VDEV_PHYS_SIZE);
+    check(lphys != nullptr, "alloc 112 KiB vdev label phys");
+    mb_zfs_label_create_t lc = {
+        .pool_guid = 0x1111222233334444ULL,
+        .pool_state = MB_ZFS_POOL_STATE_ACTIVE,
+        .txg = 1ULL,
+        .vdev_children = 1ULL,
+        .top_id = 0ULL,
+        .top_guid = 0x5555666677778888ULL,
+        .leaf_guid = 0x9999aaaabbbbccccULL,
+        .ashift = 12ULL,
+        .asize = 120ULL * 1024ULL * 1024ULL,
+        .metaslab_array = 33ULL,
+        .metaslab_shift = 21ULL,
+        .vdev_zap_top = 34ULL,
+        .vdev_zap_leaf = 35ULL,
+        .dtl_obj = 36ULL,
+        .top_kind = 2U,
+        .n_mirror_leaves = 2U,
+        .mirror_leaf_guids = { 0x9999aaaabbbbccccULL, 0xdddd000011112222ULL },
+        .mirror_leaf_zaps = { 35ULL, 37ULL },
+        .phys_offset = MB_ZFS_VDEV_PHYS_OFF,
+    };
+    snprintf(lc.pool_name, sizeof(lc.pool_name), "zroot");
+    snprintf(lc.leaf_path, sizeof(lc.leaf_path), "/dev/vtbd1");
+    snprintf(lc.mirror_leaf_paths[0], sizeof(lc.mirror_leaf_paths[0]), "/dev/vtbd1");
+    snprintf(lc.mirror_leaf_paths[1], sizeof(lc.mirror_leaf_paths[1]), "/dev/vtbd2");
+    check(mb_is_ok(mb_zfs_encode_vdev_label_phys(
+              &lc, (mb_mut_span_t){ lphys, MB_ZFS_VDEV_PHYS_SIZE })) &&
+              mb_zfs_verify_eck_label((mb_span_t){ lphys, MB_ZFS_VDEV_PHYS_SIZE },
+                                      MB_ZFS_VDEV_PHYS_OFF),
+          "Z3 encode mirror vdev label + ECK SHA-256");
+    mb_zfs_label_info_t linfo = {};
+    check(mb_is_ok(mb_zfs_parse_label_nvlist((mb_span_t){ lphys, MB_ZFS_VDEV_PHYS_SIZE }, &linfo)) &&
+              strcmp(linfo.pool_name, "zroot") == 0 && linfo.top_kind == 2U &&
+              linfo.n_children == 2U && linfo.child_guids[0] == 0x9999aaaabbbbccccULL &&
+              linfo.child_guids[1] == 0xdddd000011112222ULL,
+          "Z3 parse encoded mirror vdev label round-trip");
+
+    static uint8_t mos_xdr[16384];
+    size_t mos_len = 0U;
+    check(mb_is_ok(mb_zfs_encode_mos_config_xdr(
+              &lc, 1U, 32ULL, (mb_mut_span_t){ mos_xdr, sizeof(mos_xdr) }, &mos_len)) &&
+              mos_len > 64U,
+          "Z3 encode MOS config XDR");
+    mb_nvl_view_t mos_v = {};
+    uint64_t mos_ver = 0ULL;
+    check(mb_is_ok(mb_nvl_open((mb_span_t){ mos_xdr, mos_len }, &mos_v)) &&
+              mb_is_ok(mb_nvl_get_u64(&mos_v, "version", &mos_ver)) &&
+              mos_ver == MB_ZFS_SPA_VERSION_5000,
+          "Z3 parse MOS config XDR round-trip");
+    free(lphys);
+
+    /* 3. FatZAP byte-string & u64-array insert/lookup + bpobj_hdr encoder. */
+    static uint8_t fz_leaf[16384];
+    mb_zfs_fzap_init_leaf((mb_mut_span_t){ fz_leaf, sizeof(fz_leaf) }, 0ULL, 0U);
+    uint64_t h_str = mb_zfs_zap_hash(0x12345678ULL, "mountpoint");
+    uint64_t h_u64 = mb_zfs_zap_hash(0x12345678ULL, "hist_arr");
+    static const uint8_t mp_val[] = "/mnt/zroot";
+    static const uint64_t ha_val[2] = { 0xaaaa1111ULL, 0xbbbb2222ULL };
+    check(mb_is_ok(mb_zfs_fzap_leaf_insert_bytes((mb_mut_span_t){ fz_leaf, sizeof(fz_leaf) }, h_str,
+                                                 "mountpoint", mp_val, sizeof(mp_val))) &&
+              mb_is_ok(mb_zfs_fzap_leaf_insert_u64_array(
+                  (mb_mut_span_t){ fz_leaf, sizeof(fz_leaf) }, h_u64, "hist_arr", ha_val, 2U)),
+          "Z3 FatZAP insert bytes & u64_array");
+    char got_mp[32] = {};
+    size_t got_cnt = 0U;
+    uint64_t got_ha[2] = {};
+    check(mb_is_ok(mb_zfs_fzap_leaf_lookup((mb_span_t){ fz_leaf, sizeof(fz_leaf) }, h_str,
+                                           "mountpoint", 1U, sizeof(got_mp), got_mp, &got_cnt)) &&
+              got_cnt == sizeof(mp_val) && strcmp(got_mp, "/mnt/zroot") == 0 &&
+              mb_is_ok(mb_zfs_fzap_leaf_lookup((mb_span_t){ fz_leaf, sizeof(fz_leaf) }, h_u64,
+                                               "hist_arr", 8U, 2U, got_ha, &got_cnt)) &&
+              got_cnt == 2U && got_ha[0] == ha_val[0] && got_ha[1] == ha_val[1],
+          "Z3 FatZAP lookup bytes & u64_array round-trip");
+
+    uint8_t bpo[48] = {};
+    mb_zfs_encode_bpobj_hdr(3ULL, 12288ULL, 4096ULL, 12288ULL,
+                            (mb_mut_span_t){ bpo, sizeof(bpo) });
+    uint64_t bpo_n = 0ULL, bpo_b = 0ULL;
+    memcpy(&bpo_n, bpo + 0U, 8U);
+    memcpy(&bpo_b, bpo + 8U, 8U);
+    check(bpo_n == 3ULL && bpo_b == 12288ULL, "Z3 bpobj_hdr encode");
+}
+
 int main(void) {
     test_maps();
     test_archive();
@@ -3809,6 +3969,7 @@ int main(void) {
     test_g7_nvidia_nova();
     test_z1_zfs_read();
     test_z2_zfs_write();
-    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova, z1_zfs_read, z2_zfs_write passed\n");
+    test_z3_zfs_control();
+    printf("test_lib: maps, archive, elf, signals, lease, epoch, geom, ufs, msdos, netparse, tcp, aml, sched, power, accel, input, sound, kld, panthor, radeon, i915, jail, security, pf_viface, dma_safety_riscv, m10_boards_qcom, m11_dev_machine, g6_adreno_mdss, g7_nvidia_nova, z1_zfs_read, z2_zfs_write, z3_zfs_control passed\n");
     return 0;
 }

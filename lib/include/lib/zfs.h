@@ -54,6 +54,7 @@ constexpr uint64_t MB_ZFS_DMU_OST_ZFS = 2ULL;
 /* Dnode object & bonus types. */
 constexpr uint8_t MB_ZFS_DMU_OT_NONE = 0x00U;
 constexpr uint8_t MB_ZFS_DMU_OT_OBJECT_DIRECTORY = 0x01U;
+constexpr uint8_t MB_ZFS_DMU_OT_OBJECT_ARRAY = 0x02U;
 constexpr uint8_t MB_ZFS_DMU_OT_PACKED_NVLIST = 0x03U;
 constexpr uint8_t MB_ZFS_DMU_OT_PACKED_NVLIST_SIZE = 0x04U;
 constexpr uint8_t MB_ZFS_DMU_OT_BPOBJ = 0x05U;
@@ -72,7 +73,6 @@ constexpr uint8_t MB_ZFS_DMU_OT_PLAIN_FILE_CONTENTS = 0x13U;
 constexpr uint8_t MB_ZFS_DMU_OT_DIRECTORY_CONTENTS = 0x14U;
 constexpr uint8_t MB_ZFS_DMU_OT_MASTER_NODE = 0x15U;
 constexpr uint8_t MB_ZFS_DMU_OT_ZAP_OTHER = 0x1cU;
-constexpr uint8_t MB_ZFS_DMU_OT_OBJECT_ARRAY = 0x1fU;
 constexpr uint8_t MB_ZFS_DMU_OT_SA = 0x2cU;
 constexpr uint8_t MB_ZFS_DMU_OT_SA_MASTER_NODE = 0x2dU;
 constexpr uint8_t MB_ZFS_DMU_OT_SA_ATTR_REGISTRATION = 0x2eU;
@@ -376,6 +376,9 @@ typedef struct {
     uint64_t top_id;
     uint64_t ashift;
     uint64_t asize;
+    uint64_t dtl_obj;
+    uint64_t vdev_zap_top;
+    uint64_t vdev_zap_leaf;
     uint32_t top_kind; /* 0=unknown, 1=disk, 2=mirror, 3=unsupported */
     uint32_t n_children;
     uint64_t child_guids[MB_ZFS_MAX_VDEV_CHILDREN];
@@ -586,6 +589,49 @@ void mb_zfs_fzap_init_leaf(mb_mut_span_t leaf, uint64_t prefix, uint16_t prefix_
                                                            const char *MB_NONNULL name,
                                                            const uint16_t *MB_NONNULL vals,
                                                            size_t count);
+[[nodiscard]] mb_errno_t mb_zfs_fzap_leaf_insert_bytes(mb_mut_span_t leaf, uint64_t hash,
+                                                       const char *MB_NONNULL name,
+                                                       const uint8_t *MB_NONNULL vals,
+                                                       size_t count);
+[[nodiscard]] mb_errno_t mb_zfs_fzap_leaf_insert_u64_array(mb_mut_span_t leaf, uint64_t hash,
+                                                           const char *MB_NONNULL name,
+                                                           const uint64_t *MB_NONNULL vals,
+                                                           size_t count);
+void mb_zfs_encode_bpobj_hdr(uint64_t num_blkptrs, uint64_t bytes, uint64_t comp, uint64_t uncomp,
+                             mb_mut_span_t out_bonus);
+
+/* Track Z3 Vdev label XDR config & label checksum encoder for zpool create / export. */
+typedef struct {
+    char pool_name[64];
+    uint64_t pool_guid;
+    uint64_t pool_state; /* MB_ZFS_POOL_STATE_ACTIVE / EXPORTED */
+    uint64_t txg;
+    uint64_t vdev_children;
+    uint64_t top_id;
+    uint64_t top_guid;
+    uint64_t leaf_guid;
+    uint64_t ashift;
+    uint64_t asize;
+    uint64_t metaslab_array;
+    uint64_t metaslab_shift;
+    uint64_t vdev_zap_top;
+    uint64_t vdev_zap_leaf;
+    uint64_t dtl_obj;
+    uint32_t top_kind; /* 1=disk, 2=mirror */
+    uint32_t n_mirror_leaves;
+    uint64_t mirror_leaf_guids[4];
+    uint64_t mirror_leaf_zaps[4];
+    char mirror_leaf_paths[4][64];
+    char leaf_path[64];
+    uint64_t phys_offset; /* byte offset of label vdev_phys on disk */
+} mb_zfs_label_create_t;
+
+[[nodiscard]] mb_errno_t mb_zfs_encode_vdev_label_phys(const mb_zfs_label_create_t *MB_NONNULL cfg,
+                                                       mb_mut_span_t out_phys112k);
+[[nodiscard]] mb_errno_t mb_zfs_encode_mos_config_xdr(const mb_zfs_label_create_t *MB_NONNULL tops,
+                                                      uint32_t n_tops, uint64_t vdev_zap_root,
+                                                      mb_mut_span_t out_xdr,
+                                                      size_t *MB_NONNULL out_len);
 [[nodiscard]] mb_errno_t mb_zfs_fzap_leaf_remove(mb_mut_span_t leaf, uint64_t hash,
                                                  const char *MB_NONNULL name);
 [[nodiscard]] mb_errno_t mb_zfs_fzap_leaf_split(mb_mut_span_t src_leaf, mb_mut_span_t dst_leaf);

@@ -15,6 +15,7 @@
 #include <arch/platform.h>
 #include <arch/trap.h>
 #include <contract/syscall.h>
+#include <contract/zfs.h>
 #include <core/debug.h>
 #include <core/dma.h>
 #include <core/exec.h>
@@ -36,6 +37,7 @@
 #include <services/accel.h>
 #include <services/event.h>
 #include <services/fs.h>
+#include <services/zfs_ctl.h>
 #include <services/geom.h>
 #include <services/input.h>
 #include <services/jail.h>
@@ -823,12 +825,26 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     mb_netstack_start_timer(mb_netstack_default());
     mb_syscall_set_graph(&g_machine_graph);
     mb_syscall_init(info);
+    mb_zfs_contract_init();
 
     mb_sleepable_t can_sleep = {};
     mb_sleepable_acquire(&can_sleep);
 
+    /* Link any native C23 .ko modules preloaded by stock loader.efi (/boot/loader.conf)
+     * BEFORE mounting root so preloaded zfs.ko is live for root-on-ZFS boot! */
+    mb_kld_attach_preloaded(info, &can_sleep);
+
     mb_mount_t *root_mnt = nullptr;
-    if (root_from != nullptr && strncmp(root_from, "ufs:", 4U) == 0) {
+    if (root_from != nullptr && strncmp(root_from, "zfs:", 4U) == 0) {
+        const char *ds_spec = root_from + 4;
+        mb_zfs_ensure_dev_registered();
+        mb_errno_t zerr = mb_zfs_mount(ds_spec, nullptr, "/", false, &root_mnt);
+        if (mb_is_err(zerr) || root_mnt == nullptr) {
+            mb_logf("  rootfs: ZFS root mount '%s' failed (%s)\n", ds_spec, mb_errno_name(zerr));
+            mb_platform_panic("ZFS root mount failed");
+        }
+        mb_vfs_set_root(root_mnt);
+    } else if (root_from != nullptr && strncmp(root_from, "ufs:", 4U) == 0) {
         const char *dev_spec = root_from + 4;
         mb_geom_provider_t *gp = mb_geom_find(dev_spec);
         if (gp == nullptr) {
@@ -884,9 +900,6 @@ static void boot_userland(const mb_boot_info_t *MB_NONNULL info, const char *MB_
     if (tmp_vp != nullptr) {
         mb_vnode_release(tmp_vp);
     }
-
-    /* Link any native C23 .ko modules preloaded by stock loader.efi (/boot/loader.conf). */
-    mb_kld_attach_preloaded(info, &can_sleep);
 
     const char *init_path = arch_boot_kenv_find(info, "init_path");
     if (init_path == nullptr || init_path[0] == '\0') {

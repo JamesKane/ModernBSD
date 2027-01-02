@@ -4906,3 +4906,416 @@ int cmd_zfswritetest(int argc, char **argv) {
     }
     return 0;
 }
+
+/* ---------------- `./mb zfsctltest [isa...]` (Track Z3 Control Plane, zfs.ko & Root-on-ZFS) ---------------- */
+
+static bool z3_launch_qemu_nblk(mb_isa_t isa, const char *work_dir, const char *disk0,
+                                bool disk0_snapshot, const char *disk1_opt, const char *disk2_opt,
+                                metal_vm_t *vm) {
+    memset(vm, 0, sizeof(*vm));
+    vm->pid = -1;
+    vm->in_fd = -1;
+    vm->out_fd = -1;
+
+    char code_fd[PATH_MAX], vars_fd[PATH_MAX];
+    if (!prepare_edk2_flash(isa, work_dir, code_fd, sizeof(code_fd), vars_fd, sizeof(vars_fd))) {
+        return false;
+    }
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        return false;
+    }
+
+    const char *qbin = nullptr;
+    const char *qmach = nullptr;
+    switch (isa) {
+    case ISA_AMD64:
+        qbin = "qemu-system-x86_64";
+        qmach = "-machine q35 -accel kvm -accel tcg -cpu max";
+        break;
+    case ISA_ARM64:
+        qbin = "qemu-system-aarch64";
+        qmach = "-machine virt,gic-version=3 -cpu neoverse-n1";
+        break;
+    case ISA_RISCV64:
+        qbin = "qemu-system-riscv64";
+        qmach = "-machine virt,acpi=off -cpu max -boot menu=on,splash-time=0";
+        break;
+    }
+
+    char extra_devs[4096];
+    extra_devs[0] = '\0';
+    size_t epos = 0U;
+    if (disk1_opt != nullptr) {
+        epos += (size_t)snprintf(
+            extra_devs + epos, sizeof(extra_devs) - epos,
+            "-drive if=none,id=d1,format=raw,readonly=on,file='%s' -device virtio-blk-pci,drive=d1 ",
+            disk1_opt);
+    }
+    if (disk2_opt != nullptr) {
+        (void)snprintf(
+            extra_devs + epos, sizeof(extra_devs) - epos,
+            "-drive if=none,id=d2,format=raw,file='%s' -device virtio-blk-pci,drive=d2 ",
+            disk2_opt);
+    }
+
+    char qlog[PATH_MAX];
+    snprintf(qlog, sizeof(qlog), "%s/qemu_z3.log", work_dir);
+    char cmd[8192];
+    snprintf(cmd, sizeof(cmd),
+             "exec %s %s -smp 4 -m 2G -display none -monitor none -no-reboot -net none "
+             "-drive if=pflash,format=raw,readonly=on,file='%s' "
+             "-drive if=pflash,format=raw,file='%s' "
+             "-drive if=none,id=d0,format=raw,%sfile='%s' "
+             "-device virtio-blk-pci,drive=d0,bootindex=0 %s"
+             "-device virtio-rng-pci -serial stdio 2>'%s'",
+             qbin, qmach, code_fd, vars_fd, disk0_snapshot ? "snapshot=on," : "", disk0,
+             extra_devs, qlog);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]);
+        close(in_p[1]);
+        close(out_p[0]);
+        close(out_p[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)nullptr);
+        _exit(127);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+
+    vm->pid = pid;
+    vm->in_fd = in_p[1];
+    vm->out_fd = out_p[0];
+    vm->cap = 4U * 1024U * 1024U;
+    vm->log = calloc(1U, vm->cap);
+    vm->len = 0U;
+    return vm->log != nullptr;
+}
+
+static int zfsctltest_one_isa(mb_isa_t isa) {
+    if (build_one_isa(isa_name(isa)) != 0) {
+        return 1;
+    }
+    freebsd_paths_t fb = {};
+    if (!freebsd_ensure_loader(isa, &fb) || !freebsd_ensure_oracle(isa, &fb)) {
+        fprintf(stderr, "zfsctltest (%s): FreeBSD loader/oracle unavailable\n", isa_name(isa));
+        return 1;
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+        return 1;
+    }
+    char work[PATH_MAX];
+    snprintf(work, sizeof(work), "build/%s/zfsctltest", isa_name(isa));
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", work);
+    run_sh(rm_cmd);
+    if (!mkdir_p(work)) {
+        return 1;
+    }
+
+    char fstab_path[PATH_MAX], rcconf_path[PATH_MAX];
+    snprintf(fstab_path, sizeof(fstab_path), "%s/%s/fstab", cwd, work);
+    snprintf(rcconf_path, sizeof(rcconf_path), "%s/%s/rc.conf", cwd, work);
+    static const char k_fstab[] = "/dev/gpt/root / ufs rw 1 1\n";
+    static const char k_rc[] =
+        "hostname=\"modernbsd-z3\"\n"
+        "ifconfig_lo0=\"inet 127.0.0.1 netmask 255.0.0.0\"\n"
+        "syslogd_enable=\"NO\"\ndevd_enable=\"NO\"\ncron_enable=\"NO\"\n"
+        "sendmail_enable=\"NONE\"\nbackground_fsck=\"NO\"\nfsck_y_enable=\"NO\"\n"
+        "entropy_boot_file=\"NO\"\nentropy_file=\"NO\"\ngrowfs_enable=\"NO\"\n"
+        "virecover_enable=\"NO\"\nhostid_enable=\"NO\"\ncleanvar_enable=\"NO\"\n"
+        "newsyslog_enable=\"NO\"\nsavecore_enable=\"NO\"\ndumpdev=\"NO\"\n"
+        "mixer_enable=\"NO\"\nupdate_motd=\"NO\"\n";
+    if (!write_file_all(fstab_path, k_fstab, strlen(k_fstab)) ||
+        !write_file_all(rcconf_path, k_rc, strlen(k_rc))) {
+        return 1;
+    }
+
+    char mb_mf[8192];
+    snprintf(
+        mb_mf, sizeof(mb_mf),
+        "./boot/kernel/kernel type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/image/kernel\n"
+        "./boot/kernel/zfs.ko type=file uname=root gname=wheel mode=0555 contents=%s/build/%s/modules/zfs.ko\n"
+        "./etc/fstab type=file uname=root gname=wheel mode=0644 contents=%s\n"
+        "./etc/rc.conf type=file uname=root gname=wheel mode=0644 contents=%s\n"
+        "./mb/z3_ctl_test.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/z3/z3_ctl_test.sh\n"
+        "./mb/z3_zfsroot_test.sh type=file uname=root gname=wheel mode=0755 contents=%s/tests/z3/z3_zfsroot_test.sh\n",
+        cwd, isa_name(isa), cwd, isa_name(isa), fstab_path, rcconf_path, cwd, cwd);
+
+    char root_disk[PATH_MAX];
+    if (!make_oracle_disk(isa, &fb, work, nullptr, nullptr, "vfs.root.mountfrom=\"ufs:vtbd0p2\"\n",
+                          "64m", mb_mf, root_disk, sizeof(root_disk))) {
+        return 1;
+    }
+
+    /* Blank 128 MiB disks for Phase A (single tp + 2-way mirror tmir). */
+    char tp_img[PATH_MAX], tmir0_img[PATH_MAX], tmir1_img[PATH_MAX], z3_sha[PATH_MAX];
+    snprintf(tp_img, sizeof(tp_img), "%s/%s/tp_single.img", cwd, work);
+    snprintf(tmir0_img, sizeof(tmir0_img), "%s/%s/tmir0.img", cwd, work);
+    snprintf(tmir1_img, sizeof(tmir1_img), "%s/%s/tmir1.img", cwd, work);
+    snprintf(z3_sha, sizeof(z3_sha), "%s/%s/expected_z3.sha256", cwd, work);
+    if (!write_file_all(tp_img, "", 0U) || truncate(tp_img, 128 * 1024 * 1024) != 0 ||
+        !write_file_all(tmir0_img, "", 0U) || truncate(tmir0_img, 128 * 1024 * 1024) != 0 ||
+        !write_file_all(tmir1_img, "", 0U) || truncate(tmir1_img, 128 * 1024 * 1024) != 0) {
+        return 1;
+    }
+
+    int boot_to = (isa == ISA_AMD64) ? 120 : 240;
+    int run_to = (isa == ISA_AMD64) ? 180 : 360;
+    struct timespec lset = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+
+    /* -------- PHASE A: Native zfs.ko + Unmodified Stock FreeBSD 16 zpool/zfs/top CLI -------- */
+    printf("==> zfsctltest (%s) Phase A: Native zfs.ko + stock zpool/zfs/top/sysctl/kldunload\n",
+           isa_name(isa));
+    {
+        metal_vm_t vm = {};
+        bool ok = false;
+        if (!z1_launch_qemu_4blk(isa, work, root_disk, true, tp_img, tmir0_img, tmir1_img, &vm)) {
+            return 1;
+        }
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+            fprintf(stderr, "zfsctltest (%s) Phase A: did not reach login:\n", isa_name(isa));
+            goto z3_phase_a_end;
+        }
+        nanosleep(&lset, nullptr);
+        size_t mark = vm.len;
+        write_all_fd(vm.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+            fprintf(stderr, "zfsctltest (%s) Phase A: root login failed\n", isa_name(isa));
+            goto z3_phase_a_end;
+        }
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        const char *cmd = "/mb/z3_ctl_test.sh\n";
+        write_all_fd(vm.in_fd, cmd, strlen(cmd));
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z3_PHASE_A_END===", mark,
+                             run_to)) {
+            fprintf(stderr, "zfsctltest (%s) Phase A: z3_ctl_test.sh failed/timed out\n",
+                    isa_name(isa));
+            goto z3_phase_a_end;
+        }
+        if (strstr(vm.log + mark, "Z3_KLDLOAD_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_ZPOOL_SINGLE_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_ZPOOL_MIRROR_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_ROLLBACK_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_DATASET_LIFECYCLE_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_TOP_ARCSTATS_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_KLDUNLOAD_EBUSY_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_EXPORT_IMPORT_UNLOAD_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_PHASE_A_ALL_OK") == nullptr ||
+            !z2_extract_block(vm.log + mark, "===Z3_MB_SHA_BEGIN===", "===Z3_MB_SHA_END===",
+                              z3_sha)) {
+            fprintf(stderr, "zfsctltest (%s) Phase A: missing pass markers or SHA manifest\n",
+                    isa_name(isa));
+            goto z3_phase_a_end;
+        }
+        (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        write_all_fd(vm.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 60)) {
+            fprintf(stderr, "zfsctltest (%s) Phase A: clean halt failed\n", isa_name(isa));
+            goto z3_phase_a_end;
+        }
+        ok = true;
+    z3_phase_a_end: {
+        char slog[PATH_MAX];
+        snprintf(slog, sizeof(slog), "%s/phase_a_mb.log", work);
+        if (!ok && vm.log != nullptr) {
+            fprintf(stderr, "--- zfsctltest (%s) Phase A log ---\n%s\n", isa_name(isa), vm.log);
+        }
+        stop_metal_vm(&vm, slog);
+        if (!ok) {
+            return 1;
+        }
+    }
+    }
+
+    /* -------- PHASE B: Stock FreeBSD 16 Oracle Verification of ModernBSD zpool create Pool -------- */
+    printf("==> zfsctltest (%s) Phase B: Stock FreeBSD 16 Oracle import + SHA-256 + scrub -w + zdb -c -b\n",
+           isa_name(isa));
+    {
+        char stock_dir[PATH_MAX], mf[PATH_MAX + 128];
+        snprintf(stock_dir, sizeof(stock_dir), "%s/stock_phase_b", work);
+        snprintf(mf, sizeof(mf),
+                 "./mb/expected_z3.sha256 type=file uname=root gname=wheel mode=0644 contents=%s\n",
+                 z3_sha);
+        if (!z2_run_stock_oracle(stock_dir, "tests/z3/z3_stock_verify.sh", mf, tp_img, nullptr,
+                                 nullptr, "Z3_STOCK_VERIFY_OK")) {
+            return 1;
+        }
+    }
+
+    /* -------- PHASE C: Unmodified Stock loader.efi Root-on-ZFS Boot + bectl(8) -------- */
+    printf("==> zfsctltest (%s) Phase C: Building GPT+ESP+ZFS (zroot/ROOT/default) disk image\n",
+           isa_name(isa));
+    char zroot_img[PATH_MAX];
+    snprintf(zroot_img, sizeof(zroot_img), "%s/%s/zroot_disk.img", cwd, work);
+    if (!write_file_all(zroot_img, "", 0U) || truncate(zroot_img, 1024LL * 1024LL * 1024LL) != 0) {
+        return 1;
+    }
+    {
+        freebsd_paths_t fb_amd64 = {};
+        if (!freebsd_ensure_oracle(ISA_AMD64, &fb_amd64)) {
+            return 1;
+        }
+        char bdir[PATH_MAX];
+        snprintf(bdir, sizeof(bdir), "%s/build_zfsroot", work);
+        if (!mkdir_p(bdir)) {
+            return 1;
+        }
+        static const char k_runner[] =
+            "#!/rescue/sh\n"
+            "export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/rescue\n"
+            "/bin/sh /mb/script 2>&1\n"
+            "rc=$?\n"
+            "echo \"===Z3_ZROOT_BUILD_DONE $rc===\"\n"
+            "echo \"===Z3_ZROOT_BUILD_END===\"\n"
+            "exit 0\n";
+        char rpath[PATH_MAX], odisk[PATH_MAX];
+        snprintf(rpath, sizeof(rpath), "%s/runner.sh", bdir);
+        if (!write_file_all(rpath, k_runner, strlen(k_runner)) ||
+            !make_oracle_disk(ISA_AMD64, &fb_amd64, bdir, rpath, "tests/z3/z3_build_zfsroot.sh",
+                              "init_shell=\"/rescue/sh\"\n", "32m", nullptr, odisk,
+                              sizeof(odisk))) {
+            return 1;
+        }
+        metal_vm_t bvm = {};
+        if (!z3_launch_qemu_nblk(ISA_AMD64, bdir, odisk, true, root_disk, zroot_img, &bvm)) {
+            return 1;
+        }
+        bool bok = wait_for_substr(bvm.out_fd, bvm.log, &bvm.len, bvm.cap,
+                                   "===Z3_ZROOT_BUILD_END===", 0U, 240) &&
+                   strstr(bvm.log, "===Z3_ZROOT_BUILD_DONE 0===") != nullptr &&
+                   strstr(bvm.log, "Z3_ZFSROOT_BUILT_OK") != nullptr;
+        char blog[PATH_MAX];
+        snprintf(blog, sizeof(blog), "%s/build_zfsroot.log", bdir);
+        if (!bok) {
+            fprintf(stderr, "zfsctltest (%s) Phase C: zroot disk builder FAILED\n%s\n",
+                    isa_name(isa), bvm.log != nullptr ? bvm.log : "");
+        }
+        stop_metal_vm(&bvm, blog);
+        if (!bok) {
+            return 1;
+        }
+    }
+
+    printf("==> zfsctltest (%s) Phase C: Booting ModernBSD directly from Root-on-ZFS via unmodified loader.efi\n",
+           isa_name(isa));
+    {
+        metal_vm_t vm = {};
+        bool ok = false;
+        char zcdir[PATH_MAX];
+        snprintf(zcdir, sizeof(zcdir), "%s/zfsroot_boot", work);
+        if (!mkdir_p(zcdir) ||
+            !z3_launch_qemu_nblk(isa, zcdir, zroot_img, false, nullptr, nullptr, &vm)) {
+            return 1;
+        }
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "login:", 0U, boot_to)) {
+            fprintf(stderr, "zfsctltest (%s) Phase C: Root-on-ZFS did not reach login:\n",
+                    isa_name(isa));
+            goto z3_phase_c_end;
+        }
+        nanosleep(&lset, nullptr);
+        size_t mark = vm.len;
+        write_all_fd(vm.in_fd, "root\n", 5U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", mark, 45)) {
+            fprintf(stderr, "zfsctltest (%s) Phase C: Root-on-ZFS login failed\n", isa_name(isa));
+            goto z3_phase_c_end;
+        }
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        const char *cmd = "/mb/z3_zfsroot_test.sh\n";
+        write_all_fd(vm.in_fd, cmd, strlen(cmd));
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "===Z3_ZFSROOT_END===", mark,
+                             run_to)) {
+            fprintf(stderr, "zfsctltest (%s) Phase C: z3_zfsroot_test.sh failed/timed out\n",
+                    isa_name(isa));
+            goto z3_phase_c_end;
+        }
+        if (strstr(vm.log + mark, "Z3_ROOT_MOUNT_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_ROOT_ZPOOL_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_BECTL_OK") == nullptr ||
+            strstr(vm.log + mark, "Z3_ZFSROOT_ALL_OK") == nullptr) {
+            fprintf(stderr, "zfsctltest (%s) Phase C: missing Root-on-ZFS/bectl pass markers\n",
+                    isa_name(isa));
+            goto z3_phase_c_end;
+        }
+        (void)wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "# ", vm.len, 10);
+        nanosleep(&lset, nullptr);
+        mark = vm.len;
+        write_all_fd(vm.in_fd, "halt -p\n", 8U);
+        if (!wait_for_substr(vm.out_fd, vm.log, &vm.len, vm.cap, "MB_BOOT_OK", mark, 60)) {
+            fprintf(stderr, "zfsctltest (%s) Phase C: clean halt failed\n", isa_name(isa));
+            goto z3_phase_c_end;
+        }
+        ok = true;
+    z3_phase_c_end: {
+        char slog[PATH_MAX];
+        snprintf(slog, sizeof(slog), "%s/phase_c_zfsroot.log", work);
+        if (!ok && vm.log != nullptr) {
+            fprintf(stderr, "--- zfsctltest (%s) Phase C Root-on-ZFS log ---\n%s\n", isa_name(isa),
+                    vm.log);
+        }
+        stop_metal_vm(&vm, slog);
+        if (!ok) {
+            return 1;
+        }
+    }
+    }
+
+    printf("zfsctltest (%s): PASSED (native zfs.ko load/EBUSY/unload, stock zpool/zfs/top/sysctl CLI, stock FreeBSD 16 oracle SHA-256 + scrub -w + zdb -c -b, unmodified loader.efi Root-on-ZFS boot + stock bectl)\n",
+           isa_name(isa));
+    return 0;
+}
+
+int cmd_zfsctltest(int argc, char **argv) {
+    if (cmd_check() != 0) {
+        return 1;
+    }
+
+    printf("==> zfsctltest: building & running 100,000 libFuzzer inputs on fuzz_z3 (NV_ENCODE_NATIVE + NV_ENCODE_XDR + vdev label + FatZAP bytes/u64_array)\n");
+    if (run_sh("mkdir -p build/host && clang -std=c23 -O1 -g -fsanitize=fuzzer,address,undefined "
+               "-DMB_HOST_TEST=1 -Ifoundation/include -Ifoundation/generated -Ilib/include "
+               "tests/fuzz_z3.c lib/src/nvlist.c lib/src/zfs.c lib/src/zfs_zstd.c "
+               "lib/src/zfs_write.c -o build/host/fuzz_z3 && "
+               "./build/host/fuzz_z3 -runs=100000 -max_len=1024 -print_final_stats=1 "
+               ">/dev/null 2>&1") != 0) {
+        fprintf(stderr, "error: fuzz_z3 100,000-run fuzz campaign failed\n");
+        return 1;
+    }
+    printf("zfsctltest: fuzz_z3 100,000 runs PASSED (0 crashes/UB/leaks)\n");
+
+    if (argc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (zfsctltest_one_isa((mb_isa_t)i) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int i = 0; i < argc; i++) {
+        mb_isa_t isa;
+        if (!parse_isa(argv[i], &isa)) {
+            fprintf(stderr, "error: unknown ISA '%s'\n", argv[i]);
+            return 1;
+        }
+        if (zfsctltest_one_isa(isa) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}

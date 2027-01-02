@@ -25,8 +25,10 @@
 #include <mb/mem.h>
 #include <mb/sync.h>
 #include <services/event.h>
+#include <services/fs.h>
 #include <services/geom.h>
 #include <services/vfs.h>
+#include <services/zfs_ctl.h>
 
 extern uintptr_t __stack_chk_guard;
 extern void __stack_chk_fail(void);
@@ -158,3 +160,7 @@ MB_EXPORT_SYMBOL(mb_vfs_unregister_fs);
 MB_EXPORT_SYMBOL(mb_devfs_register_cdev);
 MB_EXPORT_SYMBOL(mb_devfs_unregister_cdev);
 MB_EXPORT_SYMBOL(mb_devctl_notify);
+MB_EXPORT_SYMBOL(mb_zfs_mount);
+MB_EXPORT_SYMBOL(mb_zfs_module_load);
+MB_EXPORT_SYMBOL(mb_zfs_module_quiesce);
+MB_EXPORT_SYMBOL(mb_zfs_module_unload);
